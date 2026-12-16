@@ -21,7 +21,7 @@ The board guide specifies CH1116. [Seeed's Zephyr examples](https://wiki.seeedst
 
 On one unmodified board the operator observed ESP32-S3 rev 0.2, 40 MHz crystal, 16 MB flash, native USB `303a:1001` and a Linux CDC-ACM port. Secure boot and flash encryption were disabled. I²C bus 0 answered at `0x21` and `0x3D`. No devices answered on bus 1. Text, checker and clear tests succeeded. Two full flash reads matched byte for byte and the archived image was verified. Device identifiers, dumps and checksums stay private.
 
-No Hopaganda build, radio test, sleep measurement or Rust display initialization has been verified yet.
+An [ESP-IDF 6.1 development image](../docs/bring-up.md) has been built. All physical observations above predate it.
 
 ## Operator checks
 

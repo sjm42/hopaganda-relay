@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${ESPFLASH_PORT:?Select the verified 16 MiB board via /dev/serial/by-id/}"
+cd "$(dirname "$0")/target/s3"
+python -m esptool --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 write-flash @flash_args

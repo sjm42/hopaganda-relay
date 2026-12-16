@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${ESPFLASH_PORT:?Set the native USB serial port}"
+cd "$(dirname "$0")"
+exec python -m esp_idf_monitor --port "$ESPFLASH_PORT" --baud 115200 --target esp32s3 target/s3/hopaganda-relay.elf

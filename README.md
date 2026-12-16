@@ -2,11 +2,13 @@
 
 Wi-Fi firmware for the Seeed Wio-LR2021 Dev Kit. A relay accepts announcements, keeps them across power cycles and eventually renders them for sleeping BLE signs. It can operate independently or join a centrally managed installation.
 
-**Design stage.** No Hopaganda firmware is available to flash yet. The factory console, I²C devices and OLED test patterns have been verified on one board. The first release is scoped to the relay itself.
+**0.1.0 development build.** The Rust and ESP-IDF 6.1 application builds for ESP32-S3.
+Hardware acceptance remains open. See [build, flash and test instructions](docs/bring-up.md).
+Use a trusted development network. Administration and development OTA use HTTP.
 
 | Stage | What to expect |
 |---|---|
-| 0.1.0 planned | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
+| 0.1.0 development | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
 | 0.2.0 planned | Standalone E1002 pairing, rendering and BLE delivery |
 | Later | Politburo enrollment, application protection and private LoRa bridge |
 

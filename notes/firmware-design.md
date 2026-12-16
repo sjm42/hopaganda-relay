@@ -1,5 +1,20 @@
 # Relay firmware design
 
+## 0.1.0 implementation
+
+The original execution plan follows below. The [development build](../docs/bring-up.md) uses ESP-IDF 6.1
+FreeRTOS tasks, native HTTPD and ESP-MQTT in place of the proposed Tokio, Axum and Askama stack.
+Rust owns typed settings, request handling, privilege checks and state changes. A single mutex serializes
+content and settings commits, including synchronous NVS writes. No response or broker publication waits on
+the network with that mutex held. The main task owns I²C. It polls a four-entry action queue and supervises
+the OTA trial. WLAN, broker and HTTP services are independent of the OLED.
+
+The two 6 MiB application slots share one 1,536 KiB relay NVS partition for versioned atomic snapshots.
+System NVS holds the interrupted-reset marker. The first schema has no predecessor to migrate.
+A compatible image can read the previous record without rewriting it. Unknown schemas remain read-only.
+The broker always requests a clean MQTT 3.1.1 session. Incoming RETAIN and the SHA-256 of the original
+payload per exact topic distinguish replay from live edits. The board test plan covers recovery and timing.
+
 ## Execution model
 
 Start from the existing ESP-IDF Rust patterns in the sibling meter project where available. It is a reference, never a build dependency. Reuse initialization, eventfd, NVS, Tokio, Wi-Fi, Axum, Askama and development OTA concepts. Replace pin assignments, partition layout, configuration, MQTT publisher-only behaviour and reboot-on-network-failure logic. Omit meter, CC1101, ESPHome, mDNS and Docker components.

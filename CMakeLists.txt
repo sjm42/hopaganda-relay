@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+set(PROJECT_VER "0.1.0")
+if(DEFINED ENV{HOP_MQTT_DIR})
+    set(EXTRA_COMPONENT_DIRS "$ENV{HOP_MQTT_DIR}")
+endif()
+set(COMPONENTS main)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(hopaganda-relay)

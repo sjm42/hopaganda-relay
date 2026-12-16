@@ -1,18 +1,67 @@
 # Local administration and REST
 
-**Proposed interface for 0.1.0.** No server has shipped. Use Axum, Askama and modest JavaScript. Serve locally built assets without a CDN. Design for phones first. Use the Hopaganda loudspeaker and a restrained red, black and white palette. Keep visitor branding separate.
+**0.1.0 development interface.** ESP-IDF HTTPD serves the embedded HTML, JavaScript and logo.
+Use the numeric relay address on a trusted network. Every API request requires `X-Hopaganda: 1`.
+Send an optional `Authorization: Bearer <token>` header. The browser keeps the token in memory.
+Responses disable caching and the server does not enable cross-origin requests. HTTP does not protect
+credentials on an untrusted network.
+
+## Access and limits
+
+- Status is public. The setup or physical recovery AP allows initial administration when no admin token exists.
+  Once set, that token is required for administration even on the AP. Without it, station-side administration
+  is unavailable. Admin and content tokens must differ, each with 16–128 visible ASCII characters.
+- Content reads, size queries and edits accept either token. If neither exists they are open.
+  Turning off `content_enabled` restricts these routes to administrators. MQTT is configured separately.
+- Settings, events, display listing, diagnostics, identification and self-test require administrative access.
+  Events include uptime and fixed descriptions. Diagnostics exclude content, event payloads and secrets.
+- OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development.
+  Status reports the OTA state as 0 idle, 1 downloading or −1 failed. Success reboots the device.
+- Both backup and restore require the configured admin token **and** the physical setup or recovery AP.
+  The same-device JSON archive contains a versioned snapshot, identity, model, firmware, plaintext secrets,
+  application-owned dummy key material and input digests. SHA-256 detects corruption. Protect the file against
+  modification and disclosure. Restore checks compatibility and integrity before replacing the NVS record.
+- Request bodies are limited to 16 KiB, except 96 KiB for restore. A complete Postcard record must fit 4,096 bytes.
+  Use `POST /api/v1/content/size` with the editor body to check the prospective size without committing.
+  Only template 1 revision 1 is supported. A display route returns 404 for an administrator in this release.
+
+## Settings updates
+
+`PUT /api/v1/settings` accepts a partial object. An included `profiles` array replaces the priority list.
+Omitted credentials are matched by SSID. Changing the broker URI starts fresh broker credentials.
+The fields `admin_token`, `content_token`, `private_key`, Wi-Fi and broker passwords, usernames, enterprise
+identities and CA certificates are omitted from reads. Set a string field to an empty string to clear it
+where permitted. Use `private_key` for dummy development round trips only.
+
+```json
+{
+  "profiles": [{"ssid":"Example-Lab","password":"fictional-passphrase"}],
+  "hostname": "example-relay",
+  "ntp": "192.0.2.2",
+  "content_enabled": true,
+  "oled_timeout": 120,
+  "welcome": "Welcome",
+  "mqtt": {"uri":"mqtts://broker.example","root":"hopaganda/v1"}
+}
+```
+
+A profile uses DHCP unless all of `address`, `mask`, `gateway` and `dns` are supplied as IPv4 addresses.
+Enterprise profiles add `username`, optional `identity`, `server_domain` and a PEM `ca`. The broker accepts
+`username`, `password` and a PEM `ca` or uses the system trust bundle. An empty URI disables MQTT.
+Only explicit `allow_plaintext: true` permits `mqtt://`. The broker worker restarts after a broker edit.
+Wi-Fi profile, hostname and time changes restart the device.
 
 ## A first visit
 
 1. **Overview** shows network and broker state, uptime, version, recent events and last acceptance. Poll lightweight status about every five seconds only while visible.
 2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. The OLED preview may clip. Acknowledge persistence immediately after success.
-3. **Displays** is empty before BLE support. Later show desired, transferred and applied revisions, last contact, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
+3. **Displays** returns an empty list before BLE support. Later show desired, transferred and applied revisions, last contact, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
 4. **Settings** includes Wi-Fi priority, IP, hostname, time, optional MQTT, authentication, local input enablement, OLED timeout, welcome and development OTA. Reconnect or reboot after network changes. Restart MQTT within its service. Apply content and display settings live where practical.
-5. **Logs** shows a bounded in-memory history of roughly 50–100 events. Use UTC when synchronized and uptime otherwise. Keep network credentials and key material out of diagnostics.
+5. **Recent events** shows up to 64 events with uptime in seconds. Keep network credentials and key material out of diagnostics.
 
 ## Routes
 
-Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following surface distinguishes local administration, recovery and future managed operation. The exact route names are draft.
+Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following surface distinguishes local administration, recovery and future managed operation. Routes marked later are deferred.
 
 | Method and suffix | Meaning |
 |---|---|
@@ -41,10 +90,10 @@ An illustrative response for a newly persisted default follows. A repeated logic
 {"ok":true,"revision":7,"state":"accepted","changed":true}
 ```
 
-Validate, serialize within limits and persist before successful submission. Do not wait for physical refresh. Return 200 on replacement, 201 on creation, 202 for a queued management action. Use 400 malformed, 401/403 unauthorized or forbidden, 404 unknown target, 409 incompatible state, 413 too large, 422 invalid values or known impossible layout. Storage failure is a server error, never a successful acceptance. Use stable codes with readable English messages.
+Validate, serialize within limits and persist before successful submission. Do not wait for physical refresh. Return 200 on replacement, 201 on creation, 202 for a queued management action. Use 400 malformed, 401/403 unauthorized or forbidden, 404 unknown target, 409 incompatible state, 413 too large, 422 invalid values or known impossible layout. Storage failure is a server error, never a successful acceptance. API errors carry a stable code.
 
 ```json
-{"ok":false,"error":"unknown_display","message":"This display is not enrolled."}
+{"ok":false,"error":"NotFound"}
 ```
 
 In standalone mode the relay owns revisions. REST, editor and optional [MQTT](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md) converge through the same manager. Expose optional browser login and token authentication. The content API can be disabled. Managed mode disables local content writes and local management changes outside network recovery. Public status remains available. Do not expose state-changing GETs.
@@ -53,4 +102,7 @@ Separate read-only monitoring, content input, administration and backup privileg
 
 ## Diagnostics
 
-Include firmware version, commit, dirty state, build timestamp, ESP-IDF and wire versions, enabled features, board, active OTA slot, reset reason, uptime, IP addresses, RSSI, broker and time status, heap low-water marks, PSRAM, display count, revision counts and component errors. Add last central contact, key generation and age in managed mode. Read maintained snapshots. Explicit test jobs may inspect I²C devices, panel patterns, LED, memory and networking without blocking HTTP.
+Status and diagnostics include the device and firmware identity, IDF version, build time, Git revision, wire
+version, OTA slot and state, reset reason, uptime, address, RSSI in dBm, clock availability, Wi-Fi, MQTT,
+screen and expander state, configured limits, revision, flash, PSRAM, internal free heap, minimum free heap
+and minimum remaining main-task stack. Memory quantities are bytes. No external displays are registered.

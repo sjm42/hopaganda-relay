@@ -49,3 +49,8 @@ rustc-ice-*.txt
 # Superseded local planning material
 /notes/hopaganda-conversation.md
 /notes/hopaganda-design-notes.md
+
+/build/
+/sdkconfig
+/sdkconfig.old
+/managed_components/

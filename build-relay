@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Run after sourcing ESP-IDF 6.1 export.sh. Keep Rust and CMake outputs together.
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${IDF_PATH:?Source the ESP-IDF 6.1 environment first}"
+export IDF_TARGET=esp32s3
+export CARGO_TARGET_DIR="$PWD/target"
+if [[ -n ${HOP_MQTT_DIR:-} ]]; then
+    export IDF_COMPONENT_MANAGER=0
+fi
+cargo +esp build --locked --release --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort
+idf.py -B target/s3 -DRELAY_ROLLBACK_PROBE="${RELAY_ROLLBACK_PROBE:-OFF}" reconfigure build
