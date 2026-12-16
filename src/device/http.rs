@@ -1,101 +1,229 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use esp_idf_svc::{
-    http::server::{Configuration, EspHttpConnection, EspHttpServer, Method, Request as HttpRequest},
-    io::Write,
+use crate::api::body_limit;
+use anyhow::Context as _;
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Request as HttpRequest, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response as HttpResponse},
+    routing::{MethodFilter, get, on},
 };
-use std::net::{IpAddr, SocketAddr};
+use esp_idf_svc::io::vfs::MountedEventfs;
+use http_body_util::LengthLimitError;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use std::{
+    error::Error as _,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
 
-const PAGE: &[u8] = include_bytes!("../../web/index.html");
-const LOGO: &[u8] = include_bytes!("../../images/hopaganda-logo.png");
-const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'";
+const MAX_CONNECTIONS: usize = 6;
+const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(45);
+const AP_ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 42, 42, 1));
+const ASSETS: &[(&str, &str, &[u8])] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz")),
+    ),
+    (
+        "/index.css",
+        "text/css; charset=utf-8",
+        include_bytes!(concat!(env!("OUT_DIR"), "/index.css.gz")),
+    ),
+    (
+        "/form.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!(concat!(env!("OUT_DIR"), "/form.js.gz")),
+    ),
+    (
+        "/logo.png",
+        "image/png",
+        include_bytes!(concat!(env!("OUT_DIR"), "/logo.png.gz")),
+    ),
+    (
+        "/favicon.svg",
+        "image/svg+xml",
+        include_bytes!(concat!(env!("OUT_DIR"), "/favicon.svg.gz")),
+    ),
+];
+const CSP: &str = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-pub(super) fn start(d: Arc<Device>) -> anyhow::Result<EspHttpServer<'static>> {
-    let mut server = EspHttpServer::new(&Configuration {
-        stack_size: 40960,
-        uri_match_wildcard: true,
-        ..Default::default()
-    })?;
-    for (path, mime, bytes) in [
-        ("/", "text/html; charset=utf-8", PAGE),
-        ("/logo.png", "image/png", LOGO),
-    ] {
-        server.fn_handler(path, Method::Get, move |request| -> anyhow::Result<()> {
-            request
-                .into_response(
-                    200,
-                    Some("OK"),
-                    &[("Content-Type", mime), ("Content-Security-Policy", CSP)],
-                )?
-                .write_all(bytes)?;
-            Ok(())
-        })?;
-    }
-    for (method, name) in [
-        (Method::Get, "GET"),
-        (Method::Put, "PUT"),
-        (Method::Post, "POST"),
-        (Method::Delete, "DELETE"),
-    ] {
-        let device = d.clone();
-        server.fn_handler("/api/v1/*", method, move |req| api(req, name, &device))?;
-    }
-    Ok(server)
+pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<anyhow::Result<()>>> {
+    thread::Builder::new()
+        .name("http".into())
+        .stack_size(40960)
+        .spawn(move || {
+            // Mio's poll backend needs one eventfd to wake the current-thread runtime.
+            let _eventfs = MountedEventfs::mount(1).context("Mount HTTP eventfd")?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(serve(d))
+        })
 }
 
-fn api(mut req: HttpRequest<&mut EspHttpConnection<'_>>, method: &str, d: &Arc<Device>) -> anyhow::Result<()> {
-    let path = req.uri().to_owned();
-    let host = req.header("Host").unwrap_or_default();
-    let address = host.parse::<SocketAddr>().map(|a| a.ip()).or_else(|_| {
-        host.strip_prefix('[')
-            .and_then(|v| v.strip_suffix(']'))
-            .unwrap_or(host)
-            .parse::<IpAddr>()
-    });
-    let maintenance =
-        d.status.recovery.load(Relaxed) && address.as_ref().is_ok_and(|v| *v == IpAddr::from([10, 42, 42, 1]));
-    let limit = if path == "/api/v1/restore" { MAX_ARCHIVE } else { 16384 };
-    let size = req
-        .header("Content-Length")
-        .unwrap_or("0")
-        .parse::<usize>()
-        .unwrap_or(usize::MAX);
-    let status = if d.restricted && path != "/api/v1/status" || d.status.pending.load(Relaxed) && method != "GET" {
-        503
-    } else if address.is_err() || req.header("X-Hopaganda") != Some("1") {
-        403
-    } else if size > limit {
-        413
-    } else {
-        0
+async fn serve(d: Arc<Device>) -> anyhow::Result<()> {
+    // lwIP listens on both address families when binding the IPv6 wildcard.
+    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 80))
+        .await
+        .context("Bind HTTP port 80")?;
+    let app = router(d.clone());
+    d.status.http_listening.store(true, Relaxed);
+    println!("Axum HTTP server listening on port 80");
+
+    // Keep connection buffers and socket use bounded alongside MQTT and OTA.
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .max_buf_size(8192)
+        .keep_alive(false);
+    loop {
+        let permit = connections.clone().acquire_owned().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                drop(permit);
+                eprintln!("HTTP accept failed: {error}");
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let connection = http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = timeout(CONNECTION_TIMEOUT, connection).await;
+        });
+    }
+}
+
+fn router(d: Arc<Device>) -> Router {
+    let mut app = Router::new();
+    for &(path, mime, gzip) in ASSETS {
+        app = app.route(
+            path,
+            get(move |headers: HeaderMap| async move {
+                if headers
+                    .get(header::ACCEPT_ENCODING)
+                    .is_some_and(|value| !value.to_str().is_ok_and(accepts_gzip))
+                {
+                    return (
+                        StatusCode::NOT_ACCEPTABLE,
+                        [(header::VARY, "Accept-Encoding")],
+                        "This asset requires gzip support.\n",
+                    )
+                        .into_response();
+                }
+                (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CONTENT_SECURITY_POLICY, CSP),
+                        (header::VARY, "Accept-Encoding"),
+                        (header::CONTENT_ENCODING, "gzip"),
+                    ],
+                    gzip,
+                )
+                    .into_response()
+            }),
+        );
+    }
+    app.route(
+        "/api/v1/{*path}",
+        on(
+            MethodFilter::GET
+                .or(MethodFilter::PUT)
+                .or(MethodFilter::POST)
+                .or(MethodFilter::DELETE),
+            api,
+        ),
+    )
+    .with_state(d)
+}
+
+fn accepts_gzip(header: &str) -> bool {
+    let mut wildcard = false;
+    for entry in header.split(',') {
+        let (coding, quality) = match entry.split_once(';') {
+            Some((coding, params)) => (
+                coding,
+                params
+                    .trim()
+                    .split_once('=')
+                    .is_some_and(|(key, value)| key.trim().eq_ignore_ascii_case("q") && positive_quality(value)),
+            ),
+            None => (entry, true),
+        };
+        if coding.trim().eq_ignore_ascii_case("gzip") {
+            return quality;
+        }
+        if coding.trim() == "*" {
+            wildcard = quality;
+        }
+    }
+    wildcard
+}
+
+fn positive_quality(value: &str) -> bool {
+    // HTTP quality values have a range of 0 to 1 and at most three decimal digits.
+    match value.trim().as_bytes() {
+        b"1" => true,
+        [b'1', b'.', fraction @ ..] => fraction.len() <= 3 && fraction.iter().all(|&digit| digit == b'0'),
+        [b'0', b'.', fraction @ ..] => {
+            fraction.len() <= 3
+                && fraction.iter().all(u8::is_ascii_digit)
+                && fraction.iter().any(|&digit| digit != b'0')
+        }
+        _ => false,
+    }
+}
+
+async fn api(State(d): State<Arc<Device>>, req: HttpRequest) -> HttpResponse {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    if d.restricted && path != "/api/v1/status" || d.status.pending.load(Relaxed) && parts.method != Method::GET {
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, b"{}" as &[u8]);
+    }
+    let Some(address) = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(literal_ip)
+    else {
+        return json_response(StatusCode::FORBIDDEN, b"{}" as &[u8]);
     };
-    if status != 0 {
-        req.into_response(
-            status,
-            None,
-            &[("Content-Type", "application/json"), ("Connection", "close")],
-        )?
-        .write_all(b"{}")?;
-        return Ok(());
+    if parts.headers.get("X-Hopaganda").is_none_or(|value| value != "1") {
+        return json_response(StatusCode::FORBIDDEN, b"{}" as &[u8]);
     }
-    let mut body = vec![0; size];
-    let begin = seconds();
-    let mut used = 0;
-    while used < size {
-        let n = req.read(&mut body[used..])?;
-        anyhow::ensure!(n != 0 && seconds() - begin <= 20, "Incomplete upload");
-        used += n;
-    }
+    let maintenance = d.status.recovery.load(Relaxed) && address == AP_ADDRESS;
+    let limit = body_limit(parts.method.as_str(), path);
+    let body = match read_body(body, limit).await {
+        Ok(body) => body,
+        Err(status) => return json_response(status, b"{}" as &[u8]),
+    };
     if maintenance && path != "/api/v1/status" {
         d.last_activity.store(seconds() as u32, Relaxed);
     }
-    let token = req
-        .header("Authorization")
-        .and_then(|s| s.strip_prefix("Bearer "))
+    let token = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|token| token.to_str().ok())
+        .and_then(|token| token.strip_prefix("Bearer "))
         .unwrap_or_default();
     let request = Request {
-        method,
-        path: &path,
+        method: parts.method.as_str(),
+        path,
         token,
         maintenance_ap: maintenance,
         body: &body,
@@ -103,19 +231,51 @@ fn api(mut req: HttpRequest<&mut EspHttpConnection<'_>>, method: &str, d: &Arc<D
         utc: utc(),
         metrics: d.metrics(),
     };
-    let Response {
-        mut status,
-        mut body,
-        action,
-    } = d.with(|r| r.handle(request));
+    let Response { status, body, action } = d.with(|r| r.handle(request));
     if !d.schedule(action) {
-        status = 503;
-        body = br#"{"error":"unavailable"}"#.to_vec();
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, br#"{"error":"unavailable"}"# as &[u8]);
     }
-    let mut headers = vec![("Content-Type", "application/json"), ("Cache-Control", "no-store")];
-    if status == 200 && path == "/api/v1/backup" {
-        headers.push(("Content-Disposition", "attachment; filename=relay.backup"));
+
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = json_response(status, body);
+    if status == StatusCode::OK && path == "/api/v1/backup" {
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=relay.backup"),
+        );
     }
-    req.into_response(status, None, &headers)?.write_all(&body)?;
-    Ok(())
+    response
+}
+
+fn literal_ip(host: &str) -> Option<IpAddr> {
+    host.parse::<SocketAddr>().map(|address| address.ip()).ok().or_else(|| {
+        host.strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse()
+            .ok()
+    })
+}
+
+async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, StatusCode> {
+    match timeout(BODY_TIMEOUT, to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) if error.source().is_some_and(|source| source.is::<LengthLimitError>()) => {
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
+fn json_response(status: StatusCode, body: impl Into<Body>) -> HttpResponse {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body.into(),
+    )
+        .into_response()
 }

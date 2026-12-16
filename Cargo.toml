@@ -27,9 +27,15 @@ esp-idf-sys = { version = "0.38", features = ["binstart"] }
 esp-idf-svc = "0.53"
 sha2 = "0.10"
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] }
 
 [build-dependencies]
 embuild = "0.33"
+flate2 = "1.1"
 
 [package.metadata.esp-idf-sys]
 extra_components = [

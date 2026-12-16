@@ -15,4 +15,4 @@ Build with `cargo build --release`. Select a serial port with `ESPFLASH_PORT` fo
 
 Record each actual experiment with date, board revision, commit, optimization profile, dependency revisions, test conditions, method, result and uncertainty. Record the final application image separately from ELF debug data. Below 4 MiB is comfortable, 4–5 MiB warrants monitoring, 5–5.5 MiB warrants investigation and above 5.5 MiB calls for optimization before the 6 MiB boundary. These are planning thresholds.
 
-See [build evidence](../docs/bring-up.md) for image sizes. Board measurements remain open. Future measurements include peak task stacks, Wi-Fi/BLE coexistence, DEFLATE time and ratio, rendering peak memory, crypto costs and radio delivery by payload size. Keep real network information, device IDs and raw logs private.
+See [bring-up evidence](../docs/bring-up.md) for image sizes and the first USB boot. Runtime heap and stack margins still need measurement. Future measurements include Wi-Fi/BLE coexistence, DEFLATE time and ratio, rendering peak memory, crypto costs and radio delivery by payload size. Keep real network information, device IDs and raw logs private.

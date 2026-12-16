@@ -1,153 +1,212 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hopaganda Relay</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f4efe6;color:#201d1a;font:16px/1.45 system-ui,sans-serif}
-main,header,nav{max-width:970px;margin:auto;padding:0 20px}header,.row,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{justify-content:space-between}header img{width:242px;margin-left:-18px}nav{gap:0;overflow:auto;flex-wrap:nowrap}
-nav button{background:none;color:inherit;border:0;border-bottom:3px solid transparent;white-space:nowrap}
-nav button[aria-current=true]{border-color:#c91e30;color:#b21228}nav button:hover{background:#e8e1d7}
-main{padding-bottom:4rem}section{margin-top:24px}article,fieldset{min-width:0;background:#fffefa;border:1px solid #dcd5c9;border-radius:12px;padding:20px;margin:14px 0}
-h1,h2,p{margin:0 0 .65rem}h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.04em}h2{font-size:19px}
-label,legend{display:block;font-size:14px;font-weight:650}label{margin-bottom:14px}
-input,textarea,button{font:inherit;border:1px solid #bdb5ab;border-radius:7px;padding:10px 13px}
-input,textarea{display:block;width:100%;margin-top:5px;font-weight:400;font-size:16px;color:inherit;background:white}
-input[type=checkbox]{display:inline;width:auto}textarea{resize:vertical}button{background:white;cursor:pointer;font-weight:650;font-size:15px;min-height:44px}
-button:hover{background:#f4efe6}.primary{background:#bc172d;color:white;border-color:#bc172d}.primary:hover{background:#971225}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:0 16px}
-small,.hint,output{color:#655e55;font-size:14px}small{display:block}.tag{font:bold 12px monospace;letter-spacing:1px}
-#notice{position:sticky;top:6px;z-index:1;background:#24211d;color:white;border-radius:8px;padding:12px}
-#notice:empty{display:none}strong{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere}
-summary{cursor:pointer;font-weight:650;margin-bottom:12px}details{margin-top:14px}#login{flex:1;max-width:365px}#token{flex:1;min-width:125px;margin:0}
-@media(max-width:650px){header{gap:0;display:block}header img{width:208px}#login{margin-bottom:14px}article,fieldset{padding:14px}main,nav,header{padding-inline:14px}}
-</style></head>
-<body><header><img src="/logo.png" alt="Hopaganda">
-<form class="row" id="login"><input type="password" id="token" autocomplete="off" placeholder="Access token" aria-label="Access token"><button>Unlock</button></form></header>
-<nav id="tabs"><button data-tab="overview">Overview</button><button data-tab="content">Content</button><button data-tab="settings">Settings</button><button data-tab="tools">Maintenance</button></nav>
-<main><p id="notice" role="status"></p>
-<section id="overview"><span class="tag" id="device">RELAY</span><h1>Relay overview</h1>
-<div class="grid" id="cards"></div>
-<article><h2>Local display</h2><p>The OLED previews saved text. External signs are unavailable in this release.</p>
-<div class="row"><button data-job="identify">Identify relay</button><button data-job="self-test">Test screen</button></div></article>
-<article><h2>Recent events</h2><pre id="events">Unlock to view recent activity.</pre></article></section>
-<section id="content" hidden><h1>Default message</h1>
-<article><label>Plain text<textarea id="message" rows="7"></textarea></label>
-<p><output id="size"></output></p><div class="row"><button class="primary" id="publish">Save message</button>
-<button id="remove">Use welcome</button><button id="blank">Blank screen</button></div>
-<details><summary>Saved preview</summary><pre id="preview"></pre></details></article>
-<article><h2>Welcome fallback</h2><p class="hint">Leave empty to show relay identification.</p>
-<label>Welcome text<textarea rows="3" id="welcome"></textarea></label><button id="saveWelcome">Save welcome</button></article></section>
-<section id="settings" hidden><h1>Relay settings</h1>
-<p>Enter up to three networks in priority order. Leave secret fields empty to keep saved credentials for the same network or broker.</p>
-<form id="config" autocomplete="off"><div id="networks"></div>
-<article><h2>Device</h2><div class="grid"><label>Hostname<input id="hostname"></label>
-<label>NTP server<input id="ntp" placeholder="Optional"></label>
-<label>OLED timeout in seconds<input id="oled_timeout" type="number" min="0" max="86400" value="120"><small>Zero keeps it on.</small></label></div>
-<label><input id="content_enabled" type="checkbox" checked> Allow local content submissions</label>
-<label>New admin token<input type="password" id="admin_token" minlength="16" maxlength="128"><small>Use 16–128 printable ASCII characters without spaces. Keep a copy to unlock settings.</small></label>
-<label>New content token<input type="password" id="content_token" minlength="16" maxlength="128"></label></article>
-<article><h2>Optional MQTT broker</h2>
-<label>Broker URI<input id="uri" placeholder="mqtts://broker.example:8883"></label>
-<label>Topic root<input id="root" value="hopaganda/v1"></label>
-<div class="grid"><label>Username<input id="username"></label><label>Password<input type="password" id="password"></label></div>
-<label>Private CA certificate in PEM format<textarea id="ca" rows="3"></textarea></label>
-<label><input id="allow_plaintext" type="checkbox"> Allow development MQTT without TLS</label></article>
-<button class="primary">Save settings</button> <small>Network and time changes restart the relay.</small></form></section>
-<section id="tools" hidden><h1>Maintenance</h1>
-<article><h2>Full backup</h2><p>Connect to the physical recovery AP and unlock with your admin token. Backups contain private keys and network passwords. Store them securely.</p>
-<button id="backup">Download backup</button><hr><label>Same-device backup<input type="file" id="file"></label><button id="restore">Restore and restart</button></article>
-<article><h2>Development update</h2><p>Only use a trusted, isolated network. HTTP updates are unsigned.</p>
-<label>Image URL<input id="url" type="url" placeholder="http://192.0.2.1/relay.bin"></label><button id="ota">Start update</button></article>
-<article><h2>Diagnostics</h2><button id="diagnostics">Refresh diagnostics</button><pre id="details"></pre></article></section>
-</main><script>
-'use strict';
-const el=id=>document.getElementById(id);
-let token='',timer,active='overview',first=true;
-function notify(s){el('notice').textContent=s;clearTimeout(timer);timer=setTimeout(()=>el('notice').textContent='',7000)}
-function run(fn){return async e=>{if(e)e.preventDefault();try{await fn(e)}catch(err){notify(err.message)}}}
-async function api(path,method='GET',body){
- const headers={'X-Hopaganda':'1','Content-Type':'application/json'};
- if(token)headers.Authorization='Bearer '+token;
- const r=await fetch('/api/v1/'+path,{method,headers,cache:'no-store',body:typeof body==='string'?body:JSON.stringify(body)});
- if(!r.ok){const detail=await r.json().catch(()=>({}));throw Error(detail.error||('Request failed ('+r.status+')'))}
- return path==='backup'?r.blob():r.json()
-}
-const fieldNames={ssid:'Network name',password:'Password',username:'Enterprise username',identity:'Outer identity',server_domain:'Enterprise server domain',ca:'Enterprise CA certificate (PEM)',address:'IPv4 address',mask:'Subnet mask',gateway:'Gateway',dns:'DNS server'};
-for(let i=0;i<3;i++){
- const card=document.createElement('article');
- card.innerHTML='<h2>Wi-Fi '+(i+1)+'</h2><div class="grid"></div><details><summary>Enterprise and fixed IPv4</summary><div class="grid"></div></details>';
- for(const [key,title] of Object.entries(fieldNames)){
-  const label=document.createElement('label'),input=document.createElement(key==='ca'?'textarea':'input');
-  label.textContent=title;input.id=i+key;if(key==='password')input.type='password';
-  label.append(input);card.querySelectorAll('.grid')[['ssid','password'].includes(key)?0:1].append(label)
- }
- el('networks').append(card)
-}
-function read(keys,prefix=''){
- const values={};
- for(const k of keys){
-  const node=el(prefix+k);
-  if(!node.value && ['username','password','ca','identity','content_token','admin_token'].includes(k))continue;
-  values[k]=node.type==='checkbox'?node.checked:node.type==='number'?Number(node.value):node.value
- }
- return values
-}
-function fill(values,prefix=''){for(const [k,v] of Object.entries(values)){
- const node=el(prefix+k);if(!node||typeof v==='object')continue;
- if(node.type==='checkbox')node.checked=v;else node.value=v
-}}
-async function loadConfig(){
- const s=await api('settings');el('config').reset();fill(s);fill(s.mqtt);s.profiles.forEach((v,i)=>fill(v,String(i)))
-}
-function editor(){return {template_id:1,template_revision:1,values:{text:el('message').value}}}
-async function measure(){
- try{const m=await api('content/size','POST',editor());el('size').textContent=m.bytes+' / 4096 bytes'+(m.bytes>m.radio_target?' · Above the future radio target':'')}
- catch(e){el('size').textContent=e.message}
-}
-async function loadContent(){
- const c=await api('content');el('preview').textContent=c.preview;el('message').value=c.directive.set??'';
- el('welcome').value=await api('settings').then(s=>s.welcome).catch(()=>'');await measure()
-}
-async function show(id){
- active=id;
- for(const section of document.querySelectorAll('section'))section.hidden=section.id!==id;
- for(const button of document.querySelectorAll('[data-tab]'))button.setAttribute('aria-current',button.dataset.tab===id);
- if(id==='settings')await loadConfig();
- if(id==='content')await loadContent();
- if(id==='overview')await refresh()
-}
-async function refresh(){
- const s=await api('status'),m=s.system;
- el('device').textContent='RELAY '+s.device+' / v'+s.firmware;
- el('cards').replaceChildren();
- for(const [k,v] of Object.entries({'Network':s.maintenance?'Setup AP':m.wifi?'Connected':'Reconnecting','Address':m.ip,'MQTT':m.mqtt?'Online':'Offline','Last revision':s.revision,'Uptime':Math.floor(s.uptime_s/60)+' min','Time':s.time_known?'Set':'Unknown','OLED':m.oled?'Ready':'Unavailable','Update':m.ota<0?'Failed':m.ota?'Downloading':'Idle'})){
-  const card=document.createElement('article'),label=document.createElement('small'),value=document.createElement('strong');
-  label.textContent=k;value.textContent=v;card.append(label,value);el('cards').append(card)
- }
- if(m.restricted){notify('Storage error. The relay is read-only. Check the USB console.');return}
- if(first){first=false;if(s.maintenance&&!s.admin_required)await show('settings')}
- if(active==='overview'&&(token||s.maintenance))el('events').textContent=(await api('events')).reverse().map(e=>e[0]+'s  '+e[1]).join('\n')
-}
-for(const button of document.querySelectorAll('[data-tab]'))button.onclick=run(()=>show(button.dataset.tab));
-for(const button of document.querySelectorAll('[data-job]'))button.onclick=run(async()=>{await api(button.dataset.job,'POST');notify('Request queued')});
-el('login').onsubmit=run(async()=>{token=el('token').value;el('token').value='';await show(active);notify('Access token updated')});
-el('config').onsubmit=run(async()=>{
- const s=read(['hostname','ntp','oled_timeout','content_enabled','admin_token','content_token']);
- s.profiles=[0,1,2].map(i=>read(Object.keys(fieldNames),String(i))).filter(p=>p.ssid);
- s.mqtt=read(['uri','username','password','root','ca','allow_plaintext']);
- if(s.profiles.length&&!s.admin_token&&!token&&!confirm('Without an admin token, settings will require the physical recovery AP. Continue?'))return;
- const r=await api('settings','PUT',s);if(s.admin_token)token=s.admin_token;
- el('config').reset();notify(r.restart?'Saved. Reconnect at the new address.':'Settings saved');if(!r.restart)await loadConfig()
-});
-let typing;
-el('message').oninput=()=>{clearTimeout(typing);typing=setTimeout(measure,300)};
-for(const [id,path,method] of [['publish','content','PUT'],['remove','content','DELETE'],['blank','content/blank','POST']]){
- el(id).onclick=run(async()=>{const r=await api(path,method,id==='publish'?editor():undefined);notify((r.changed?'Accepted':'Unchanged')+' · revision '+r.revision);await loadContent()})
-}
-el('saveWelcome').onclick=run(async()=>{await api('settings','PUT',{welcome:el('welcome').value});notify('Welcome saved')});
-el('diagnostics').onclick=run(async()=>{el('details').textContent=JSON.stringify(await api('diagnostics'),null,2)});
-el('backup').onclick=run(async()=>{const a=document.createElement('a');a.href=URL.createObjectURL(await api('backup','POST'));a.download='relay.backup';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)});
-el('restore').onclick=run(async()=>{const file=el('file').files[0];if(!file||file.size>98304)throw Error('Select a backup up to 96 KiB');if(confirm('Replace all settings and content?')){await api('restore','POST',await file.text());notify('Restored. Restarting.')}});
-el('ota').onclick=run(async()=>{if(confirm('Install this development image?')){await api('ota','POST',{url:el('url').value});notify('Update queued');await show('overview')}});
-run(()=>show('overview'))();setInterval(()=>{if(active==='overview'&&!document.hidden)refresh().catch(()=>{})},5000);
-</script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopaganda Relay</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/index.css">
+  <script src="/form.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="masthead">
+      <div class="brand"><img src="/logo.png" alt="Hopaganda" width="1200" height="560"></div>
+      <form class="row" id="login">
+        <input type="password" id="token" autocomplete="off" placeholder="Access token" aria-label="Access token">
+        <button type="submit">Unlock</button>
+        <button type="button" id="lock" hidden>Lock</button>
+      </form>
+    </header>
+
+    <nav class="tabs" aria-label="Relay sections">
+      <button type="button" data-tab="overview" aria-current="true">Overview</button>
+      <button type="button" data-tab="content">Content</button>
+      <button type="button" data-tab="settings">Settings</button>
+      <button type="button" data-tab="tools">Maintenance</button>
+    </nav>
+
+    <main>
+      <p id="notice" role="status"></p>
+
+      <section id="overview">
+        <span class="device-id" id="device">RELAY</span>
+        <h1>Relay overview</h1>
+        <div class="grid" id="cards"></div>
+
+        <article class="panel">
+          <h2>Local display</h2>
+          <p>The OLED previews saved text. External signs are unavailable in this release.</p>
+          <div class="row">
+            <button type="button" data-job="identify">Identify relay</button>
+            <button type="button" data-job="self-test">Test screen</button>
+          </div>
+        </article>
+
+        <article class="panel">
+          <h2>Recent events</h2>
+          <pre id="events">Unlock to view recent activity.</pre>
+        </article>
+      </section>
+
+      <section id="content" hidden>
+        <h1>Default message</h1>
+
+        <article class="panel">
+          <label>
+            Plain text
+            <textarea id="message" rows="7"></textarea>
+          </label>
+          <p><output id="size" for="message"></output></p>
+          <div class="row">
+            <button type="button" class="primary" id="publish">Save message</button>
+            <button type="button" id="remove">Use welcome</button>
+            <button type="button" id="blank">Blank screen</button>
+          </div>
+          <details>
+            <summary>Saved preview</summary>
+            <pre id="preview"></pre>
+          </details>
+        </article>
+
+        <article class="panel">
+          <h2>Welcome fallback</h2>
+          <p class="hint">Leave empty to show relay identification.</p>
+          <label>
+            Welcome text
+            <textarea id="welcome" rows="3"></textarea>
+          </label>
+          <button type="button" id="saveWelcome">Save welcome</button>
+        </article>
+      </section>
+
+      <section id="settings" hidden>
+        <h1>Relay settings</h1>
+        <p>Enter up to three networks in priority order. Leave secret fields empty to keep saved credentials
+          for the same network or broker.</p>
+
+        <form id="config" autocomplete="off">
+          <div id="networks"></div>
+
+          <article class="panel">
+            <h2>Device</h2>
+            <div class="grid">
+              <label>
+                Hostname
+                <input id="hostname">
+              </label>
+              <label>
+                NTP server
+                <input id="ntp" placeholder="Default pool">
+                <small>Leave blank to use the public NTP pool. For offline use, enter a local server.</small>
+              </label>
+              <label>
+                OLED timeout in seconds
+                <input id="oled_timeout" type="number" min="0" max="86400" value="120">
+                <small>Zero keeps it on.</small>
+              </label>
+            </div>
+            <label>
+              <input id="content_enabled" type="checkbox" checked>
+              Allow local content submissions
+            </label>
+            <label>
+              New admin token
+              <input type="password" id="admin_token" minlength="16" maxlength="128">
+              <small>Use 16–128 printable ASCII characters without spaces. Keep a copy to unlock settings.</small>
+            </label>
+            <label>
+              New content token
+              <input type="password" id="content_token" minlength="16" maxlength="128">
+            </label>
+          </article>
+
+          <article class="panel">
+            <h2>Optional MQTT broker</h2>
+            <label>
+              Broker URI
+              <input id="uri" placeholder="mqtts://broker.example:8883">
+            </label>
+            <label>
+              Topic root
+              <input id="root" value="hopaganda/v1">
+            </label>
+            <div class="grid">
+              <label>
+                Username
+                <input id="username">
+              </label>
+              <label>
+                Password
+                <input type="password" id="password">
+              </label>
+            </div>
+            <label>
+              Private CA certificate in PEM format
+              <textarea id="ca" rows="3"></textarea>
+            </label>
+            <label>
+              <input id="allow_plaintext" type="checkbox">
+              Allow development MQTT without TLS
+            </label>
+          </article>
+
+          <div class="row">
+            <button class="primary" type="submit">Save settings</button>
+            <small>Network and time changes restart the relay.</small>
+          </div>
+        </form>
+      </section>
+
+      <section id="tools" hidden>
+        <h1>Maintenance</h1>
+
+        <article class="panel">
+          <h2>Full backup</h2>
+          <p>Unlock with your admin token on a trusted network.
+            Backups contain private keys and network passwords. Store them securely.</p>
+          <button type="button" id="backup">Download backup</button>
+          <hr>
+          <label>
+            Relay backup
+            <input type="file" id="file" accept=".backup,.json,application/json">
+          </label>
+          <label>
+            <input type="checkbox" id="replacement" aria-describedby="replacement-hint">
+            Restore to replacement hardware
+          </label>
+          <p id="replacement-hint"><small>Keeps this relay’s device ID. Configure MQTT for the new device after restore.</small></p>
+          <button type="button" id="restore">Restore and restart</button>
+        </article>
+
+        <article class="panel danger">
+          <h2>Development update</h2>
+          <p>Only use a trusted, isolated network. HTTP updates are unsigned.</p>
+          <label>
+            Image URL
+            <input id="url" type="url" placeholder="http://192.0.2.1/relay.bin">
+          </label>
+          <button type="button" id="ota">Start update</button>
+        </article>
+
+        <article class="panel">
+          <h2>Diagnostics</h2>
+          <button type="button" id="diagnostics">Refresh diagnostics</button>
+          <pre id="details"></pre>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <template id="network-profile">
+    <article class="panel">
+      <h2>Wi-Fi</h2>
+      <div class="grid" data-fields="basic"></div>
+      <details>
+        <summary>Enterprise and fixed IPv4</summary>
+        <div class="grid" data-fields="advanced"></div>
+      </details>
+    </article>
+  </template>
+</body>
+</html>

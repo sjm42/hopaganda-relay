@@ -16,6 +16,9 @@ Read the current [milestone](https://github.com/sjm42/hopaganda-proto/blob/maste
 
 Read [hardware](notes/hardware.md), [service design](notes/firmware-design.md), [REST](docs/api.md) and the [shared protocol](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md). The 0.1.0 goal is Wi-Fi, diagnostics and persistent local content. The OLED is a viewer only. No BLE or radio service yet. No mDNS, Docker, meter functionality or speculative drivers.
 
+Use a Tokio current-thread runtime and Axum for the relay web server. Follow the sibling `esp32clock` project
+for Mio's ESP-IDF poll setup, eventfd and embedded gzip assets.
+
 Use the local ESP Rust toolchain for `xtensa-esp32s3-espidf` and an explicitly tested ESP-IDF version. Evaluate the sibling project's actual 6.1 baseline rather than relying on stale notes. Keep dependencies ordinary and record application lockfiles. Build size-optimized with LTO. Use typed errors at interfaces, useful context at boundaries and bounded queues. Never hold a shared lock over network or hardware waits. Recoverable errors stay inside owning services. A supervised return is fatal.
 
 Run `cargo check`, `cargo clippy` and `cargo build --release` for the configured S3 target. Record image and memory size. Test portable logic on Linux where straightforward. The operator normally runs the supplied flash command with `ESPFLASH_PORT` and reports observations. No device action without explicit assignment. Check physical patterns, restart persistence, network outage and OTA according to the milestone.

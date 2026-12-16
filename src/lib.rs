@@ -211,16 +211,22 @@ impl<S: Store> Relay<S> {
     }
 
     fn verify(&self, data: &[u8]) -> Result<Snapshot> {
+        self.verify_archive(data, Some(self.id))
+    }
+
+    fn verify_archive(&self, data: &[u8], expected_device: Option<DeviceId>) -> Result<Snapshot> {
         if data.len() > MAX_ARCHIVE {
             return Err(Error::TooLarge);
         }
         guard_json(data, true)?;
         let Archive { state, sha256 } = serde_json::from_slice(data)?;
+        let device = state.device.parse::<DeviceId>().map_err(|_| Error::Version)?;
         // A previous slot must still be able to read a compatible trial record.
         if !ota_allowed(&state.firmware, &state.firmware)
             || state.schema != SCHEMA
             || state.model != MODEL
-            || state.device != self.id.to_string()
+            || state.device != device.to_string()
+            || expected_device.is_some_and(|expected| device != expected)
         {
             return Err(Error::Version);
         }
@@ -228,12 +234,8 @@ impl<S: Store> Relay<S> {
             return Err(Error::Integrity);
         }
         state.settings.validate()?;
-        if state.sources.len() > 3
-            || state
-                .sources
-                .keys()
-                .any(|topic| !self.topics(&state.settings).contains(topic))
-        {
+        let topics = Self::topics(device, &state.settings);
+        if state.sources.len() > 3 || state.sources.keys().any(|topic| !topics.contains(topic)) {
             return Err(Error::Integrity);
         }
         if state.revision == 0 {
@@ -241,7 +243,10 @@ impl<S: Store> Relay<S> {
                 return Err(Error::Integrity);
             }
         } else {
-            wire::encoded_len(&Message::Content(self.content(&state)))?;
+            wire::encoded_len(&Message::Content(Content {
+                target: Target::Relay(device),
+                ..self.content(&state)
+            }))?;
         }
         Ok(state)
     }
@@ -284,8 +289,8 @@ impl<S: Store> Relay<S> {
         }))?)
     }
 
-    fn topics(&self, settings: &Settings) -> [String; 3] {
-        ["", "/json", "/text"].map(|suffix| format!("{}/relay/{}/set{suffix}", settings.mqtt.root, self.id))
+    fn topics(device: DeviceId, settings: &Settings) -> [String; 3] {
+        ["", "/json", "/text"].map(|suffix| format!("{}/relay/{device}/set{suffix}", settings.mqtt.root))
     }
 
     pub fn mqtt(
@@ -302,7 +307,7 @@ impl<S: Store> Relay<S> {
         if payload.len() > 16384 {
             return Err(Error::TooLarge);
         }
-        let topics = self.topics(&self.state.settings);
+        let topics = Self::topics(self.id, &self.state.settings);
         let directive = if topic == topics[0] {
             match wire::decode_content(payload, Target::Relay(self.id))?.operation {
                 Operation::PlainText(text) => Directive::Set(text.into_owned()),

@@ -39,6 +39,7 @@ struct Status {
     oled: AtomicBool,
     expander: AtomicBool,
     started: AtomicBool,
+    http_listening: AtomicBool,
     pending: AtomicBool,
     ota: AtomicI32,
     rssi: AtomicI32,
@@ -236,9 +237,25 @@ pub fn run() -> anyhow::Result<()> {
             unsafe { sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) } as u32,
             Relaxed,
         );
+        if wifi.as_ref().is_ok_and(thread::JoinHandle::is_finished)
+            || broker.as_ref().is_ok_and(thread::JoinHandle::is_finished)
+        {
+            anyhow::bail!("A supervised service stopped");
+        }
+        if server.as_ref().is_ok_and(thread::JoinHandle::is_finished)
+            && let Ok(server) = server
+        {
+            server.join().map_err(|_| anyhow::anyhow!("HTTP service panicked"))??;
+            anyhow::bail!("HTTP service stopped");
+        }
         if s.pending.load(Relaxed) && seconds() - start >= 8 {
             let mut ota = EspOta::new()?;
-            if cfg!(rollback_probe) || !ready || !s.started.load(Relaxed) || ota.mark_running_slot_valid().is_err() {
+            if cfg!(rollback_probe)
+                || !ready
+                || !s.started.load(Relaxed)
+                || !s.http_listening.load(Relaxed)
+                || ota.mark_running_slot_valid().is_err()
+            {
                 return Err(ota.mark_running_slot_invalid_and_reboot().into());
             }
             s.pending.store(false, Relaxed);
@@ -246,11 +263,6 @@ pub fn run() -> anyhow::Result<()> {
         if device.reboot.load(Relaxed) && s.ota.load(Relaxed) != 1 {
             wait(1000);
             esp_idf_svc::hal::reset::restart();
-        }
-        if wifi.as_ref().is_ok_and(thread::JoinHandle::is_finished)
-            || broker.as_ref().is_ok_and(thread::JoinHandle::is_finished)
-        {
-            anyhow::bail!("A supervised service stopped");
         }
         if watching {
             unsafe { sys::esp_task_wdt_reset() };

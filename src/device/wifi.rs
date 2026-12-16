@@ -15,6 +15,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+const AP_PASSWORD_LEN: usize = 8; // Minimum WPA2-Personal passphrase length.
+
 impl Device {
     pub(super) fn print_setup(&self) {
         if let Some((name, password)) = self.status.ap.get() {
@@ -43,7 +45,7 @@ pub(super) fn start(modem: Modem<'static>, d: Arc<Device>) -> anyhow::Result<thr
     wifi.start()?;
     // Generate the per-boot password while radio entropy is available.
     let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let password: String = (0..16)
+    let password: String = (0..AP_PASSWORD_LEN)
         .map(|_| alphabet[(unsafe { sys::esp_random() } % 32) as usize] as char)
         .collect();
     let name = format!("Hopaganda-{}", &d.id[6..]);
@@ -74,14 +76,11 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
     if host.is_empty() {
         host = format!("hg-relay-{}", &d.id[6..]);
     }
-    let _clock = if ntp.is_empty() {
-        None
-    } else {
-        let mut conf = SntpConf::default();
-        conf.servers.fill("");
-        conf.servers[0] = &ntp;
-        EspSntp::new(&conf).ok()
-    };
+    let mut time_config = SntpConf::default();
+    if !ntp.is_empty() {
+        time_config.servers.fill("");
+        time_config.servers[0] = &ntp;
+    }
     let s = &d.status;
     let mut index = 0;
     let mut alternate = false;
@@ -114,6 +113,7 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                 s.started.store(true, Relaxed);
                 let start = seconds();
                 let mut joined = false;
+                let mut clock = None;
                 while !d.request_ap.load(Relaxed) && (s.connected.load(Relaxed) || seconds() - start < 18) {
                     if wifi.driver().is_sta_connected().unwrap_or(false) {
                         if !joined {
@@ -124,6 +124,13 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                             s.rssi.store(ap.signal_strength.into(), Relaxed);
                         }
                         let address = address(wifi.sta_netif());
+                        if address.is_some() && !s.connected.load(Relaxed) && clock.is_none() {
+                            // Start once DNS and routing are available. The service retries in the background.
+                            match EspSntp::new(&time_config) {
+                                Ok(sntp) => clock = Some(sntp),
+                                Err(error) => eprintln!("Could not start SNTP: {error}"),
+                            }
+                        }
                         if let Ok(mut ip) = s.address.lock() {
                             *ip = address;
                         }
@@ -133,6 +140,7 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                     }
                     wait(300);
                 }
+                drop(clock);
                 let _ = wifi.disconnect();
                 let _ = wifi.stop();
             }

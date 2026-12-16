@@ -172,7 +172,7 @@ fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
     setup(&mut r);
     r.mqtt(&format!("{TOPIC}/text"), b"visitor-secret", true, 1, None)
         .unwrap();
-    let backup = call(&mut r, "POST", "backup", &[], ADMIN, true);
+    let backup = call(&mut r, "POST", "backup", &[], ADMIN, false);
     assert_eq!(backup.status, 200);
     for secret in [
         "dummy-secret",
@@ -195,18 +195,18 @@ fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
     let mut bad: Value = serde_json::from_slice(&backup.body).unwrap();
     bad["state"]["settings"]["private_key"] = json!("tampered");
     assert_eq!(
-        call(&mut fresh, "POST", "restore", bad.to_string().as_bytes(), ADMIN, true).status,
+        call(&mut fresh, "POST", "restore", bad.to_string().as_bytes(), ADMIN, false).status,
         409
     );
     fresh.store.fail = true;
     assert_eq!(
-        call(&mut fresh, "POST", "restore", &backup.body, ADMIN, true).status,
+        call(&mut fresh, "POST", "restore", &backup.body, ADMIN, false).status,
         500
     );
     assert_eq!(fresh.store.bytes, before);
     fresh.store.fail = false;
     assert_eq!(
-        call(&mut fresh, "POST", "restore", &backup.body, ADMIN, true).action,
+        call(&mut fresh, "POST", "restore", &backup.body, ADMIN, false).action,
         Action::Restart
     );
     assert_eq!(fresh.store.bytes, backup.body);
@@ -219,16 +219,119 @@ fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
 }
 
 #[test]
+fn replacement_restores_settings_and_content_under_the_new_identity() {
+    const DESTINATION: DeviceId = DeviceId([1; 6]);
+    const TEMP_ADMIN: &str = "temporary-admin-token";
+    let mut source = boot(None);
+    setup(&mut source);
+    assert_eq!(
+        config(
+            &mut source,
+            json!({"ntp":"ntp.example.test","mqtt":{"username":"original-relay"}})
+        )
+        .status,
+        200
+    );
+    source
+        .mqtt(&format!("{TOPIC}/text"), b"Saved message", true, 1, Some(1234))
+        .unwrap();
+    let backup = call(&mut source, "POST", "backup", &[], ADMIN, false);
+    assert_eq!(
+        call(&mut source, "POST", "restore/replacement", &backup.body, ADMIN, false).status,
+        409
+    );
+
+    let mut dest = Relay::open(DESTINATION, Memory::default(), None).unwrap();
+    assert_eq!(
+        config(
+            &mut dest,
+            json!({"admin_token":TEMP_ADMIN,"private_key":"replacement-key"})
+        )
+        .status,
+        200
+    );
+    let before = dest.store.bytes.clone();
+    assert_eq!(
+        call(&mut dest, "POST", "restore", &backup.body, TEMP_ADMIN, false).status,
+        409
+    );
+    let mut tampered: Value = serde_json::from_slice(&backup.body).unwrap();
+    tampered["state"]["settings"]["hostname"] = json!("tampered");
+    assert_eq!(
+        call(
+            &mut dest,
+            "POST",
+            "restore/replacement",
+            tampered.to_string().as_bytes(),
+            TEMP_ADMIN,
+            false
+        )
+        .status,
+        409
+    );
+    dest.store.fail = true;
+    assert_eq!(
+        call(
+            &mut dest,
+            "POST",
+            "restore/replacement",
+            &backup.body,
+            TEMP_ADMIN,
+            false
+        )
+        .status,
+        500
+    );
+    assert_eq!(dest.store.bytes, before);
+    dest.store.fail = false;
+    let restored = call(
+        &mut dest,
+        "POST",
+        "restore/replacement",
+        &backup.body,
+        TEMP_ADMIN,
+        false,
+    );
+    assert_eq!(restored.status, 200);
+    assert_eq!(restored.action, Action::Restart);
+
+    let mut reopened = Relay::open(DESTINATION, Memory::default(), Some(&dest.store.bytes)).unwrap();
+    assert_eq!(reopened.state.device, DESTINATION.to_string());
+    assert_eq!(reopened.state.settings.profiles[0].password, "wifi-secret");
+    assert_eq!(reopened.state.settings.ntp, "ntp.example.test");
+    assert_eq!(reopened.preview_text(), "Saved message");
+    assert_eq!(reopened.state.revision, source.state.revision);
+    assert_eq!(reopened.state.issued_at, source.state.issued_at);
+    assert_eq!(reopened.state.settings.private_key, "replacement-key");
+    assert!(reopened.state.sources.is_empty());
+    assert!(reopened.state.settings.mqtt.uri.is_empty());
+    assert!(reopened.state.settings.mqtt.username.is_empty());
+    assert!(reopened.state.settings.mqtt.password.is_empty());
+    assert_eq!(
+        call(&mut reopened, "GET", "settings", &[], TEMP_ADMIN, false).status,
+        403
+    );
+    assert_eq!(call(&mut reopened, "GET", "settings", &[], ADMIN, false).status, 200);
+}
+
+#[test]
 fn privileges_and_local_control() {
     let mut r = boot(None);
     setup(&mut r);
     assert_eq!(call(&mut r, "GET", "status", &[], "", false).status, 200);
     assert_eq!(call(&mut r, "GET", "content", &[], "", false).status, 401);
     assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 201);
-    for path in ["backup", "restore", "ota", "self-test", "identify"] {
+    for path in ["ota", "self-test", "identify"] {
         assert_eq!(call(&mut r, "POST", path, &[], EDIT, true).status, 403);
     }
-    assert_eq!(call(&mut r, "POST", "backup", &[], ADMIN, false).status, 403);
+    let mut unconfigured = boot(None);
+    for path in ["backup", "restore", "restore/replacement"] {
+        assert_eq!(call(&mut r, "POST", path, &[], EDIT, true).status, 403);
+        assert_eq!(call(&mut r, "POST", path, &[], EDIT, false).status, 403);
+        assert_eq!(call(&mut r, "POST", path, &[], "", false).status, 401);
+        assert_eq!(call(&mut unconfigured, "POST", path, &[], "", true).status, 403);
+    }
+    assert_eq!(call(&mut r, "POST", "backup", &[], ADMIN, true).status, 200);
     assert_eq!(call(&mut r, "GET", "settings", &[], EDIT, false).status, 403);
     assert_eq!(config(&mut r, json!({"content_enabled":false})).status, 200);
     assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 403);

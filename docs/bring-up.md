@@ -24,6 +24,9 @@ Cargo writes the ELF to `target/xtensa-esp32s3-espidf/<profile>/hopaganda-relay`
 in `sdkconfig.defaults`. Use `./make_ota_image` to package the release ELF as
 `target/xtensa-esp32s3-espidf/release/hopaganda-relay.bin`.
 
+The web UI sources are `web/index.html`, `web/index.css` and `web/form.js`. The build embeds their
+gzip versions along with the compressed logo and favicon.
+
 For Linux tests, use stable Rust and select the host explicitly. Build the CLI from its own directory so
 Cargo uses the protocol checkout's configuration. The integration test runs it through pipes without a broker.
 
@@ -54,16 +57,21 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    ```
 
 2. Check for `Hopaganda 0.1.0 IDF v6.1`, flash 16777216, PSRAM 8388608 and slot `ota_0`.
+   Check for `Axum HTTP server listening on port 80` on the console.
    Confirm the actual memory values on the unit. Release the serial port before flashing again.
-   With no profiles, use the displayed AP and generated password. If the OLED did not initialize, use
-   the private native USB console. Join the AP and open `http://10.42.42.1/`. The AP stays up until provisioned.
-3. Save an admin token before enabling an infrastructure connection. Verify Identify and Test screen,
+   With no profiles, use the displayed AP and its generated eight-character WPA2 passphrase. If the OLED
+   did not initialize, use the private native USB console. Join the AP and open `http://10.42.42.1/`.
+   The AP stays up until provisioned.
+3. Save an admin token before enabling an infrastructure connection. Unlock, force-reload the page
+   in the same tab, and confirm the token still works. Use Lock and verify the settings require
+   unlocking again. Verify Identify and Test screen,
    including the corners, checkerboard offset and active-low LED. Configure a welcome message and a default.
    Test `Hi`, `Å`, a repeated submission, an explicit blank and removal. Check the five-second OLED preview,
    short USER press, idle timeout and a power cycle. A repeated submission must keep its revision and time.
    The OLED clips and substitutes unsupported glyphs. It never advances delivery state.
 4. Save three profiles in priority order. Try Personal, an Enterprise test network with its CA and server domain,
-   DHCP, a spare fixed IPv4 address, IPv6 SLAAC and a local NTP server without Internet. Settings that affect
+   DHCP, a spare fixed IPv4 address, IPv6 SLAAC and a local NTP server without Internet. With Internet access,
+   also clear the NTP field and check that Time becomes Set using the default pool. Settings that affect
    Wi-Fi or time restart the device. Confirm fallback and recovery after Wi-Fi loss without a reset or automatic AP.
    Use the numeric address shown on the OLED. A three-second USER hold followed by release requests the protected
    recovery AP. Configured devices return to station mode after 15 idle minutes. Check the missing-OLED fallback.
@@ -72,11 +80,20 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    Retain A on one input, save B through REST, power-cycle and confirm that B survives replay. A new live A must
    replace B. Repeat for all three formats and test lost broker, NTP and malformed messages independently.
    Record free internal heap, minimum heap, main task stack margin and reset reasons in diagnostics.
-6. On the recovery AP use the admin token to export a backup with a dummy private key. Store it privately.
-   Check denial for a content token and a corrupted archive. On a disposable unit, hold USER ten seconds,
-   release, then press and release again within eight seconds to confirm reset. Waiting cancels.
-   Rejoin the new setup AP, set a temporary admin token and restore on the same board. Verify the original
-   settings, keys and input history. Test interruptions during writes and reset. Unknown storage schemas enter
+6. On trusted station Wi-Fi, unlock with the admin token and use **Maintenance → Download backup**.
+   Include a dummy private key and store the backup privately. Check that a content token cannot download
+   or restore it, and that a corrupted archive is rejected. Restore using the admin token on the same network
+   and confirm the relay restarts with the saved settings, content, keys and input history.
+
+   For a replacement, take the old relay offline before reusing its network settings. Join the new relay's
+   setup AP and set a temporary admin token. Unlock with it, select the archive in **Maintenance** and check
+   **Restore to replacement hardware**. After restart, reconnect at the address shown on the OLED and unlock
+   with the admin token from the archive. Confirm that the saved settings and content returned, the new relay's
+   ID stayed the same and MQTT is disabled. Configure broker access and publishers for the new device ID.
+
+   On a disposable unit, hold USER ten seconds, release, then press and release again within eight seconds to
+   confirm reset. Waiting cancels. Rejoin the setup AP, set a temporary admin token and restore the original
+   archive on that same board. Test interruptions during writes and reset. Unknown storage schemas enter
    read-only recovery. Do not initialize over an unknown record.
 7. For development OTA, put only the application image in an isolated HTTP server directory. Use Maintenance
    with the admin token to submit its URL. Test the same version, a newer compatible version and an older
@@ -98,11 +115,27 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 ## Build evidence
 
 The Rust release build used `esp-idf-sys` 0.38.1, `esp-idf-svc` 0.53.0, `embuild` 0.33.7,
-ESP-IDF v6.1 and ESP-MQTT 1.1.0. The release image was 1,512,656 bytes in a 6,291,456-byte OTA slot.
-The bootloader was 21,232 bytes. The release ELF contained 83,827 bytes of IRAM vectors and text
-and 42,189 bytes of DRAM data and BSS. These are link-time section sizes. Runtime heap and stack
+ESP-IDF v6.1, ESP-MQTT 1.1.0, Tokio 1.54.2 and Axum 0.8.9.
+The release image was 1,700,464 bytes in a 6,291,456-byte OTA slot (27.03%).
+The five embedded web assets occupy 47,495 bytes as gzip.
+The bootloader was 21,232 bytes. The release ELF contained 83,787 bytes of IRAM vectors and text
+and 42,237 bytes of DRAM data and BSS. These are link-time section sizes. Runtime heap and stack
 margins need measurement on the board.
 
-The image checksum and validation hash passed esptool inspection. All 11 Linux tests passed, including
-the `hopg-cli` integration test. Boot, Wi-Fi, display and rollback behavior still require the operator
-procedure on a Wio-LR2021.
+The image checksum and validation hash passed esptool inspection. All 12 Linux tests passed, including
+the replacement restore and `hopg-cli` integration tests.
+
+## Hardware evidence
+
+On 2026-12-16, an operator flashed a 1,512,576-byte build over native USB on a Wio-LR2021 with ESP32-S3
+revision 0.2. The boot log confirmed Relay 0.1.0 on ESP-IDF 6.1, slot `ota_0`, 16 MiB flash and
+8 MiB PSRAM. The PSRAM self-test passed. The setup AP started DHCP at `10.42.42.1`, and the HTTP server
+started and registered its routes. This run preceded the passphrase change. In subsequent bring-up the
+operator confirmed the OLED worked and clock sync succeeded with a manually configured NTP server.
+The default time server, full OLED behavior, persistence and rollback still need verification on the board.
+
+Later on 2026-12-16, the operator used `./flash` over native USB on the 16 MiB ESP32-S3 revision 0.2
+board. The Axum release image occupied 1,698,592 bytes of the 6,291,456-byte OTA slot (27.00%).
+The bootloader checksum matched the image on the board, and the application write to `ota_0` verified.
+The operator confirmed the Axum web UI loads and displays the favicon. The station-side backup and restore
+and the two-board replacement flow still need hardware verification.

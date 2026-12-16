@@ -2,8 +2,10 @@
 
 ## 0.1.0 implementation
 
-The original execution plan follows below. The [development build](../docs/bring-up.md) uses ESP-IDF 6.1
-FreeRTOS tasks, native HTTPD and ESP-MQTT in place of the proposed Tokio, Axum and Askama stack.
+The [development build](../docs/bring-up.md) uses ESP-IDF 6.1 with separate board, Wi-Fi and ESP-MQTT
+tasks. Axum runs on its own Tokio current-thread runtime, following `esp32clock`'s Mio and eventfd
+setup. The web server caps open connections and limits header, request body and connection time.
+The HTML, CSS, script and images are precompressed at build time.
 Rust owns typed settings, request handling, privilege checks and state changes. A single mutex serializes
 content and settings commits, including synchronous NVS writes. No response or broker publication waits on
 the network with that mutex held. The main task owns I²C. It polls a four-entry action queue and supervises
@@ -19,11 +21,15 @@ payload per exact topic distinguish replay from live edits. The board test plan 
 
 Follow the [firmware requirements](../AGENTS.md#firmware-requirements) for this design.
 
-Start from the existing ESP-IDF Rust patterns in the sibling meter project where available. It is a reference, never a build dependency. Reuse initialization, eventfd, NVS, Tokio, Wi-Fi, Axum, Askama and development OTA concepts. Replace pin assignments, partition layout, configuration, MQTT publisher-only behaviour and reboot-on-network-failure logic. Omit meter, CC1101, ESPHome, mDNS and Docker components.
+Follow the ESP-IDF Rust patterns in the sibling `esp32clock` checkout for initialization, eventfd,
+NVS, Tokio, Wi-Fi, Axum and development OTA. Each firmware has its own pin assignments, configuration,
+partition layout and reconnect behavior.
 
 1. Initialize ESP-IDF, logging, reset reason, watchdogs, storage and boot selection. Complete any pending reset. Decode a supported configuration or enter restricted recovery. Avoid repeated reboot loops.
 2. Initialize shared I²C and critical state. Treat a missing OLED or LED as degraded service. Load welcome/default state before depending on Wi-Fi. Detect RAM and log available internal heap and PSRAM.
-3. Start the Tokio current-thread runtime. Top-level `select!` supervises long-running services. Wi-Fi, time, MQTT, HTTP, input, diagnostics and display management own their recoverable retries internally. Omit disabled tasks or keep them pending. An unexpected supervised return is fatal. Record the cause and restart deliberately.
+3. Start the Tokio current-thread web task alongside Wi-Fi and MQTT. The board task supervises these
+   services. Recoverable errors stay in the service that owns them. An unexpected supervised return
+   is fatal. Record the cause and restart deliberately.
 4. Give one owner control over expander writes and panel I/O. Feed it bounded requests. Never hold shared locks during network I/O, rendering or a physical refresh. Offload heavy synchronous operations when measurements warrant it. Bound allocations and task stacks.
 5. Keep interrupt watchdog defaults sensible. Start with about a 60-second task watchdog for genuine lack of progress. Include erase/OTA tests. Do not feed a stalled service from an unrelated timer. Consider a minimal recovery path after repeated boot failures if straightforward.
 
@@ -33,7 +39,11 @@ Keep up to three prioritized profiles with independent Personal or Enterprise cr
 
 Aim for automatic IPv6 alongside IPv4, including SLAAC, address selection, DNS, HTTP and MQTT. Test each family and IPv4 fallback. Check [ESP-IDF dual-stack resolver options](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-guides/lwip.html) and Rust wrappers before promising IPv6-only deployments. Do not gate every service on obtaining an IPv4 gateway. Recovery AP uses IPv4.
 
-Keep link, addresses, time sync, broker state and management reachability distinct. Run SNTP in the background. Support manual server, managed VM default and DHCP-supplied time where available. Public pools require explicit configuration. UTC internally, localized display strings supplied by authors. Use monotonic time for live timeouts, buttons, reconnects and uptime. Never reboot solely because time is unavailable. See [trust and bootstrapping](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
+Keep link, addresses, time sync, broker state and management reachability distinct. Start SNTP in the background once the
+station has an IP address. An empty time-server setting uses the public pool default from `esp-idf-svc`. An explicit
+server replaces that default, including on offline networks with a local server. Managed and DHCP-supplied time remain
+future work. Use UTC internally and monotonic time for live timeouts, buttons, reconnects and uptime. Never reboot
+solely because time is unavailable. See [trust and bootstrapping](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 
 ## Setup, controls and status
 

@@ -28,6 +28,14 @@ pub struct Response {
     pub action: Action,
 }
 
+pub(crate) fn body_limit(method: &str, path: &str) -> usize {
+    if method == "POST" && matches!(path, "/api/v1/restore" | "/api/v1/restore/replacement") {
+        MAX_ARCHIVE
+    } else {
+        16384
+    }
+}
+
 fn matches_token(input: &str, expected: &str) -> bool {
     !expected.is_empty()
         && input.len() == expected.len()
@@ -72,13 +80,7 @@ impl<S: Store> Relay<S> {
     fn route(&mut self, r: Request<'_>) -> Result<Response> {
         let path = r.path.strip_prefix("/api/v1/").ok_or(Error::NotFound)?;
         let route = (r.method, path);
-        if r.body.len()
-            > if route == ("POST", "restore") {
-                MAX_ARCHIVE
-            } else {
-                16384
-            }
-        {
+        if r.body.len() > body_limit(r.method, r.path) {
             return Err(Error::TooLarge);
         }
         let s = &self.state.settings;
@@ -160,8 +162,8 @@ impl<S: Store> Relay<S> {
                 status = 202;
                 json!({"queued":true})
             }
-            ("POST", "backup") | ("POST", "restore") => {
-                if !authenticated || !r.maintenance_ap {
+            ("POST", "backup") | ("POST", "restore") | ("POST", "restore/replacement") => {
+                if !authenticated {
                     return Err(Error::Forbidden);
                 }
                 if path == "backup" {
@@ -171,7 +173,25 @@ impl<S: Store> Relay<S> {
                         action,
                     });
                 }
-                let restored = self.verify(r.body)?;
+                let restored = if path == "restore/replacement" {
+                    let mut replacement = self.verify_archive(r.body, None)?;
+                    if replacement.device == self.state.device {
+                        return Err(Error::Version);
+                    }
+                    replacement.device.clone_from(&self.state.device);
+                    replacement.sources.clear();
+                    replacement
+                        .settings
+                        .private_key
+                        .clone_from(&self.state.settings.private_key);
+                    // The replacement gets broker access provisioned for its own device ID.
+                    replacement.settings.mqtt.uri.clear();
+                    replacement.settings.mqtt.username.clear();
+                    replacement.settings.mqtt.password.clear();
+                    replacement
+                } else {
+                    self.verify(r.body)?
+                };
                 if !ota_allowed(&restored.firmware, VERSION) {
                     return Err(Error::Version);
                 }

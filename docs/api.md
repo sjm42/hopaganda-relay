@@ -1,8 +1,12 @@
 # Local administration and REST
 
-**0.1.0 development interface.** ESP-IDF HTTPD serves the embedded HTML, JavaScript and logo.
+**0.1.0 development interface.** Axum on Tokio serves the HTML page, stylesheet, script, logo and favicon.
+Cargo gzips all five at build time. The firmware stores and sends the gzip bytes directly. Use
+`curl --compressed` to read static assets from the command line. An explicit `Accept-Encoding`
+that excludes gzip gets HTTP 406. API responses are still JSON without gzip.
 Use the numeric relay address on a trusted network. Every API request requires `X-Hopaganda: 1`.
-Send an optional `Authorization: Bearer <token>` header. The browser keeps the token in memory.
+Send an optional `Authorization: Bearer <token>` header. The web UI keeps the token in session storage
+for the current tab and relay address across reloads. Use **Lock** to clear it from the tab.
 Responses disable caching and the server does not enable cross-origin requests. HTTP does not protect
 credentials on an untrusted network.
 
@@ -17,11 +21,17 @@ credentials on an untrusted network.
   Events include uptime and fixed descriptions. Diagnostics exclude content, event payloads and secrets.
 - OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development.
   Status reports the OTA state as 0 idle, 1 downloading or −1 failed. Success reboots the device.
-- Both backup and restore require the configured admin token **and** the physical setup or recovery AP.
-  The same-device JSON archive contains a versioned snapshot, identity, model, firmware, plaintext secrets,
+- Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
+  The JSON archive contains a versioned snapshot, identity, model, firmware, plaintext secrets,
   application-owned dummy key material and input digests. SHA-256 detects corruption. Protect the file against
-  modification and disclosure. Restore checks compatibility and integrity before replacing the NVS record.
-- Request bodies are limited to 16 KiB, except 96 KiB for restore. A complete Postcard record must fit 4,096 bytes.
+  modification and disclosure. Both restore routes check compatibility and integrity before replacing the NVS record.
+- Standard restore requires the original device ID and restores the entire snapshot. In **Maintenance**,
+  select **Restore to replacement hardware** to import an archive from a different relay of the same model.
+  This restores network settings, local tokens and saved content under the receiving relay's ID. It keeps any
+  private key already on the destination, clears the archived MQTT credentials and input digests, and disables
+  MQTT until you configure the broker for the new ID. After either restore, reconnect using the restored
+  network settings and unlock with the admin token from the backup.
+- Request bodies are limited to 16 KiB, except 96 KiB for both restore routes. A complete Postcard record must fit 4,096 bytes.
   Use `POST /api/v1/content/size` with the editor body to check the prospective size without committing.
   Only template 1 revision 1 is supported. A display route returns 404 for an administrator in this release.
 
@@ -50,6 +60,8 @@ Enterprise profiles add `username`, optional `identity`, `server_domain` and a P
 `username`, `password` and a PEM `ca` or uses the system trust bundle. An empty URI disables MQTT.
 Only explicit `allow_plaintext: true` permits `mqtt://`. The broker worker restarts after a broker edit.
 Wi-Fi profile, hostname and time changes restart the device.
+An empty `ntp` uses the built-in public SNTP default once the relay has a station address.
+Set `ntp` to a local server for offline installations. A manually configured server takes precedence.
 
 ## A first visit
 
@@ -76,7 +88,8 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | GET `/events`, GET `/diagnostics` | Local events and downloadable sanitized report |
 | POST `/identify`, POST `/self-test` | Identify relay or start a bounded hardware check |
 | POST `/ota` | Start authorized URL-based update |
-| POST `/backup`, POST `/restore` | Explicit full configuration archive, including private keys, for development. Production policy undecided. |
+| POST `/backup`, POST `/restore` | Download a full configuration archive or restore it to the original relay. |
+| POST `/restore/replacement` | Import an archive from another relay of the same model. |
 
 A default exists independently of external signs. Use a simple text request at `PUT /api/v1/content`.
 
@@ -98,7 +111,7 @@ Validate, serialize within limits and persist before successful submission. Do n
 
 In standalone mode the relay owns revisions. REST, editor and optional [MQTT](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md) converge through the same manager. Expose optional browser login and token authentication. The content API can be disabled. Managed mode disables local content writes and local management changes outside network recovery. Public status remains available. Do not expose state-changing GETs.
 
-Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md). Ordinary HTTP body limits do not govern streamed, separately bounded maintenance archives.
+Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 
 ## Diagnostics
 
