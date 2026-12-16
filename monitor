@@ -2,4 +2,5 @@
 set -euo pipefail
 : "${ESPFLASH_PORT:?Set the native USB serial port}"
 cd "$(dirname "$0")"
-exec python -m esp_idf_monitor --port "$ESPFLASH_PORT" --baud 115200 --target esp32s3 target/s3/hopaganda-relay.elf
+exec espflash monitor --port "$ESPFLASH_PORT" --chip esp32s3 --monitor-baud 115200 \
+    --elf "${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/release/hopaganda-relay"

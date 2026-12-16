@@ -1,12 +1,11 @@
 [package]
 name = "hopaganda-relay"
 version = "0.1.0"
+authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
+resolver = "2"
 publish = false
 license = "MIT"
-
-[lib]
-crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 hopaganda-proto = { path = "../hopaganda-proto" }
@@ -18,3 +17,21 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# OTA-only trial that deliberately fails self-test. Keep its artifacts isolated.
+[profile.rollback]
+inherits = "release"
+
+[target.'cfg(target_os = "espidf")'.dependencies]
+esp-idf-sys = { version = "0.38", features = ["binstart"] }
+esp-idf-svc = "0.53"
+sha2 = "0.10"
+anyhow = "1"
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+extra_components = [
+    { remote_component = { name = "espressif/mqtt", version = "1.1.0" } },
+]

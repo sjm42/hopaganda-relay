@@ -17,6 +17,8 @@ payload per exact topic distinguish replay from live edits. The board test plan 
 
 ## Execution model
 
+Follow the [firmware requirements](../AGENTS.md#firmware-requirements) for this design.
+
 Start from the existing ESP-IDF Rust patterns in the sibling meter project where available. It is a reference, never a build dependency. Reuse initialization, eventfd, NVS, Tokio, Wi-Fi, Axum, Askama and development OTA concepts. Replace pin assignments, partition layout, configuration, MQTT publisher-only behaviour and reboot-on-network-failure logic. Omit meter, CC1101, ESPHome, mDNS and Docker components.
 
 1. Initialize ESP-IDF, logging, reset reason, watchdogs, storage and boot selection. Complete any pending reset. Decode a supported configuration or enter restricted recovery. Avoid repeated reboot loops.

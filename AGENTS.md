@@ -1,6 +1,16 @@
 # Contributor instructions for the Wio-LR2021 relay
 
-This repository is at the documentation stage. Build commands below are future checks. Read the current [milestone](https://github.com/sjm42/hopaganda-proto/blob/master/development/milestones.md) before implementation. Follow the [shared workflow](https://github.com/sjm42/hopaganda-proto/blob/master/development/collaboration.md) and [review checklist](https://github.com/sjm42/hopaganda-proto/blob/master/development/review.md). Offline, find the shared guides under the sibling `hopaganda-proto/development/` directory.
+Read the current [milestone](https://github.com/sjm42/hopaganda-proto/blob/master/development/milestones.md) before implementation. Follow the [shared workflow](https://github.com/sjm42/hopaganda-proto/blob/master/development/collaboration.md) and [review checklist](https://github.com/sjm42/hopaganda-proto/blob/master/development/review.md). Offline, find the shared guides under the sibling `hopaganda-proto/development/` directory.
+
+## Firmware requirements
+
+- Write the entire Hopaganda firmware application in Rust, including startup, board drivers and hardware adapters.
+  Do not write, generate or add C or C++ source, headers, shims or custom native ESP-IDF components.
+- Define a Rust `fn main()` for each firmware binary and build it with Cargo. For ESP-IDF builds, use `esp-idf-sys` with
+  `binstart` and use `embuild` in `build.rs` to propagate the SDK configuration and linker arguments. Use the standard
+  SDK and bootloader through this build flow.
+- Prefer the high-level `esp-idf-svc` and HAL APIs. Use Rust SDK bindings when those APIs lack an operation. Keep
+  ESP-IDF dependencies in the firmware crates.
 
 ## Ownership and checks
 
@@ -8,7 +18,7 @@ Read [hardware](notes/hardware.md), [service design](notes/firmware-design.md), 
 
 Use the local ESP Rust toolchain for `xtensa-esp32s3-espidf` and an explicitly tested ESP-IDF version. Evaluate the sibling project's actual 6.1 baseline rather than relying on stale notes. Keep dependencies ordinary and record application lockfiles. Build size-optimized with LTO. Use typed errors at interfaces, useful context at boundaries and bounded queues. Never hold a shared lock over network or hardware waits. Recoverable errors stay inside owning services. A supervised return is fatal.
 
-Once a manifest exists use `cargo check`, `cargo clippy` and `cargo build --release` for the configured S3 target. Record image and memory size. Test portable logic on Linux where straightforward. The operator normally runs the supplied flash command with `ESPFLASH_PORT` and reports observations. No device action without explicit assignment. Check physical patterns, restart persistence, network outage and OTA according to the milestone.
+Run `cargo check`, `cargo clippy` and `cargo build --release` for the configured S3 target. Record image and memory size. Test portable logic on Linux where straightforward. The operator normally runs the supplied flash command with `ESPFLASH_PORT` and reports observations. No device action without explicit assignment. Check physical patterns, restart persistence, network outage and OTA according to the milestone.
 
 ## Working agreements
 

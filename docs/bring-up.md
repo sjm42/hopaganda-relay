@@ -7,42 +7,43 @@ backup can both contain secrets.
 
 ## Build and Linux checks
 
-Use sibling checkouts. The protocol and CLI revision used for this pass is
-`df0f85688d4df0a9ae1d31129a625b828bd0d351502d5e1a5844bc1f0c12afce`.
-Use stable Rust for Linux and the `esp` toolchain from espup for the S3. Install ESP-IDF v6.1 with the ESP32-S3
-tools, then source its `export.sh` in the terminal. With dependencies available, run from the relay directory.
+Keep `hopaganda-proto` beside this checkout. On Linux, use the `esp` toolchain from espup, `ldproxy`,
+Git and Python 3 with venv and pip. Use `espflash` for USB flashing, the serial console and OTA packaging.
 
 ```sh
-cargo +stable build --release --manifest-path ../hopaganda-proto/Cargo.toml -p hopg-cli --locked
-export HOPG_CLI="$PWD/../hopaganda-proto/target/release/hopg-cli"
-cargo +stable test --locked -- --include-ignored
-cargo +stable fmt --check
-cargo +stable clippy --locked --all-targets -- -D warnings
-cargo +esp check -Zbuild-std=std,panic_abort --target xtensa-esp32s3-espidf --release --locked
-cargo +esp clippy -Zbuild-std=std,panic_abort --target xtensa-esp32s3-espidf --release --locked -- -D warnings
-./build-relay
-idf.py -B target/s3 size
+cargo build
+cargo build --release --locked
 ```
 
-The optional integration test runs the real CLI through pipes. It needs no broker. The Rust static library
-contains the state machine, REST authorization, configuration, backup and content processing. The C component
-uses ESP-IDF HTTPD, ESP-MQTT, OTA, Wi-Fi, NVS and FreeRTOS tasks. The entire admin page and local logo are
-linked into flash. The device serves no external assets. The CMake project links the release library from
-`target/xtensa-esp32s3-espidf/release`. Run `./build-relay` after Rust edits.
+The relay starts in `src/main.rs`. `esp-idf-sys` builds ESP-IDF v6.1 and supplies startup.
+`embuild` forwards the SDK configuration and linker arguments to Rust. The component manager
+fetches ESP-MQTT 1.1.0. The first build can download the SDK, compiler and Python dependencies.
+An existing activated ESP-IDF 6.1 installation can be selected with `ESP_IDF_TOOLS_INSTALL_DIR=fromenv`.
 
-ESP-IDF 6.1 obtains ESP-MQTT 1.1.0 through the component manager. With an existing source checkout,
-set `HOP_MQTT_DIR` to an absolute component directory named `mqtt`. This disables registry resolution.
-Use a fresh CMake build directory when changing the component source. The offline test build used ESP-IDF
-`fff9895c82d744c7237be8847347bdd1b07c6643`, ESP-MQTT
-`4d36e707320c7029952b7c21f37cb80d7c84115f`, Xtensa GCC 15.2.0 and Espressif Rust 1.100.0-nightly
-(`860c29730`). Local Debian source packages provided Serde 1.0.195 and serde_json 1.0.111 at the locked
-versions in a separate build directory. The standard online dependency download path remains untested.
+Cargo writes the ELF to `target/xtensa-esp32s3-espidf/<profile>/hopaganda-relay`. Set SDK options
+in `sdkconfig.defaults`. Use `./make_ota_image` to package the release ELF as
+`target/xtensa-esp32s3-espidf/release/hopaganda-relay.bin`.
+
+For Linux tests, use stable Rust and select the host explicitly. Build the CLI from its own directory so
+Cargo uses the protocol checkout's configuration. The integration test runs it through pipes without a broker.
+
+```sh
+cargo fmt --check
+cargo check --locked
+cargo clippy --locked -- -D warnings
+(cd ../hopaganda-proto && cargo +stable build --release -p hopg-cli --locked)
+export HOPG_CLI="$PWD/../hopaganda-proto/target/release/hopg-cli"
+host=$(rustc +stable --print host-tuple)
+cargo +stable test --locked --target "$host" -- --include-ignored
+cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
+```
 
 ## Operator procedure
 
 1. Confirm the [board and factory backup](../notes/hardware.md). The first flash replaces the bootloader,
    partition table, OTA selection and first application. Use the normal build. Keep USER and BOOT released.
-   With the ESP-IDF environment active, choose the actual native USB Serial/JTAG port.
+   Use `espflash` to check the native USB Serial/JTAG port and monitor the console. `./flash` builds the
+   normal release and flashes it with the ESP-IDF bootloader and the relay partition table.
 
    ```sh
    ls -l /dev/serial/by-id/
@@ -82,13 +83,12 @@ versions in a separate build directory. The standard online dependency download 
    image. Check that the selected slot changes only for compatible equal or newer versions. A missing broker,
    unsynchronized time or unavailable OLED must not cause rollback. Check interrupted downloads too.
 
-   To exercise rollback, first boot and confirm a **normal** image. Build the probe separately and restore the
-   normal build immediately. Install the probe only through OTA, never as the initial USB image.
+   To exercise rollback, first boot and confirm a **normal** image. The separate `rollback` profile leaves
+   the release build intact. Install the probe only through OTA, never as the initial USB image.
 
    ```sh
-   RELAY_ROLLBACK_PROBE=ON ./build-relay
-   cp target/s3/hopaganda-relay.bin target/rollback-probe.bin
-   ./build-relay
+   ./make_ota_image rollback
+   # Use target/xtensa-esp32s3-espidf/rollback/hopaganda-relay.bin for the OTA trial.
    ```
 
    The probe deliberately rejects a pending trial after eight seconds. Verify the previous partition and saved
@@ -97,8 +97,12 @@ versions in a separate build directory. The standard online dependency download 
 
 ## Build evidence
 
-The 2026-12-16 Linux build used Rust size optimization and fat LTO with ESP-IDF size optimization.
-The normal application measured 1,452,064 bytes in a 6,291,456-byte slot. The rollback probe measured
-1,451,984 bytes. The bootloader measured 21,232 bytes. The link map reported 125,811 bytes of DIRAM
-and 16,384 bytes of dedicated IRAM. These figures do not establish free runtime heap or stack margins.
-The image checksum and validation hash passed esptool inspection. This pass did not connect a board or broker.
+The Rust release build used `esp-idf-sys` 0.38.1, `esp-idf-svc` 0.53.0, `embuild` 0.33.7,
+ESP-IDF v6.1 and ESP-MQTT 1.1.0. The release image was 1,512,656 bytes in a 6,291,456-byte OTA slot.
+The bootloader was 21,232 bytes. The release ELF contained 83,827 bytes of IRAM vectors and text
+and 42,189 bytes of DRAM data and BSS. These are link-time section sizes. Runtime heap and stack
+margins need measurement on the board.
+
+The image checksum and validation hash passed esptool inspection. All 11 Linux tests passed, including
+the `hopg-cli` integration test. Boot, Wi-Fi, display and rollback behavior still require the operator
+procedure on a Wio-LR2021.

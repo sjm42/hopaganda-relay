@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+profile=${1:-release}
+case "$profile" in
+    release|rollback) ;;
+    *) echo "Usage: ./make_ota_image [release|rollback]" >&2; exit 2 ;;
+esac
+cargo build --locked --profile "$profile"
+dir="${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/$profile"
+exec espflash save-image --chip esp32s3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz --partition-table partitions.csv \
+    --target-app-partition ota_0 --skip-update-check "$dir/hopaganda-relay" "$dir/hopaganda-relay.bin"

@@ -1,9 +1,13 @@
 # Hopaganda Relay
 
+<img src="images/hopaganda-logo.png" alt="Hopaganda logo" width="420">
+
 Wi-Fi firmware for the Seeed Wio-LR2021 Dev Kit. A relay accepts announcements, keeps them across power cycles and eventually renders them for sleeping BLE signs. It can operate independently or join a centrally managed installation.
 
 **0.1.0 development build.** The Rust and ESP-IDF 6.1 application builds for ESP32-S3.
-Hardware acceptance remains open. See [build, flash and test instructions](docs/bring-up.md).
+With the espup `esp` toolchain and a sibling `hopaganda-proto` checkout, run `cargo build` here for
+the complete firmware or `cargo build --release` for the size-optimized image. Cargo sets up ESP-IDF
+on first use. See [prerequisites, flashing and tests](docs/bring-up.md). Hardware acceptance remains open.
 Use a trusted development network. Administration and development OTA use HTTP.
 
 | Stage | What to expect |

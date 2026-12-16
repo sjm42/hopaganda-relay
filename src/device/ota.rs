@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+use super::*;
+use esp_idf_svc::{
+    handle::RawHandle,
+    http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy, Method},
+    ota::EspFirmwareInfoLoad,
+};
+
+pub(super) fn start(d: Arc<Device>, url: String) -> bool {
+    if d.status.pending.load(Relaxed) || d.status.ota.swap(1, Relaxed) == 1 {
+        return false;
+    }
+    let task = d.clone();
+    if thread::Builder::new()
+        .name("ota".into())
+        .stack_size(24576)
+        .spawn(move || {
+            if download(&url).is_ok() {
+                esp_idf_svc::hal::reset::restart();
+            }
+            task.status.ota.store(-1, Relaxed);
+            eprintln!("Update rejected or interrupted");
+        })
+        .is_err()
+    {
+        d.status.ota.store(-1, Relaxed);
+        return false;
+    }
+    true
+}
+
+fn download(url: &str) -> anyhow::Result<()> {
+    let mut http = EspHttpConnection::new(&Configuration {
+        timeout: Some(Duration::from_secs(10)),
+        follow_redirects_policy: FollowRedirectsPolicy::FollowNone,
+        ..Default::default()
+    })?;
+    http.initiate_request(Method::Get, url, &[])?;
+    http.initiate_response()?;
+    anyhow::ensure!(http.status() == 200, "Update unavailable");
+    let length = http.header("Content-Length").map(str::parse::<usize>).transpose()?;
+    #[repr(align(4))]
+    struct Buffer([u8; 4096]);
+    let mut buffer = Box::new(Buffer([0; 4096]));
+    let mut used = 0;
+    let mut file_size = 0;
+    loop {
+        let count = http.read(&mut buffer.0[used..])?;
+        anyhow::ensure!(count > 0, "Missing descriptor");
+        used += count;
+        if let Some(info) = EspFirmwareInfoLoad.fetch_native(&buffer.0[..used]) {
+            let name = info.app_desc.project_name;
+            let version = info.app_desc.version;
+            let name = std::ffi::CStr::from_bytes_until_nul(&name)?.to_str()?;
+            let version = std::ffi::CStr::from_bytes_until_nul(&version)?.to_str()?;
+            anyhow::ensure!(
+                name == env!("CARGO_PKG_NAME") && ota_allowed(VERSION, version),
+                "Incompatible firmware"
+            );
+            break;
+        }
+    }
+    let mut ota = EspOta::new()?;
+    let mut update = ota.initiate_update()?;
+    while used != 0 {
+        update.write(&buffer.0[..used])?;
+        file_size += used;
+        used = http.read(&mut buffer.0)?;
+    }
+    anyhow::ensure!(
+        length.is_none_or(|len| len == file_size)
+            && unsafe { sys::esp_http_client_is_complete_data_received(http.handle()) },
+        "Truncated image"
+    );
+    update.finish()?.activate()?;
+    Ok(())
+}

@@ -11,7 +11,7 @@
 | Connectivity | Test profiles, IPv4/IPv6, local time, broker loss, retained replay and reconnect |
 | Maintenance | Exercise restricted recovery, backup round trip with dummy private keys, reset confirmation and OTA rollback |
 
-The helpers are `build-relay`, `flash` and `monitor`. Use an ignored local environment and a selected serial port. No credentials in production artifacts. Give the operator the exact command and expected result for each real build. See [hardware observations](hardware.md).
+Build with `cargo build --release`. Select a serial port with `ESPFLASH_PORT` for `./flash` and `./monitor`. No credentials in production artifacts. Give the operator the exact command and expected result for each real build. See [hardware observations](hardware.md).
 
 Record each actual experiment with date, board revision, commit, optimization profile, dependency revisions, test conditions, method, result and uncertainty. Record the final application image separately from ELF debug data. Below 4 MiB is comfortable, 4–5 MiB warrants monitoring, 5–5.5 MiB warrants investigation and above 5.5 MiB calls for optimization before the 6 MiB boundary. These are planning thresholds.
 

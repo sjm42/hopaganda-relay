@@ -54,3 +54,5 @@ rustc-ice-*.txt
 /sdkconfig
 /sdkconfig.old
 /managed_components/
+
+/.embuild/

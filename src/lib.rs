@@ -3,6 +3,8 @@
 mod api;
 #[cfg(target_os = "espidf")]
 mod device;
+#[cfg(target_os = "espidf")]
+pub use device::run;
 mod settings;
 
 use hopaganda_proto::{

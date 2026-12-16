@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${ESPFLASH_PORT:?Select the verified 16 MiB board via /dev/serial/by-id/}"
-cd "$(dirname "$0")/target/s3"
-python -m esptool --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 write-flash @flash_args
+cd "$(dirname "$0")"
+cargo build --release --locked
+release="${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/release"
+# esp-idf-sys copies the bootloader three levels above OUT_DIR. Cargo's
+# per-package build layout places it in release/build on newer toolchains.
+bootloader="$release/build/bootloader.bin"
+[[ -f $bootloader ]] || bootloader="$release/bootloader.bin"
+exec espflash flash --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
+    --bootloader "$bootloader" --partition-table partitions.csv --target-app-partition ota_0 \
+    --erase-parts otadata "$release/hopaganda-relay"
