@@ -23,9 +23,9 @@ panic = "abort"
 inherits = "release"
 
 [target.'cfg(target_os = "espidf")'.dependencies]
-esp-idf-sys = { version = "0.38", features = ["binstart"] }
-esp-idf-svc = "0.53"
-sha2 = "0.10"
+esp-idf-sys = { version = "0.39", features = ["binstart"] }
+esp-idf-svc = "0.54"
+sha2 = "0.11"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 http-body-util = "0.1"
@@ -39,5 +39,5 @@ flate2 = "1.1"
 
 [package.metadata.esp-idf-sys]
 extra_components = [
-    { remote_component = { name = "espressif/mqtt", version = "1.1.0" } },
+    { remote_component = { name = "espressif/mqtt", version = "1.2.0" } },
 ]

@@ -15,9 +15,9 @@ cargo build
 cargo build --release --locked
 ```
 
-The relay starts in `src/main.rs`. `esp-idf-sys` builds ESP-IDF v6.1 and supplies startup.
+The relay starts in `src/main.rs`. `esp-idf-sys` builds ESP-IDF v6.1.1 and supplies startup.
 `embuild` forwards the SDK configuration and linker arguments to Rust. The component manager
-fetches ESP-MQTT 1.1.0. The first build can download the SDK, compiler and Python dependencies.
+fetches ESP-MQTT 1.2.0. The first build can download the SDK, compiler and Python dependencies.
 An existing activated ESP-IDF 6.1 installation can be selected with `ESP_IDF_TOOLS_INSTALL_DIR=fromenv`.
 
 Cargo writes the ELF to `target/xtensa-esp32s3-espidf/<profile>/hopaganda-relay`. Set SDK options
@@ -114,9 +114,9 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 
 ## Build evidence
 
-The Rust release build used `esp-idf-sys` 0.38.1, `esp-idf-svc` 0.53.0, `embuild` 0.33.7,
-ESP-IDF v6.1, ESP-MQTT 1.1.0, Tokio 1.54.2 and Axum 0.8.9.
-The release image was 1,700,464 bytes in a 6,291,456-byte OTA slot (27.03%).
+The Rust release build used `esp-idf-sys` 0.39.0, `esp-idf-svc` 0.54.2, `embuild` 0.33.7,
+ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.54.2 and Axum 0.8.9.
+The release image was 1,693,264 bytes in a 6,291,456-byte OTA slot (26.91%).
 The five embedded web assets occupy 47,495 bytes as gzip.
 The bootloader was 21,232 bytes. The release ELF contained 83,787 bytes of IRAM vectors and text
 and 42,237 bytes of DRAM data and BSS. These are link-time section sizes. Runtime heap and stack
