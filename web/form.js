@@ -2,6 +2,17 @@
 
 const el = (id) => document.getElementById(id);
 const tokenKey = "hopaganda.accessToken";
+// Preview of the E1002 frame the relay renders for displays: canonical six-colour indices.
+const WIDTH = 800;
+const HEIGHT = 480;
+const PALETTE = [
+  [255, 255, 255],
+  [0, 0, 0],
+  [200, 30, 30],
+  [240, 208, 0],
+  [30, 60, 180],
+  [30, 140, 50],
+];
 const profileFields = {
   ssid: "Network name",
   password: "Password",
@@ -32,7 +43,6 @@ function loadToken() {
 
 function setToken(value) {
   token = value;
-  el("lock").hidden = !token;
   try {
     if (token) sessionStorage.setItem(tokenKey, token);
     else sessionStorage.removeItem(tokenKey);
@@ -71,7 +81,9 @@ async function api(path, method = "GET", body) {
     const detail = await response.json().catch(() => ({}));
     throw new Error(detail.error || `Request failed (${response.status})`);
   }
-  return path === "backup" ? response.blob() : response.json();
+  if (path === "backup") return response.blob();
+  const frame = method === "GET" && (path === "content/frame" || path === "content/preview");
+  return frame ? response.arrayBuffer() : response.json();
 }
 
 function addNetworkProfile(index) {
@@ -139,8 +151,72 @@ async function saveConfig() {
   if (!result.restart) await loadConfig();
 }
 
+// Template forms: build `values` from the inputs and fill the inputs from saved values.
+const optional = (id) => el(id).value.trim() || undefined;
+const templates = {
+  1: {
+    values: () => ({ text: el("message").value }),
+    fill: (v) => (el("message").value = v.text),
+  },
+  2: {
+    values: () => ({ title: el("t2_title").value, body: el("t2_body").value, footer: optional("t2_footer") }),
+    fill: (v) => {
+      el("t2_title").value = v.title;
+      el("t2_body").value = v.body;
+      el("t2_footer").value = v.footer ?? "";
+    },
+  },
+  3: {
+    values: () => ({
+      ssid: el("t3_ssid").value,
+      passphrase: el("t3_passphrase").value,
+      heading: optional("t3_heading"),
+      network_label: optional("t3_network_label"),
+      password_label: optional("t3_password_label"),
+      scan_instruction: optional("t3_scan_instruction"),
+      show_logo: el("t3_show_logo").checked,
+    }),
+    fill: (v) => {
+      for (const key of ["ssid", "passphrase", "heading", "network_label", "password_label", "scan_instruction"]) {
+        el(`t3_${key}`).value = v[key] ?? "";
+      }
+      el("t3_show_logo").checked = v.show_logo;
+    },
+  },
+  4: {
+    values: () => ({ body: el("t4_body").value, qr_text: el("t4_qr_text").value }),
+    fill: (v) => {
+      el("t4_body").value = v.body;
+      el("t4_qr_text").value = v.qr_text;
+    },
+  },
+  5: {
+    values: () => ({
+      title: el("t5_title").value,
+      pairs: el("t5_pairs")
+        .value.split("\n")
+        .filter((line) => line.trim())
+        .map((line) => {
+          const at = line.indexOf("=");
+          return at < 0 ? [line.trim(), ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+        }),
+    }),
+    fill: (v) => {
+      el("t5_title").value = v.title;
+      el("t5_pairs").value = v.pairs.map(([label, value]) => `${label} = ${value}`).join("\n");
+    },
+  },
+};
+
+function showTemplate() {
+  for (const part of document.querySelectorAll("[data-template]")) {
+    part.hidden = part.dataset.template !== el("template").value;
+  }
+}
+
 function editor() {
-  return { template_id: 1, template_revision: 1, values: { text: el("message").value } };
+  const id = Number(el("template").value);
+  return { template_id: id, template_revision: 1, values: templates[id].values() };
 }
 
 async function measure() {
@@ -153,10 +229,81 @@ async function measure() {
   }
 }
 
+/** Inflate a zlib stream in the browser and paint it. Displays verify the frame themselves; this is only a preview. */
+async function drawFrame(canvas, bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+  const pixels = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (pixels.length !== (WIDTH * HEIGHT) / 2) throw new Error("Unexpected frame size");
+  const context = canvas.getContext("2d");
+  const image = context.createImageData(WIDTH, HEIGHT);
+  pixels.forEach((byte, i) => {
+    for (const [offset, index] of [[0, byte >> 4], [1, byte & 15]]) {
+      image.data.set([...(PALETTE[index] ?? [255, 0, 255]), 255], (i * 2 + offset) * 4);
+    }
+  });
+  context.putImageData(image, 0, 0);
+}
+
+let frameLoad = 0;
+
+/** Follow the relay's rendering of the saved content: it renders within a second or two of a change. */
+async function loadFrame(rendering) {
+  const load = ++frameLoad;
+  const canvas = el("frame");
+  for (let attempt = 0; attempt < 12 && rendering.state === "pending"; attempt++) {
+    el("frameState").textContent = "Rendering…";
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    if (load !== frameLoad) return;
+    rendering = (await api("content")).rendering;
+  }
+  showWarnings(rendering.warnings);
+  if (rendering.state === "ready") {
+    await drawFrame(canvas, await api("content/frame"));
+    if (load !== frameLoad) return;
+    canvas.hidden = false;
+    el("frameState").textContent = `As the displays will show revision ${rendering.revision}.`;
+    return;
+  }
+  canvas.hidden = true;
+  el("frameState").textContent =
+    rendering.state === "failed"
+      ? `The displays cannot show this: ${rendering.error}`
+      : "Not rendered yet. The relay renders only while its BLE service runs.";
+}
+
+function showWarnings(list) {
+  const warnings = el("frameWarnings");
+  warnings.replaceChildren(...(list ?? []).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+  warnings.hidden = !list?.length;
+}
+
+/** Render the editor's content on the relay without saving it, and draw it in place of the saved frame. */
+async function previewEdits() {
+  const load = ++frameLoad;
+  el("frameState").textContent = "Rendering preview…";
+  const result = await api("content/preview", "POST", editor());
+  if (load !== frameLoad) return;
+  showWarnings(result.warnings);
+  if (result.state !== "ready") {
+    el("frame").hidden = true;
+    el("frameState").textContent = `The displays could not show this: ${result.error}`;
+    return;
+  }
+  await drawFrame(el("frame"), await api("content/preview"));
+  if (load !== frameLoad) return;
+  el("frame").hidden = false;
+  el("frameState").textContent = `Preview of unsaved edits, ${result.bytes} bytes compressed. Nothing was sent.`;
+}
+
 async function loadContent() {
   const content = await api("content");
   el("preview").textContent = content.preview;
-  el("message").value = content.directive.set ?? "";
+  loadFrame(content.rendering).catch((error) => (el("frameState").textContent = error.message));
+  if (content.template) {
+    el("template").value = String(content.template.template_id);
+    templates[content.template.template_id]?.fill(content.template.values);
+  }
+  showTemplate();
   el("welcome").value = await api("settings").then((settings) => settings.welcome).catch(() => "");
   await measure();
 }
@@ -172,12 +319,206 @@ async function show(id) {
   if (id === "settings") await loadConfig();
   if (id === "content") await loadContent();
   if (id === "overview") await refresh();
+  if (id === "displays") await loadDisplays();
+}
+
+/** A device's UTC seconds in the browser's time zone, with the offset from this computer when it is notable. */
+function clockText(utc) {
+  const skew = Math.round(utc - Date.now() / 1000);
+  const text = new Date(utc * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
+  return Math.abs(skew) >= 5 ? `${text} (${skew > 0 ? "+" : ""}${skew} s)` : text;
+}
+
+function ago(seconds) {
+  if (seconds < 90) return `${seconds} s ago`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
+  return `${Math.round(seconds / 3600)} h ago`;
+}
+
+/** Delivery of the relay's content to one display, as far as its check-ins have told. */
+function frameState(seen) {
+  if (!seen) return "Content: unknown until the next check-in.";
+  const revision = (value) => (value == null ? "none" : `revision ${value}`);
+  if (seen.applied_current) return `Content: showing the current content (${revision(seen.applied)}).`;
+  if (seen.stored_current) return `Content: stored ${revision(seen.stored)}, panel refresh pending.`;
+  return `Content: holds ${revision(seen.stored)}, shows ${revision(seen.applied)}. New content goes out at the next check-in.`;
+}
+
+/** Both directions of the radio link: the display as the relay hears it, and the relay as the display hears it. */
+function signal(seen) {
+  const parts = [seen.rssi_dbm != null && `${seen.rssi_dbm} dBm at relay`,
+    seen.relay_rssi_dbm != null && `${seen.relay_rssi_dbm} dBm at display`].filter(Boolean);
+  return parts.length ? `signal ${parts.join(", ")}` : null;
+}
+
+/** A display's firmware transfer: a progress bar while it runs, then a line on how it ended. */
+function updateState(update) {
+  const box = document.createElement("div");
+  const text = document.createElement("p");
+  text.className = "hint";
+  const kb = (bytes) => (bytes / 1000).toFixed(0);
+  const percent = Math.floor((update.done * 100) / Math.max(update.total, 1));
+  if (update.installed) {
+    text.textContent = `Firmware updated to ${update.version}.`;
+  } else if (update.done >= update.total) {
+    text.textContent = `Firmware ${update.version} transferred in ${update.seconds} s. The display installs it, restarts and confirms at its next check-in.`;
+  } else {
+    const rate = update.done / Math.max(update.seconds, 1) / 1000;
+    const stalled = update.ago_s > 30;
+    text.textContent = `Firmware ${update.version}: ${percent}% · ${kb(update.done)} of ${kb(update.total)} kB · ${rate.toFixed(1)} kB/s`
+      + (stalled ? ` · stopped ${ago(update.ago_s)}; it starts again at the next check-in` : "");
+    const bar = document.createElement("progress");
+    bar.max = update.total;
+    bar.value = update.done;
+    box.append(bar);
+  }
+  box.prepend(text);
+  return box;
+}
+
+function displayPanel(display) {
+  const panel = document.createElement("article");
+  const title = document.createElement("h2");
+  const facts = document.createElement("p");
+  const row = document.createElement("div");
+  panel.className = "panel";
+  title.textContent = `${display.id} · ${display.model}`;
+  const seen = display.seen
+    ? [`Checked in ${ago(display.seen.ago_s)} (${display.seen.start})`, signal(display.seen),
+      display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`]
+    : ["Not seen since the relay started"];
+  facts.textContent = [`${display.width}×${display.height}`, `firmware ${display.firmware}`, ...seen].filter(Boolean).join(" · ");
+  const delivery = document.createElement("p");
+  delivery.className = "hint";
+  delivery.textContent = frameState(display.seen);
+  row.className = "row";
+  if (display.removing) {
+    const note = document.createElement("small");
+    note.textContent = "Removal waits for the display's next check-in.";
+    row.append(note);
+  } else {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.onclick = handle(async () => {
+      if (!confirm(`Remove ${display.id}? It forgets this relay at its next check-in.`)) return;
+      await api(`displays/${display.id}`, "DELETE");
+      await loadDisplays();
+    });
+    row.append(remove);
+  }
+  const forget = document.createElement("button");
+  forget.type = "button";
+  forget.textContent = "Forget now";
+  forget.onclick = handle(async () => {
+    if (!confirm(`Forget ${display.id} at once? The display keeps its pairing until it is reset.`)) return;
+    await api(`displays/${display.id}/forget`, "POST");
+    await loadDisplays();
+  });
+  row.append(forget);
+  panel.append(title, facts, delivery);
+  if (display.update) panel.append(updateState(display.update));
+  panel.append(row);
+  return panel;
+}
+
+async function loadDisplays() {
+  const state = await api("displays");
+  const open = state.enrollment;
+  el("cancelEnroll").hidden = !open;
+  el("enrollState").textContent = state.locked
+    ? "The display record is unreadable. Enrollment is disabled. Check the USB console."
+    : open
+      ? `Waiting for the display · ${Math.ceil(open.seconds_left / 60)} min left${open.paired ? " · paired" : ""}`
+      : `${state.displays.length} of ${state.limit} displays bound.`;
+  el("rendered").textContent = state.rendered
+    ? `Content for displays: revision ${state.rendered.revision}, ${(state.rendered.bytes / 1024).toFixed(1)} KiB compressed.`
+    : "Content for displays: not rendered yet.";
+  showPackage(state.firmware);
+  el("displayList").replaceChildren(...state.displays.map(displayPanel));
+  el("displaysEmpty").hidden = state.displays.length > 0;
+}
+
+let packageEdited = false;
+
+/** The display firmware package the relay holds, and its settings unless they are being edited. */
+function showPackage(firmware) {
+  if (!packageEdited) {
+    el("packageUrl").value = firmware.url;
+    el("packageOffer").checked = firmware.offer;
+  }
+  const p = firmware.package;
+  const mib = (bytes) => (bytes / 1048576).toFixed(2);
+  el("packageState").textContent = p
+    ? `Holding ${p.model} firmware ${p.version}: ${mib(p.bytes)} MiB package for a ${mib(p.image_bytes)} MiB image, fetched ${ago(p.ago_s)}. `
+      + (firmware.offer ? "Offered to displays running another version." : "Not offered.")
+    : firmware.error
+      ? `Fetch failed: ${firmware.error}. The relay tries again in ten minutes, or use Fetch again.`
+      : firmware.url
+        ? "Fetching when the network is up…"
+        : "No package URL set.";
+}
+
+async function savePackage() {
+  await api("settings", "PUT", {
+    display_firmware_url: el("packageUrl").value.trim(),
+    display_firmware_offer: el("packageOffer").checked,
+  });
+  packageEdited = false;
+  notify("Display firmware settings saved");
+  await loadDisplays();
+}
+
+function badge(id, state, text) {
+  const node = el(id);
+  node.dataset.state = state;
+  node.textContent = text;
+}
+
+/** Reflect relay state and access in the masthead. `status` is undefined when the relay stops answering. */
+function showSession(status) {
+  if (!status) {
+    badge("modeBadge", "off", "Offline");
+    return;
+  }
+  const system = status.system ?? {};
+  if (system.ota === 1) badge("modeBadge", "busy", "Updating");
+  else if (system.pending) badge("modeBadge", "busy", "Confirming update");
+  else if (system.restricted) badge("modeBadge", "warn", "Storage error · read-only");
+  else if (status.maintenance) badge("modeBadge", "warn", "Setup network");
+  else if (!system.wifi) badge("modeBadge", "warn", "Reconnecting");
+  else badge("modeBadge", "on", system.mqtt ? "Online · MQTT" : "Online");
+
+  if (token && !status.token_valid) {
+    setToken("");
+    notify("Access token not accepted");
+  }
+  const open = status.admin && !status.admin_required;
+  if (open) badge("accessBadge", "warn", "Admin · no token set");
+  else if (status.admin) badge("accessBadge", "on", "Admin");
+  else if (status.editor && token) badge("accessBadge", "on", "Content editor");
+  else if (status.editor) badge("accessBadge", "warn", "Content · no token set");
+  else badge("accessBadge", "off", "Locked");
+  // An open setup network needs no login; otherwise offer Unlock or Lock to match the real access.
+  const unlocked = Boolean(token);
+  el("login").hidden = open;
+  el("token").hidden = unlocked;
+  el("unlock").hidden = unlocked;
+  el("lock").hidden = !unlocked;
 }
 
 async function refresh() {
-  const status = await api("status");
+  let status;
+  try {
+    status = await api("status");
+  } catch (error) {
+    showSession();
+    throw error;
+  }
+  showSession(status);
+  if (active !== "overview") return;
   const system = status.system;
-  el("device").textContent = `RELAY ${status.device} / v${status.firmware}`;
+  el("device").textContent = `RELAY ${status.device} / v${status.firmware}` + (system.slot ? ` / ${system.slot}` : "");
   el("cards").replaceChildren();
 
   const metrics = {
@@ -186,8 +527,9 @@ async function refresh() {
     MQTT: system.mqtt ? "Online" : "Offline",
     "Last revision": status.revision,
     Uptime: `${Math.floor(status.uptime_s / 60)} min`,
-    Time: status.time_known ? "Set" : "Unknown",
+    Time: status.utc ? clockText(status.utc) : "Not set",
     OLED: system.oled ? "Ready" : "Unavailable",
+    Displays: system.ble ? `${status.displays} bound · ${system.ble_links} linked` : `${status.displays} · BLE off`,
     Update: system.ota < 0 ? "Failed" : system.ota ? "Downloading" : "Idle",
   };
 
@@ -209,7 +551,7 @@ async function refresh() {
     first = false;
     if (status.maintenance && !status.admin_required) await show("settings");
   }
-  if (active === "overview" && (token || status.maintenance)) {
+  if (status.admin) {
     const events = await api("events");
     el("events").textContent = events.reverse().map(([uptime, text]) => `${uptime}s  ${text}`).join("\n");
   }
@@ -253,21 +595,26 @@ function bindControls() {
     });
   }
 
-  el("lock").hidden = !token;
   el("login").onsubmit = handle(async () => {
     setToken(el("token").value);
     el("token").value = "";
+    await refresh();
+    if (!token) return;
+    notify("Unlocked");
     await show(active);
-    notify("Access token updated");
   });
   el("lock").onclick = () => {
     setToken("");
     location.reload();
   };
   el("config").onsubmit = handle(saveConfig);
-  el("message").oninput = () => {
+  el("templates").oninput = () => {
     clearTimeout(typingTimer);
     typingTimer = setTimeout(measure, 300);
+  };
+  el("template").onchange = () => {
+    showTemplate();
+    measure();
   };
 
   for (const [id, path, method] of [
@@ -282,12 +629,34 @@ function bindControls() {
     });
   }
 
+  el("try").onclick = handle(() =>
+    previewEdits().catch((error) => {
+      el("frameState").textContent = error.message;
+      throw error;
+    }));
   el("saveWelcome").onclick = handle(async () => {
     await api("settings", "PUT", { welcome: el("welcome").value });
     notify("Welcome saved");
   });
   el("diagnostics").onclick = handle(async () => {
     el("details").textContent = JSON.stringify(await api("diagnostics"), null, 2);
+  });
+  el("enroll").onsubmit = handle(async () => {
+    await api("displays/enroll", "POST", { code: el("code").value.trim() });
+    el("code").value = "";
+    notify("Enrollment open for five minutes");
+    await loadDisplays();
+  });
+  el("cancelEnroll").onclick = handle(async () => {
+    await api("displays/enroll", "DELETE");
+    await loadDisplays();
+  });
+  el("packageForm").oninput = () => { packageEdited = true; };
+  el("packageForm").onsubmit = handle(savePackage);
+  el("packageFetch").onclick = handle(async () => {
+    await api("displays/firmware/fetch", "POST");
+    notify("Fetching the package again");
+    await loadDisplays();
   });
   el("backup").onclick = handle(downloadBackup);
   el("restore").onclick = handle(restoreBackup);
@@ -298,5 +667,8 @@ for (let index = 0; index < 3; index++) addNetworkProfile(index);
 bindControls();
 handle(() => show("overview"))();
 setInterval(() => {
-  if (active === "overview" && !document.hidden) refresh().catch(() => {});
+  if (document.hidden) return;
+  // Status polls keep the masthead current on every tab.
+  refresh().catch(() => {});
+  if (active === "displays") loadDisplays().catch(() => {});
 }, 5000);

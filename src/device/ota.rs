@@ -15,11 +15,15 @@ pub(super) fn start(d: Arc<Device>, url: String) -> bool {
         .name("ota".into())
         .stack_size(24576)
         .spawn(move || {
-            if download(&url).is_ok() {
-                esp_idf_svc::hal::reset::restart();
+            println!("OTA: fetching {url}");
+            match download(&url) {
+                Ok(()) => {
+                    println!("OTA: image verified and activated; restarting into it");
+                    esp_idf_svc::hal::reset::restart()
+                }
+                Err(e) => eprintln!("OTA: update rejected or interrupted: {e:#}"),
             }
             task.status.ota.store(-1, Relaxed);
-            eprintln!("Update rejected or interrupted");
         })
         .is_err()
     {
@@ -28,6 +32,9 @@ pub(super) fn start(d: Arc<Device>, url: String) -> bool {
     }
     true
 }
+
+/// Flash block erased in one operation when a write covers it whole and aligned.
+const ERASE_BLOCK: usize = 64 * 1024;
 
 fn download(url: &str) -> anyhow::Result<()> {
     let mut http = EspHttpConnection::new(&Configuration {
@@ -55,18 +62,60 @@ fn download(url: &str) -> anyhow::Result<()> {
             let version = std::ffi::CStr::from_bytes_until_nul(&version)?.to_str()?;
             anyhow::ensure!(
                 name == env!("CARGO_PKG_NAME") && ota_allowed(VERSION, version),
-                "Incompatible firmware"
+                "Incompatible firmware: {name} {version} cannot replace {} {VERSION}",
+                env!("CARGO_PKG_NAME")
             );
+            println!("OTA: {name} {VERSION} -> {version}");
             break;
         }
     }
+    println!(
+        "OTA: {} bytes announced, image accepted",
+        length.map_or("unknown".into(), |l| l.to_string())
+    );
+    let began = millis();
+    let (mut writing, mut reported) = (0, 0);
     let mut ota = EspOta::new()?;
-    let mut update = ota.initiate_update()?;
-    while used != 0 {
-        update.write(&buffer.0[..used])?;
-        file_size += used;
-        used = http.read(&mut buffer.0)?;
+    // Erase as the image arrives: erasing the whole 6 MiB slot up front stalls the download for over a minute. ESP-IDF
+    // erases exactly the sectors each write covers, so writes of whole aligned 64 KiB blocks get fast block erases
+    // instead of sixteen sector erases each. The staging buffer lives in PSRAM.
+    let mut update = ota.initiate_update_with_known_size(sys::OTA_WITH_SEQUENTIAL_WRITES as usize)?;
+    let mut staged = Vec::new();
+    staged.try_reserve_exact(ERASE_BLOCK + buffer.0.len())?;
+    staged.extend_from_slice(&buffer.0[..used]);
+    loop {
+        let count = http.read(&mut buffer.0).map_err(|e| {
+            anyhow::anyhow!(
+                "read after {} bytes, {} ms: {e}",
+                file_size + staged.len(),
+                millis() - began
+            )
+        })?;
+        staged.extend_from_slice(&buffer.0[..count]);
+        while staged.len() >= ERASE_BLOCK || count == 0 && !staged.is_empty() {
+            let block = staged.len().min(ERASE_BLOCK);
+            let write = millis();
+            update.write(&staged[..block])?;
+            writing += millis() - write;
+            file_size += block;
+            staged.drain(..block);
+        }
+        if file_size - reported >= 256 * 1024 {
+            reported = file_size;
+            let internal = unsafe { sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL) };
+            println!(
+                "OTA: {file_size} bytes in {} ms, {writing} ms writing flash, internal RAM low {internal}",
+                millis() - began
+            );
+        }
+        if count == 0 {
+            break;
+        }
     }
+    println!(
+        "OTA: {file_size} bytes in {} ms, {writing} ms writing flash",
+        millis() - began
+    );
     anyhow::ensure!(
         length.is_none_or(|len| len == file_size)
             && unsafe { sys::esp_http_client_is_complete_data_received(http.handle()) },

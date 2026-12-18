@@ -12,16 +12,23 @@
   <div class="app">
     <header class="masthead">
       <div class="brand"><img src="/logo.png" alt="Hopaganda" width="1200" height="560"></div>
-      <form class="row" id="login">
-        <input type="password" id="token" autocomplete="off" placeholder="Access token" aria-label="Access token">
-        <button type="submit">Unlock</button>
-        <button type="button" id="lock" hidden>Lock</button>
-      </form>
+      <div class="session">
+        <div class="badges" role="status" aria-live="polite">
+          <span class="badge" id="modeBadge" data-state="off">Connecting</span>
+          <span class="badge" id="accessBadge" data-state="off">Locked</span>
+        </div>
+        <form class="row" id="login">
+          <input type="password" id="token" autocomplete="off" placeholder="Access token" aria-label="Access token">
+          <button type="submit" id="unlock">Unlock</button>
+          <button type="button" id="lock" hidden>Lock</button>
+        </form>
+      </div>
     </header>
 
     <nav class="tabs" aria-label="Relay sections">
       <button type="button" data-tab="overview" aria-current="true">Overview</button>
       <button type="button" data-tab="content">Content</button>
+      <button type="button" data-tab="displays">Displays</button>
       <button type="button" data-tab="settings">Settings</button>
       <button type="button" data-tab="tools">Maintenance</button>
     </nav>
@@ -36,7 +43,7 @@
 
         <article class="panel">
           <h2>Local display</h2>
-          <p>The OLED previews saved text. External signs are unavailable in this release.</p>
+          <p>The OLED previews saved text and shows the code while a display enrolls.</p>
           <div class="row">
             <button type="button" data-job="identify">Identify relay</button>
             <button type="button" data-job="self-test">Test screen</button>
@@ -54,17 +61,70 @@
 
         <article class="panel">
           <label>
-            Plain text
-            <textarea id="message" rows="7"></textarea>
+            Template
+            <select id="template">
+              <option value="1">Plain text</option>
+              <option value="2">Announcement</option>
+              <option value="3">Guest Wi-Fi</option>
+              <option value="4">Text and QR code</option>
+              <option value="5">Information list</option>
+            </select>
           </label>
-          <p><output id="size" for="message"></output></p>
+          <div id="templates">
+            <div data-template="1">
+              <label>Text <span class="hint">(markup)</span><textarea id="message" rows="7"></textarea></label>
+            </div>
+            <div data-template="2" hidden>
+              <label>Title<input id="t2_title"></label>
+              <label>Body <span class="hint">(markup)</span><textarea id="t2_body" rows="6"></textarea></label>
+              <label>Footer <span class="hint">(optional)</span><input id="t2_footer"></label>
+            </div>
+            <div data-template="3" hidden>
+              <label>Network name (SSID)<input id="t3_ssid" autocomplete="off"></label>
+              <label>Password<input id="t3_passphrase" autocomplete="off" spellcheck="false"></label>
+              <p class="hint">Both appear on the displays as text and in the QR code.</p>
+              <label>Heading <span class="hint">(optional)</span><input id="t3_heading"></label>
+              <label>Network label <span class="hint">(optional)</span><input id="t3_network_label"></label>
+              <label>Password label <span class="hint">(optional)</span><input id="t3_password_label"></label>
+              <label>Scan instruction <span class="hint">(optional)</span><input id="t3_scan_instruction"></label>
+              <label><input id="t3_show_logo" type="checkbox"> Show the logo</label>
+            </div>
+            <div data-template="4" hidden>
+              <label>Text <span class="hint">(markup)</span><textarea id="t4_body" rows="5"></textarea></label>
+              <label>QR code content <span class="hint">(a link or any text)</span><input id="t4_qr_text"></label>
+            </div>
+            <div data-template="5" hidden>
+              <label>Title<input id="t5_title"></label>
+              <label>Rows <span class="hint">(one per line: label = value)</span>
+                <textarea id="t5_pairs" rows="7" placeholder="Monday–Friday = 9–17"></textarea></label>
+            </div>
+          </div>
+          <details>
+            <summary>Markup</summary>
+            <table class="markup">
+              <tr><td><code># Title</code>, <code>## Title</code></td><td>Large or small heading, at line start</td></tr>
+              <tr><td><code>*italic*</code>, <code>**bold**</code>, <code>***both***</code></td><td>Emphasis</td></tr>
+              <tr><td><code>[red]…[/red]</code></td><td>Colour. Also <code>blue</code>, <code>green</code>,
+                <code>yellow</code> (faint, best large and bold) and <code>black</code>.</td></tr>
+              <tr><td><code>[center]</code> … <code>[/center]</code></td><td>Each on its own line: centres the lines
+                between. Around one line: centres that line.</td></tr>
+              <tr><td>Empty line</td><td>Paragraph break</td></tr>
+            </table>
+            <p class="hint">Unmatched markers show as typed. Text that does not fit ends with “…”.</p>
+          </details>
+          <p><output id="size" for="templates"></output></p>
           <div class="row">
             <button type="button" class="primary" id="publish">Save message</button>
+            <button type="button" id="try">Preview</button>
             <button type="button" id="remove">Use welcome</button>
             <button type="button" id="blank">Blank screen</button>
           </div>
+          <h3>Preview</h3>
+          <p id="frameState" class="hint">Loading…</p>
+          <ul id="frameWarnings" hidden></ul>
+          <canvas id="frame" width="800" height="480" hidden></canvas>
           <details>
-            <summary>Saved preview</summary>
+            <summary>OLED text</summary>
             <pre id="preview"></pre>
           </details>
         </article>
@@ -78,6 +138,44 @@
           </label>
           <button type="button" id="saveWelcome">Save welcome</button>
         </article>
+      </section>
+
+      <section id="displays" hidden>
+        <h1>Displays</h1>
+
+        <article class="panel">
+          <h2>Enroll a display</h2>
+          <p>Press the green button on an unpaired display. Enter the six-digit code it shows. The relay then accepts
+            one display for five minutes.</p>
+          <form class="row" id="enroll" autocomplete="off">
+            <input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000"
+              aria-label="Code shown on the display" required>
+            <button type="submit" class="primary">Accept display</button>
+            <button type="button" id="cancelEnroll" hidden>Cancel</button>
+          </form>
+          <p id="enrollState" class="hint"></p>
+        </article>
+
+        <article class="panel">
+          <h2>Display firmware</h2>
+          <p>Displays update over Bluetooth from a package that <code>./make_ota_image</code> writes in the display
+            repository (<code>firmware-disp.hgfw</code>). The relay keeps it in memory and fetches it again after a
+            restart. A display takes it at its next check-in when the version is newer than its own.</p>
+          <form id="packageForm" autocomplete="off">
+            <label>Package URL
+              <input id="packageUrl" type="url" placeholder="http://192.0.2.1/firmware-disp.hgfw"></label>
+            <label><input type="checkbox" id="packageOffer"> Offer to displays running another version</label>
+            <div class="row">
+              <button type="submit" class="primary">Save</button>
+              <button type="button" id="packageFetch">Fetch again</button>
+            </div>
+          </form>
+          <p id="packageState" class="hint"></p>
+        </article>
+
+        <p id="rendered" class="hint"></p>
+        <div id="displayList"></div>
+        <p id="displaysEmpty" class="hint" hidden>No displays are bound to this relay.</p>
       </section>
 
       <section id="settings" hidden>

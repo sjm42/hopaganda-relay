@@ -232,11 +232,25 @@ async fn api(State(d): State<Arc<Device>>, req: HttpRequest) -> HttpResponse {
         metrics: d.metrics(),
     };
     let Response { status, body, action } = d.with(|r| r.handle(request));
+    if let Action::Preview(input) = action {
+        return preview(&d, *input).await;
+    }
     if !d.schedule(action) {
         return json_response(StatusCode::SERVICE_UNAVAILABLE, br#"{"error":"unavailable"}"# as &[u8]);
     }
 
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::OK && matches!(path, "/api/v1/content/frame" | "/api/v1/content/preview") {
+        return (
+            status,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Body::from(body),
+        )
+            .into_response();
+    }
     let mut response = json_response(status, body);
     if status == StatusCode::OK && path == "/api/v1/backup" {
         response.headers_mut().insert(
@@ -245,6 +259,31 @@ async fn api(State(d): State<Arc<Device>>, req: HttpRequest) -> HttpResponse {
         );
     }
     response
+}
+
+/// Render unsaved editor content for the page on a PSRAM thread, without blocking this runtime, and keep the result
+/// for `GET /content/preview`.
+async fn preview(d: &Arc<Device>, input: RenderInput) -> HttpResponse {
+    if d.previewing.swap(true, Relaxed) {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"error":"A preview is already rendering"}"# as &[u8],
+        );
+    }
+    let (done, result) = tokio::sync::oneshot::channel();
+    let job = render_job(input, 0, "Preview");
+    let result = match spawn_in_psram(move || {
+        let _ = done.send(job());
+    }) {
+        Ok(_) => result.await.unwrap_or_else(|_| Err("The render task failed.".into())),
+        Err(e) => Err(e),
+    };
+    d.previewing.store(false, Relaxed);
+    let Response { status, body, .. } = d.with(|r| r.preview_rendered(result));
+    json_response(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        body,
+    )
 }
 
 fn literal_ip(host: &str) -> Option<IpAddr> {

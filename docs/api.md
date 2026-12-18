@@ -12,12 +12,14 @@ credentials on an untrusted network.
 
 ## Access and limits
 
-- Status is public. The setup or physical recovery AP allows initial administration when no admin token exists.
+- Status is public. Its `admin` and `editor` flags say what the presented token grants, and `token_valid` whether it
+  matched either token, so the page can show real access and drop a rejected token. The setup or physical recovery AP allows initial administration when no admin token exists.
   Once set, that token is required for administration even on the AP. Without it, station-side administration
   is unavailable. Admin and content tokens must differ, each with 16–128 visible ASCII characters.
 - Content reads, size queries and edits accept either token. If neither exists they are open.
   Turning off `content_enabled` restricts these routes to administrators. MQTT is configured separately.
-- Settings, events, display listing, diagnostics, identification and self-test require administrative access.
+- Settings, events, display listing and enrollment, diagnostics, identification and self-test require administrative
+  access.
   Events include uptime and fixed descriptions. Diagnostics exclude content, event payloads and secrets.
 - OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development.
   Status reports the OTA state as 0 idle, 1 downloading or −1 failed. Success reboots the device.
@@ -33,7 +35,7 @@ credentials on an untrusted network.
   network settings and unlock with the admin token from the backup.
 - Request bodies are limited to 16 KiB, except 96 KiB for both restore routes. A complete Postcard record must fit 4,096 bytes.
   Use `POST /api/v1/content/size` with the editor body to check the prospective size without committing.
-  Only template 1 revision 1 is supported. A display route returns 404 for an administrator in this release.
+  Only template 1 revision 1 is supported.
 
 ## Settings updates
 
@@ -51,6 +53,8 @@ where permitted. Use `private_key` for dummy development round trips only.
   "content_enabled": true,
   "oled_timeout": 120,
   "welcome": "Welcome",
+  "display_firmware_url": "http://192.0.2.10/firmware-disp.hgfw",
+  "display_firmware_offer": false,
   "mqtt": {"uri":"mqtts://broker.example","root":"hopaganda/v1"}
 }
 ```
@@ -67,7 +71,7 @@ Set `ntp` to a local server for offline installations. A manually configured ser
 
 1. **Overview** shows network and broker state, uptime, version, recent events and last acceptance. Poll lightweight status about every five seconds only while visible.
 2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. The OLED preview may clip. Acknowledge persistence immediately after success.
-3. **Displays** returns an empty list before BLE support. Later show desired, transferred and applied revisions, last contact, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
+3. **Displays** lists bound displays with their last check-in and opens the enrollment window. Later show desired, transferred and applied revisions, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
 4. **Settings** includes Wi-Fi priority, IP, hostname, time, optional MQTT, authentication, local input enablement, OLED timeout, welcome and development OTA. Reconnect or reboot after network changes. Restart MQTT within its service. Apply content and display settings live where practical.
 5. **Recent events** shows up to 64 events with uptime in seconds. Keep network credentials and key material out of diagnostics.
 
@@ -81,7 +85,15 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | GET, PUT `/settings` | Sanitized settings, write-only infrastructure credentials. Omitted secrets remain unchanged. |
 | GET, PUT, DELETE `/content` | Read, replace or remove relay default. Removal reveals welcome or identification. |
 | POST `/content/blank` | Explicit blank, suppressing fallback |
-| GET `/displays` | Known external signs |
+| GET `/content/frame` | The rendered E1002 frame of the current content as a zlib stream; 404 until rendered |
+| POST `/content/preview` | Render an editor body (as for PUT) without saving or sending: `{"state":"ready","bytes":…,"warnings":[…]}` or `{"state":"failed","error":"…"}`; 503 while another preview renders |
+| GET `/content/preview` | The last preview as a zlib stream; 404 when none or the last one failed |
+| GET `/displays` | Bound displays, the open enrollment window and the limit |
+| POST `/displays/enroll` | Open a five-minute enrollment window for the code `{"code":"123456"}` shown on a display |
+| DELETE `/displays/enroll` | Close the enrollment window |
+| POST `/displays/firmware/fetch` | Download the display firmware package from `display_firmware_url` again, 202 |
+| DELETE `/displays/{id}` | Remove a display: it is told at its next check-in, then forgotten |
+| POST `/displays/{id}/forget` | Forget a display at once, for one that never returns |
 | GET `/displays/{id}` | Later, desired state and delivery progress |
 | GET, PUT, DELETE `/displays/{id}/content` | Later, individual override. Delete restores inheritance. |
 | POST `/displays/{id}/content/blank` | Later, deliberately blank one sign |
@@ -91,11 +103,22 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | POST `/backup`, POST `/restore` | Download a full configuration archive or restore it to the original relay. |
 | POST `/restore/replacement` | Import an archive from another relay of the same model. |
 
-A default exists independently of external signs. Use a simple text request at `PUT /api/v1/content`.
+A default exists independently of external displays. `PUT /api/v1/content` and MQTT `set/json` take any template
+of the [wire specification](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md) with its
+`values` object:
 
 ```json
 {"template_id":1,"template_revision":1,"values":{"text":"# Welcome\nGuest information"}}
+{"template_id":3,"template_revision":1,"values":{"ssid":"Example-Guest","passphrase":"example-password","show_logo":false}}
+{"template_id":5,"template_revision":1,"values":{"title":"Opening hours","pairs":[["Mon–Fri","9–17"]]}}
 ```
+
+`GET /api/v1/content` returns the stored `directive`, the editor form `template` (`template_id`, `template_revision`,
+`values`, or null for blank and welcome), the OLED `preview` and `rendering`: `{"state":"pending"}`, `ready` with the
+compressed `bytes` and renderer `warnings` such as truncated text, or `failed` with an `error` in words. Values the
+wire accepts can still be undrawable, such as a seven-character Wi-Fi password: the content is saved and `rendering`
+explains. The OLED never shows a Wi-Fi password. A saved template cannot be read by relay firmware before 0.2.0, so
+roll back only after setting plain text again.
 
 An illustrative response for a newly persisted default follows. A repeated logical submission preserves the existing revision and returns `changed: false`.
 
@@ -116,6 +139,56 @@ Separate read-only monitoring, content input, administration and backup privileg
 ## Diagnostics
 
 Status and diagnostics include the device and firmware identity, IDF version, build time, Git revision, wire
-version, OTA slot and state, reset reason, uptime, address, RSSI in dBm, clock availability, Wi-Fi, MQTT,
-screen and expander state, configured limits, revision, flash, PSRAM, internal free heap, minimum free heap
-and minimum remaining main-task stack. Memory quantities are bytes. No external displays are registered.
+version, OTA slot and state, reset reason, uptime, address, RSSI in dBm, clock (`utc` seconds, null until NTP),
+Wi-Fi, MQTT, screen and expander state, configured limits, revision, flash, PSRAM, internal free heap, minimum free heap
+and minimum remaining main-task stack. Memory quantities are bytes. Status counts bound displays; diagnostics add
+whether BLE runs and how many display links are open.
+
+## Displays over BLE
+
+The relay is the BLE peripheral of the [link contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md).
+It advertises continuously as `hg-relay-` plus the last six ID digits and accepts at most four links at once.
+
+- **Enroll.** Press green on an unpaired display and wait for its code. In **Displays**, type the code. The relay sets the
+  enrollment flag for five minutes and accepts one display. The OLED shows the code meanwhile. Three failed pairings
+  close the window. The window also closes after the first display introduces itself.
+- **Gatekeeping.** Outside a window the relay disconnects any peer it does not know, so pairing cannot start. The
+  exchange characteristic requires authenticated encryption. A bonded peer must greet with the display ID it enrolled with.
+- **Records.** The association record lives under its own NVS key beside the settings record, with a SHA-256 digest.
+  An unreadable record keeps every bond and locks enrollment and removal until a reset. Bonds themselves live in the
+  default `nvs` partition. Backups do not include displays: a restored or replacement relay enrolls its displays again.
+- **Remove.** `DELETE /displays/{id}` marks the display. At its next check-in it receives `Removed`, then the relay deletes
+  the association and the bond. `POST /displays/{id}/forget` deletes both at once; that display keeps its own pairing
+  until reset. A bond without an association is deleted when no link is open.
+- **Factory reset** of the relay also deletes all bonds.
+- **Content.** The relay renders the default content (any template, or blank) for the E1002 profile once per content
+  revision, outside the relay lock, and keeps only that frame in RAM. At each check-in a display asks with `Sync`; the
+  relay answers `Current` when the display already holds that revision and fingerprint, otherwise it offers the frame and
+  serves it in chunks. A content change while a display fetches makes its next `Fetch` stale. The display reports what it
+  stored. Physical refresh is not reported yet: `applied` comes only from the greeting.
+- **Firmware.** `display_firmware_url` names an `HGFW` package from `./make_ota_image` in the display repository
+  (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it into PSRAM once its network is up, again
+  after each start, when the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten
+  minutes. It checks the header and project before keeping it. With `display_firmware_offer` true it offers the
+  package to displays of the package's model that run another version; a display takes only a newer one. `firmware`
+  in the list shows the setting, the held package and the last fetch error. Each display's `update` shows the latest
+  transfer: bytes done of total, seconds spent, seconds since the last chunk, and whether the display has come back
+  running that version (`running` is the version it reported last). See [display firmware](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md#display-firmware).
+- **Signal.** `seen.rssi_dbm` is the display as the relay receives it; `seen.relay_rssi_dbm` is the relay as the display
+  received it on the same link, reported in its greeting. Each is null when unknown. The console prints both with a
+  plain reading of the weaker one after every visit.
+
+Example list:
+
+```json
+{"enrollment":null,"locked":false,"limit":64,"rendered":{"revision":3,"bytes":5210,"fingerprint":"5e1a0c9b72d4"},
+ "displays":[{"id":"0a1b2c3d4e5f","address":"0a:1b:2c:3d:4e:61","model":"E1002","firmware":"0.2.0","width":800,
+ "height":480,"format":3,"battery":false,"buttons":true,"enrolled_at":1765000000,"removing":false,
+ "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"start":"timer","stored":3,
+ "applied":2,"transferred":3,"stored_current":true,"applied_current":false},
+ "update":{"version":"0.2.1","done":655200,"total":1321363,"installed":false,"seconds":95,"ago_s":0,
+ "running":"0.2.0"}}],
+ "firmware":{"url":"http://192.0.2.10/firmware-disp.hgfw","offer":true,"error":null,"pending":false,
+ "package":{"url":"http://192.0.2.10/firmware-disp.hgfw","model":"E1002","version":"0.2.1","bytes":1321363,
+ "image_bytes":2072480,"ago_s":3600}}}
+```

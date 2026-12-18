@@ -12,6 +12,7 @@ const B: &[u8] = br#"{"template_id":1,"template_revision":1,"values":{"text":"B"
 #[derive(Default)]
 struct Memory {
     bytes: Vec<u8>,
+    displays: Vec<u8>,
     writes: usize,
     fail: bool,
 }
@@ -22,6 +23,14 @@ impl Store for Memory {
             return Err(Error::Storage);
         }
         self.bytes = bytes.to_vec();
+        self.writes += 1;
+        Ok(())
+    }
+    fn replace_displays(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.fail {
+            return Err(Error::Storage);
+        }
+        self.displays = bytes.to_vec();
         self.writes += 1;
         Ok(())
     }
@@ -432,8 +441,8 @@ fn cli_submissions_and_reports() {
 #[test]
 fn preview_styles_do_not_change_source() {
     assert_eq!(
-        oled_text("# Header\n**bold** and *italic*\n[accent]Å[/accent]\n\n## End"),
-        "Header\nbold and italic\nÅ\n\nEnd"
+        oled_text("# Header\n**bold** and *italic*\n[blue]Å[/blue] [red]x[/red]\n\n## End"),
+        "Header\nbold and italic\nÅ x\n\nEnd"
     );
     assert_eq!(oled_text("[unknown] *open"), "[unknown] *open");
 }
@@ -447,4 +456,637 @@ fn rollback_reads_compatible_snapshot_without_rewriting() {
     let older = boot(Some(&data));
     assert_eq!(older.store.writes, 0);
     assert_eq!(older.state.firmware, "0.1.1");
+}
+
+mod display_link {
+    use super::*;
+    use hopaganda_proto::link::{
+        self, Features, Hello, Reject, Request as LinkRequest, Response as LinkResponse, Start, Status,
+    };
+
+    const DISPLAY: DeviceId = DeviceId([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]);
+    const PEER: Address = Address {
+        bytes: [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x61],
+        random: false,
+    };
+    const OTHER: Address = Address {
+        bytes: [0x02, 0, 0, 0, 0, 1],
+        random: true,
+    };
+
+    fn hello(display: DeviceId, firmware: &str) -> Vec<u8> {
+        link::encode_request(&LinkRequest::Hello(Hello {
+            display,
+            model: "E1002",
+            firmware,
+            width: 800,
+            height: 480,
+            format: 3,
+            features: Features(Features::BATTERY | Features::BUTTONS),
+            stored: None,
+            applied: None,
+            battery_mv: Some(3900),
+            start: Start::Button,
+            relay_rssi_dbm: Some(-64),
+        }))
+        .unwrap()
+    }
+
+    fn exchange(
+        r: &mut Relay<Memory>,
+        peer: Address,
+        request: &[u8],
+        uptime: u64,
+    ) -> (LinkResponse<'static>, LinkOutcome) {
+        let (bytes, outcome) = r.ble_exchange(peer, true, Some(-60), request, uptime, Some(5_000_000));
+        // Tests keep each answer; chunks borrow their bytes.
+        (
+            link::decode_response(Box::leak(bytes.into_boxed_slice())).unwrap(),
+            outcome,
+        )
+    }
+
+    fn welcome(status: Status) -> LinkResponse<'static> {
+        LinkResponse::Welcome {
+            relay: ID,
+            status,
+            utc_ms: Some(5_000_000),
+        }
+    }
+
+    fn enroll(r: &mut Relay<Memory>, peer: Address) {
+        assert_eq!(
+            call(r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false).status,
+            202
+        );
+        assert_eq!(r.enrolling(43), Some(12345));
+        assert!(r.ble_peer_allowed(peer, 43));
+        r.ble_paired(peer, true, 44);
+        assert_eq!(
+            exchange(r, peer, &hello(DISPLAY, "0.1.0"), 45),
+            (welcome(Status::Enrolled), LinkOutcome::Continue)
+        );
+    }
+
+    fn admin() -> Relay<Memory> {
+        let mut r = boot(None);
+        setup(&mut r);
+        r
+    }
+
+    #[test]
+    fn enrollment_binds_one_display_and_survives_reboot() {
+        let mut r = admin();
+        // No window: an unknown peer is refused before it can pair.
+        assert!(!r.ble_peer_allowed(PEER, 40));
+        enroll(&mut r, PEER);
+        // The window closed with the enrollment.
+        assert_eq!(r.enrolling(46), None);
+        assert!(!r.ble_peer_allowed(OTHER, 46));
+        assert!(r.ble_peer_allowed(PEER, 46));
+        assert!(r.bond_wanted(PEER) && !r.bond_wanted(OTHER));
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 50).0,
+            welcome(Status::Known)
+        );
+
+        let list: Value = serde_json::from_slice(&call(&mut r, "GET", "displays", b"", ADMIN, false).body).unwrap();
+        assert_eq!(list["displays"][0]["id"], "0a1b2c3d4e5f");
+        assert_eq!(list["displays"][0]["address"], "0a:1b:2c:3d:4e:61");
+        assert_eq!(list["displays"][0]["seen"]["battery_mv"], 3900);
+        assert_eq!(list["displays"][0]["seen"]["start"], "button");
+        assert_eq!(list["displays"][0]["seen"]["rssi_dbm"], -60);
+        assert_eq!(list["displays"][0]["seen"]["relay_rssi_dbm"], -64);
+        assert_eq!(list["enrollment"], Value::Null);
+
+        let mut rebooted = boot(None);
+        rebooted.load_displays(Some(&r.store.displays));
+        assert_eq!(rebooted.display_count(), 1);
+        assert_eq!(
+            exchange(&mut rebooted, PEER, &hello(DISPLAY, "0.1.1"), 1).0,
+            welcome(Status::Known)
+        );
+        // A firmware change refreshes the stored capabilities.
+        assert_ne!(rebooted.store.displays, r.store.displays);
+    }
+
+    #[test]
+    fn strangers_and_impostors_are_refused() {
+        let mut r = admin();
+        // Bonded but never introduced in a window.
+        assert_eq!(
+            exchange(&mut r, OTHER, &hello(DISPLAY, "0.1.0"), 1).0,
+            LinkResponse::Rejected(Reject::Unknown)
+        );
+        enroll(&mut r, PEER);
+        // A known address speaking for another display.
+        let other_display = DeviceId([1; 6]);
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(other_display, "0.1.0"), 50).0,
+            LinkResponse::Rejected(Reject::Unknown)
+        );
+        // An unencrypted link is refused whatever it says.
+        let (bytes, _) = r.ble_exchange(PEER, false, None, &hello(DISPLAY, "0.1.0"), 51, None);
+        assert_eq!(
+            link::decode_response(&bytes),
+            Ok(LinkResponse::Rejected(Reject::Unknown))
+        );
+        assert_eq!(
+            exchange(&mut r, PEER, b"\x01\x07", 52).0,
+            LinkResponse::Rejected(Reject::Malformed)
+        );
+        assert_eq!(
+            exchange(&mut r, PEER, b"\x02\x00", 52).0,
+            LinkResponse::Rejected(Reject::Unsupported)
+        );
+    }
+
+    #[test]
+    fn pairing_needs_the_window_and_stops_after_failures() {
+        let mut r = admin();
+        for code in ["12345", "1234567", "12a456", ""] {
+            let body = json!({ "code": code }).to_string();
+            assert_eq!(
+                call(&mut r, "POST", "displays/enroll", body.as_bytes(), ADMIN, false).status,
+                422
+            );
+        }
+        assert_eq!(
+            call(&mut r, "POST", "displays/enroll", br#"{"code":"999999"}"#, "", false).status,
+            401
+        );
+        assert_eq!(
+            call(&mut r, "POST", "displays/enroll", br#"{"code":"999999"}"#, ADMIN, false).status,
+            202
+        );
+        for _ in 0..3 {
+            r.ble_paired(OTHER, false, 50);
+        }
+        assert_eq!(r.enrolling(51), None);
+        // A window also expires on its own.
+        assert_eq!(
+            call(&mut r, "POST", "displays/enroll", br#"{"code":"999999"}"#, ADMIN, false).status,
+            202
+        );
+        assert!(r.enrolling(42 + ENROLL_WINDOW_S - 1).is_some());
+        assert_eq!(r.enrolling(42 + ENROLL_WINDOW_S), None);
+        // Pairing after the window closed does not admit the peer.
+        r.ble_paired(OTHER, true, 42 + ENROLL_WINDOW_S + 1);
+        assert_eq!(
+            exchange(&mut r, OTHER, &hello(DISPLAY, "0.1.0"), 400).0,
+            LinkResponse::Rejected(Reject::Unknown)
+        );
+        assert_eq!(
+            call(&mut r, "POST", "displays/enroll", br#"{"code":"999999"}"#, ADMIN, false).status,
+            202
+        );
+        assert_eq!(call(&mut r, "DELETE", "displays/enroll", b"", ADMIN, false).status, 200);
+        assert_eq!(r.enrolling(43), None);
+    }
+
+    #[test]
+    fn removal_tells_the_display_then_forgets_it() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let removed = call(&mut r, "DELETE", "displays/0a1b2c3d4e5f", b"", ADMIN, false);
+        assert_eq!(removed.status, 200);
+        assert_eq!(r.display_count(), 1);
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 60),
+            (welcome(Status::Removed), LinkOutcome::ForgetOnDisconnect(PEER))
+        );
+        assert_eq!(r.display_count(), 0);
+        assert!(!r.ble_peer_allowed(PEER, 61));
+        assert_eq!(
+            call(&mut r, "DELETE", "displays/0a1b2c3d4e5f", b"", ADMIN, false).status,
+            404
+        );
+
+        // Forcing drops the record at once and queues the bond.
+        enroll(&mut r, PEER);
+        assert_eq!(
+            call(&mut r, "POST", "displays/0a1b2c3d4e5f/forget", b"", ADMIN, false).status,
+            200
+        );
+        assert_eq!(r.display_count(), 0);
+        assert_eq!(r.take_forgotten(), vec![PEER]);
+        assert!(r.take_forgotten().is_empty());
+        assert_eq!(
+            call(&mut r, "GET", "displays/0a1b2c3d4e5f/forget", b"", ADMIN, false).status,
+            404
+        );
+    }
+
+    #[test]
+    fn a_reset_display_enrolls_again_under_a_new_bond() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        // Same address again: the association is replaced and its new bond kept.
+        enroll(&mut r, PEER);
+        assert_eq!(r.display_count(), 1);
+        assert!(r.take_forgotten().is_empty());
+        // A new address: the old bond goes.
+        enroll(&mut r, OTHER);
+        assert_eq!(r.display_count(), 1);
+        assert_eq!(r.take_forgotten(), vec![PEER]);
+        assert!(!r.ble_peer_allowed(PEER, 50));
+        // Encryption restored from a bond outside a window is not a pairing.
+        r.ble_paired(OTHER, true, 60);
+        assert_eq!(
+            exchange(&mut r, OTHER, &hello(DISPLAY, "0.1.0"), 61).0,
+            welcome(Status::Known)
+        );
+    }
+
+    #[test]
+    fn unreadable_associations_lock_changes() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let mut damaged = r.store.displays.clone();
+        let last = damaged.len() - 3;
+        damaged[last] ^= 1;
+        let mut rebooted = boot(None);
+        setup(&mut rebooted);
+        rebooted.load_displays(Some(&damaged));
+        assert_eq!(rebooted.display_count(), 0);
+        let writes = rebooted.store.writes;
+        assert_eq!(
+            call(
+                &mut rebooted,
+                "POST",
+                "displays/enroll",
+                br#"{"code":"012345"}"#,
+                ADMIN,
+                false
+            )
+            .status,
+            500
+        );
+        assert_eq!(rebooted.store.writes, writes);
+        let list: Value =
+            serde_json::from_slice(&call(&mut rebooted, "GET", "displays", b"", ADMIN, false).body).unwrap();
+        assert_eq!(list["locked"], true);
+    }
+
+    #[test]
+    fn failed_association_write_keeps_the_window_and_old_state() {
+        let mut r = admin();
+        assert_eq!(
+            call(&mut r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false).status,
+            202
+        );
+        r.ble_paired(PEER, true, 44);
+        r.store.fail = true;
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 45).0,
+            LinkResponse::Rejected(Reject::Busy)
+        );
+        assert_eq!(r.display_count(), 0);
+        r.store.fail = false;
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 46).0,
+            welcome(Status::Enrolled)
+        );
+    }
+    fn hello_holding(stored: Option<link::FrameState>) -> Vec<u8> {
+        let request = hello(DISPLAY, "0.2.0");
+        let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+            unreachable!()
+        };
+        greeting.stored = stored;
+        link::encode_request(&LinkRequest::Hello(greeting)).unwrap()
+    }
+
+    fn render_now(r: &mut Relay<Memory>) {
+        let (input, revision) = r.render_input();
+        r.set_rendering(input.clone(), crate::render(&input, revision), 50);
+        assert!(!r.needs_rendering());
+    }
+
+    fn request(r: &mut Relay<Memory>, request: LinkRequest<'_>) -> LinkResponse<'static> {
+        exchange(r, PEER, &link::encode_request(&request).unwrap(), 60).0
+    }
+
+    #[test]
+    fn display_firmware_is_offered_once_switched_on() {
+        use hopaganda_proto::firmware::encode_header;
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let mut package = encode_header("E1002", "hopaganda-display", "0.2.1", 70_000, &[9; 32], &[600, 30]).unwrap();
+        package.extend((0..630).map(|i| i as u8));
+        let url = "http://192.0.2.1/firmware-disp.hgfw";
+        // Without a URL nothing is fetched, and offering is off by default.
+        assert_eq!(r.display_firmware_wanted(), None);
+        let body = format!(r#"{{"display_firmware_url":"{url}"}}"#);
+        assert_eq!(
+            call(&mut r, "PUT", "settings", body.as_bytes(), ADMIN, false).status,
+            200
+        );
+        assert_eq!(r.display_firmware_wanted().as_deref(), Some(url));
+        assert!(
+            r.install_display_firmware(url.into(), vec![1, 2, 3], [0; 32], 60)
+                .is_err()
+        );
+        assert!(r.display_firmware_wanted().is_some());
+        r.install_display_firmware(url.into(), package.clone(), [7; 32], 60)
+            .unwrap();
+        assert_eq!(r.display_firmware_wanted(), None);
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        let on = br#"{"display_firmware_offer":true}"#;
+        assert_eq!(call(&mut r, "PUT", "settings", on, ADMIN, false).status, 200);
+        let LinkResponse::Firmware(offer) = request(&mut r, LinkRequest::Firmware) else {
+            panic!("no firmware offer")
+        };
+        assert_eq!(
+            (offer.version, offer.bytes, offer.digest),
+            ("0.2.1", package.len() as u32, [7; 32])
+        );
+        let stale = LinkRequest::FirmwareFetch {
+            digest: [8; 32],
+            offset: 0,
+        };
+        assert_eq!(request(&mut r, stale), LinkResponse::Rejected(Reject::Stale));
+        let mut fetched = Vec::new();
+        while fetched.len() < package.len() {
+            let fetch = LinkRequest::FirmwareFetch {
+                digest: [7; 32],
+                offset: fetched.len() as u32,
+            };
+            let LinkResponse::Chunk { data, .. } = request(&mut r, fetch) else {
+                panic!("no chunk")
+            };
+            fetched.extend_from_slice(data);
+        }
+        assert_eq!(fetched, package);
+        let listed = call(&mut r, "GET", "displays", b"", ADMIN, false);
+        let listed: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(listed["firmware"]["package"]["version"], "0.2.1");
+        let update = &listed["displays"][0]["update"];
+        assert_eq!(
+            (update["done"].as_u64(), update["installed"].as_bool()),
+            (Some(package.len() as u64), Some(false))
+        );
+        // The display returns running the new version: done, and nothing more to offer.
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.2.1"), 70).0,
+            welcome(Status::Known)
+        );
+        let listed = call(&mut r, "GET", "displays", b"", ADMIN, false);
+        let listed: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
+        assert_eq!(listed["displays"][0]["update"]["installed"], true);
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        // A new URL drops the package until it is fetched again.
+        let body = br#"{"display_firmware_url":"http://192.0.2.1/other.hgfw"}"#;
+        assert_eq!(call(&mut r, "PUT", "settings", body, ADMIN, false).status, 200);
+        assert!(r.display_firmware_refetch());
+        let bad = br#"{"display_firmware_url":"ftp://192.0.2.1/x"}"#;
+        assert_ne!(call(&mut r, "PUT", "settings", bad, ADMIN, false).status, 200);
+    }
+
+    #[test]
+    fn default_content_reaches_a_display_in_chunks() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        // Nothing rendered yet: keep what you have.
+        assert!(r.needs_rendering());
+        assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
+        render_now(&mut r);
+        let LinkResponse::Offer(offer) = request(&mut r, LinkRequest::Sync) else {
+            panic!("no offer")
+        };
+        assert_eq!((offer.format, offer.width, offer.height), (3, 800, 480));
+        let mut stream = Vec::new();
+        while stream.len() < offer.bytes as usize {
+            let fetch = LinkRequest::Fetch {
+                revision: offer.revision,
+                offset: stream.len() as u32,
+            };
+            let LinkResponse::Chunk { offset, data } = request(&mut r, fetch) else {
+                panic!("no chunk")
+            };
+            assert_eq!(offset as usize, stream.len());
+            stream.extend_from_slice(data);
+        }
+        assert_eq!(stream.len(), offer.bytes as usize);
+        // Past the end is malformed.
+        let past = LinkRequest::Fetch {
+            revision: offer.revision,
+            offset: offer.bytes,
+        };
+        assert_eq!(request(&mut r, past), LinkResponse::Rejected(Reject::Malformed));
+        let frame = hopaganda_render::Frame::decompress(
+            hopaganda_render::Format::Color6,
+            800,
+            480,
+            &stream,
+            Some(&offer.fingerprint),
+        );
+        assert!(frame.is_ok());
+        let state = link::FrameState {
+            revision: offer.revision,
+            fingerprint: offer.fingerprint,
+        };
+        assert_eq!(request(&mut r, LinkRequest::Stored(state)), LinkResponse::Ack);
+        let list: Value = serde_json::from_slice(&call(&mut r, "GET", "displays", b"", ADMIN, false).body).unwrap();
+        assert_eq!(list["displays"][0]["seen"]["transferred"], offer.revision);
+        assert_eq!(list["displays"][0]["seen"]["stored_current"], true);
+        assert_eq!(list["rendered"]["revision"], offer.revision);
+
+        // The next check-in holds the frame: nothing to do.
+        exchange(&mut r, PEER, &hello_holding(Some(state)), 70);
+        assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
+
+        // New content makes an offer in flight stale, and is offered once rendered.
+        assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 200);
+        let stale = LinkRequest::Fetch {
+            revision: offer.revision,
+            offset: 0,
+        };
+        assert_eq!(request(&mut r, stale), LinkResponse::Rejected(Reject::Stale));
+        render_now(&mut r);
+        let LinkResponse::Offer(next) = request(&mut r, LinkRequest::Sync) else {
+            panic!("no new offer")
+        };
+        assert!(next.revision > offer.revision && next.fingerprint != offer.fingerprint);
+    }
+
+    #[test]
+    fn the_page_previews_the_rendered_frame() {
+        let mut r = admin();
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        assert_eq!(call(&mut r, "GET", "content/frame", b"", EDIT, false).status, 404);
+        render_now(&mut r);
+        let frame = call(&mut r, "GET", "content/frame", b"", EDIT, false);
+        assert_eq!(frame.status, 200);
+        let decoded =
+            hopaganda_render::Frame::decompress(hopaganda_render::Format::Color6, 800, 480, &frame.body, None);
+        assert!(decoded.is_ok());
+        assert_eq!(call(&mut r, "GET", "content/frame", b"", "", false).status, 401);
+    }
+
+    #[test]
+    fn previews_render_unsaved_edits_without_changing_content() {
+        let mut r = admin();
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        let before = content(&mut r);
+        assert_eq!(call(&mut r, "GET", "content/preview", b"", EDIT, false).status, 404);
+        let edit = json!({"template_id": 2, "template_revision": 1, "values": {"title": "Draft", "body": "Not yet"}});
+        let asked = call(
+            &mut r,
+            "POST",
+            "content/preview",
+            &serde_json::to_vec(&edit).unwrap(),
+            EDIT,
+            false,
+        );
+        assert_eq!(asked.status, 202);
+        let Action::Preview(input) = asked.action else {
+            panic!("no preview action")
+        };
+        // The device layer renders off the lock and reports back.
+        let answer = r.preview_rendered(crate::render(&input, 0));
+        let answer: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(answer["state"], "ready");
+        let frame = call(&mut r, "GET", "content/preview", b"", EDIT, false);
+        assert_eq!(frame.status, 200);
+        assert_eq!(frame.body.len() as u64, answer["bytes"].as_u64().unwrap());
+        assert!(
+            hopaganda_render::Frame::decompress(hopaganda_render::Format::Color6, 800, 480, &frame.body, None).is_ok()
+        );
+        // Saved content, its revision and what displays get are untouched.
+        assert_eq!(content(&mut r), before);
+        assert!(r.needs_rendering());
+
+        // Bad input is refused like a save; content that cannot render is explained, and the old preview dropped.
+        assert_eq!(call(&mut r, "POST", "content/preview", b"[]", EDIT, false).status, 400);
+        let failed: Value = serde_json::from_slice(&r.preview_rendered(Err("No room".into())).body).unwrap();
+        assert_eq!(failed["error"], "No room");
+        assert_eq!(call(&mut r, "GET", "content/preview", b"", EDIT, false).status, 404);
+        assert_eq!(call(&mut r, "POST", "content/preview", A, "", false).status, 401);
+    }
+
+    fn put(r: &mut Relay<Memory>, template_id: u16, values: Value) -> u16 {
+        let body = json!({"template_id": template_id, "template_revision": 1, "values": values});
+        call(r, "PUT", "content", &serde_json::to_vec(&body).unwrap(), EDIT, false).status
+    }
+
+    fn content(r: &mut Relay<Memory>) -> Value {
+        serde_json::from_slice(&call(r, "GET", "content", b"", EDIT, false).body).unwrap()
+    }
+
+    #[test]
+    fn templates_are_stored_rendered_and_previewed() {
+        let mut r = admin();
+        let wifi = json!({"ssid": "Example-Guest", "passphrase": "example-password", "show_logo": false});
+        assert_eq!(put(&mut r, 3, wifi.clone()), 201);
+        let saved = content(&mut r);
+        assert_eq!(saved["template"]["template_id"], 3);
+        assert_eq!(saved["template"]["values"], wifi);
+        // The OLED summary never shows the passphrase.
+        assert!(!r.preview_text().contains("example-password"));
+        assert_eq!(saved["rendering"]["state"], "pending");
+        render_now(&mut r);
+        assert_eq!(content(&mut r)["rendering"]["state"], "ready");
+        assert_eq!(call(&mut r, "GET", "content/frame", b"", EDIT, false).status, 200);
+
+        // A stored template survives a reboot.
+        let mut rebooted = boot(Some(&r.store.bytes));
+        assert_eq!(content(&mut rebooted)["template"]["values"], wifi);
+
+        let pairs = json!({"title": "Opening hours", "pairs": [["Mon–Fri", "9–17"], ["Sat", "10–14"]]});
+        assert_eq!(put(&mut r, 5, pairs), 200);
+        render_now(&mut r);
+        assert!(r.preview_text().contains("Sat: 10–14"));
+        assert_eq!(put(&mut r, 2, json!({"title": "Hi", "body": "**Yo**"})), 200);
+        assert_eq!(
+            put(&mut r, 4, json!({"body": "Scan me", "qr_text": "https://example.com/"})),
+            200
+        );
+        render_now(&mut r);
+        assert_eq!(content(&mut r)["rendering"]["state"], "ready");
+    }
+
+    #[test]
+    fn bad_template_input_is_refused_or_explained() {
+        let mut r = admin();
+        assert_eq!(put(&mut r, 6, json!({"text": "Hi"})), 422);
+        assert_eq!(put(&mut r, 2, json!({"title": "Hi"})), 400);
+        assert_eq!(put(&mut r, 2, json!(["Hi", "Yo"])), 400);
+        let positional = br#"[2,1,{"title":"Hi","body":"Yo"}]"#;
+        assert_eq!(call(&mut r, "PUT", "content", positional, EDIT, false).status, 400);
+        let pairs: Vec<Value> = (0..65).map(|_| json!(["a", "b"])).collect();
+        assert_ne!(put(&mut r, 5, json!({"title": "T", "pairs": pairs})), 201);
+        // Valid on the wire but not drawable: the page learns why.
+        assert_eq!(
+            put(
+                &mut r,
+                3,
+                json!({"ssid": "Guest", "passphrase": "short", "show_logo": false})
+            ),
+            201
+        );
+        let (input, revision) = r.render_input();
+        r.set_rendering(input.clone(), crate::render(&input, revision), 1);
+        let rendering = &content(&mut r)["rendering"];
+        assert_eq!(rendering["state"], "failed");
+        assert!(rendering["error"].as_str().unwrap().contains("8–63"));
+        assert_eq!(call(&mut r, "GET", "content/frame", b"", EDIT, false).status, 404);
+    }
+
+    #[test]
+    fn a_rendering_of_old_content_is_dropped() {
+        let mut r = admin();
+        let (input, revision) = r.render_input();
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        r.set_rendering(input.clone(), crate::render(&input, revision), 1);
+        assert!(r.needs_rendering());
+        // Blank content renders too.
+        assert_eq!(call(&mut r, "POST", "content/blank", &[], EDIT, false).status, 200);
+        assert_eq!(r.render_input().0, crate::RenderInput::Blank);
+        render_now(&mut r);
+    }
+
+    #[test]
+    fn strangers_cannot_sync_or_fetch() {
+        let mut r = admin();
+        render_now(&mut r);
+        let sync = link::encode_request(&LinkRequest::Sync).unwrap();
+        assert_eq!(
+            exchange(&mut r, OTHER, &sync, 1).0,
+            LinkResponse::Rejected(Reject::Unknown)
+        );
+        let (bytes, _) = r.ble_exchange(PEER, false, None, &sync, 1, None);
+        assert_eq!(
+            link::decode_response(&bytes),
+            Ok(LinkResponse::Rejected(Reject::Unknown))
+        );
+    }
+}
+
+#[test]
+fn status_reports_what_the_token_grants() {
+    let access = |r: &mut Relay<Memory>, token: &str, ap: bool| {
+        let status: Value = serde_json::from_slice(&call(r, "GET", "status", &[], token, ap).body).unwrap();
+        (
+            status["admin"].clone(),
+            status["editor"].clone(),
+            status["token_valid"].clone(),
+        )
+    };
+    let mut open = boot(None);
+    // An unconfigured relay is open for content everywhere and for administration on the setup network.
+    assert_eq!(access(&mut open, "", true), (json!(true), json!(true), json!(false)));
+    assert_eq!(access(&mut open, "", false), (json!(false), json!(true), json!(false)));
+    let mut r = boot(None);
+    setup(&mut r);
+    assert_eq!(access(&mut r, ADMIN, false), (json!(true), json!(true), json!(true)));
+    assert_eq!(access(&mut r, EDIT, false), (json!(false), json!(true), json!(true)));
+    assert_eq!(access(&mut r, "", true), (json!(false), json!(false), json!(false)));
+    assert_eq!(
+        access(&mut r, "fictional-wrong-token", true),
+        (json!(false), json!(false), json!(false))
+    );
+    assert_eq!(config(&mut r, json!({"content_enabled":false})).status, 200);
+    assert_eq!(access(&mut r, EDIT, false), (json!(false), json!(false), json!(true)));
 }

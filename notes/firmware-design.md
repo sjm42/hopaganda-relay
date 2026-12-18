@@ -12,7 +12,9 @@ the network with that mutex held. The main task owns I²C. It polls a four-entry
 the OTA trial. WLAN, broker and HTTP services are independent of the OLED.
 
 The two 6 MiB application slots share one 1,536 KiB relay NVS partition for versioned atomic snapshots.
-System NVS holds the interrupted-reset marker. The first schema has no predecessor to migrate.
+System NVS holds the interrupted-reset marker and the NimBLE bonds of up to 64 displays in 128 KiB. Display
+associations are a second record, `displays`, in the relay partition with its own schema and digest. The first
+schema has no predecessor to migrate.
 A compatible image can read the previous record without rewriting it. Unknown schemas remain read-only.
 The broker always requests a clean MQTT 3.1.1 session. Incoming RETAIN and the SHA-256 of the original
 payload per exact topic distinguish replay from live edits. The board test plan covers recovery and timing.

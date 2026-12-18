@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: MIT
+//! Displays bound to this relay and the BLE link rules. The BLE stack keeps the bond keys; this record keeps which display
+//! each bonded identity address belongs to, with its capabilities. Runtime check-in status is not persisted.
+use super::*;
+use hopaganda_proto::{
+    firmware::{DISPLAY_PROJECT, Header},
+    link::{
+        self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, Reject, Request as LinkRequest,
+        Response as LinkResponse,
+    },
+};
+use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Rotation, Warning};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub const MAX_DISPLAYS: usize = 64;
+/// How long an opened enrollment window accepts one new display.
+pub const ENROLL_WINDOW_S: u64 = 300;
+/// Failed pairings before an enrollment window closes, so a code cannot be guessed by retrying.
+const MAX_PAIRING_FAILURES: u8 = 3;
+const DISPLAYS_SCHEMA: u16 = 1;
+
+/// A BLE identity address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    /// Most significant byte first, as printed.
+    pub bytes: [u8; 6],
+    pub random: bool,
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b, c, d, e, g] = self.bytes;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")?;
+        if self.random { f.write_str(" (random)") } else { Ok(()) }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Association {
+    id: String,
+    address: Address,
+    model: String,
+    firmware: String,
+    width: u16,
+    height: u16,
+    format: u8,
+    features: u32,
+    enrolled_at: Option<u64>,
+    /// The operator removed the display. It is told at its next check-in, then forgotten.
+    removing: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    schema: u16,
+    displays: Vec<Association>,
+    sha256: [u8; 32],
+}
+
+#[derive(Clone)]
+struct Seen {
+    uptime_s: u64,
+    utc: Option<u64>,
+    /// The display as this relay receives it.
+    rssi_dbm: Option<i8>,
+    /// This relay as the display receives it, from its `Hello`.
+    relay_rssi_dbm: Option<i8>,
+    battery_mv: Option<u16>,
+    start: &'static str,
+    stored: Option<FrameState>,
+    applied: Option<FrameState>,
+    /// The fingerprint last offered to this display, which its `Fetch` requests must still match.
+    offered: Option<[u8; 32]>,
+    /// The revision the display confirmed with `Stored` since the relay started.
+    transferred: Option<u64>,
+}
+
+/// What every display shows in standalone mode: the relay's default content, with `RemoveOverride` resolved to the
+/// welcome or identification text.
+pub type RenderInput = Operation<'static>;
+
+/// The current default content rendered for the E1002 profile. Held in RAM only, never persisted, and replaced when
+/// the content changes.
+pub struct Rendering {
+    input: RenderInput,
+    revision: u64,
+    fingerprint: [u8; 32],
+    format: u8,
+    width: u16,
+    height: u16,
+    pub(crate) stream: Vec<u8>,
+    /// Renderer warnings in words, such as truncated text.
+    warnings: Vec<String>,
+}
+
+impl Rendering {
+    pub fn bytes(&self) -> usize {
+        self.stream.len()
+    }
+}
+
+fn field(field: Field) -> &'static str {
+    match field {
+        Field::Text | Field::Body => "text",
+        Field::Title => "title",
+        Field::Footer => "footer",
+        Field::Heading => "heading",
+        Field::NetworkLabel => "network label",
+        Field::PasswordLabel => "password label",
+        Field::ScanInstruction => "scan instruction",
+        Field::Ssid => "network name",
+        Field::Passphrase => "password",
+        Field::QrText => "QR text",
+        Field::Label => "label",
+        Field::Value => "value",
+    }
+}
+
+fn failure(error: RenderError) -> String {
+    match error {
+        RenderError::InvalidSsid => "The network name must be 1–32 bytes.".into(),
+        RenderError::InvalidPassphrase => "The password must be 8–63 characters, or 64 hexadecimal digits.".into(),
+        RenderError::UnsupportedCredentialCharacter { field: f } => {
+            format!(
+                "The {} contains a character the display cannot show unambiguously.",
+                field(f)
+            )
+        }
+        RenderError::CredentialsDoNotFit => "The network name and password do not fit beside the QR code.".into(),
+        RenderError::EmptyQr => "The QR text is empty.".into(),
+        RenderError::QrTooLarge | RenderError::QrTooDense => "The QR text is too long for a readable code.".into(),
+        other => format!("Rendering failed: {other}"),
+    }
+}
+
+fn warning(warning: &Warning) -> String {
+    match warning {
+        Warning::Truncated { field: f } => format!("The {} did not fit and was cut short.", field(*f)),
+        Warning::MissingGlyph { field: f, codepoint } => match char::from_u32(*codepoint) {
+            Some(c) => format!("The {} uses “{c}”, which the font lacks.", field(*f)),
+            None => format!("The {} uses a character the font lacks.", field(*f)),
+        },
+        _ => "More warnings were left out.".into(),
+    }
+}
+
+/// Render default content for an E1002 in its native landscape orientation. Pure CPU work: run it without locks.
+/// Fails with a message for the page.
+pub fn render(input: &RenderInput, revision: u64) -> std::result::Result<Rendering, String> {
+    let profile = Profile::e1002(Rotation::Deg0);
+    let rendered = Document::with_operation(input, |document| {
+        let document = document.unwrap_or(Document::Blank);
+        hopaganda_render::render(&document, &profile, &Branding::built_in())
+    })
+    .map_err(failure)?;
+    let frame = rendered.frame;
+    let stream = frame.compress();
+    if stream.is_empty() || stream.len() > link::MAX_STREAM_BYTES as usize {
+        return Err("The compressed frame is too large for transfer.".into());
+    }
+    Ok(Rendering {
+        input: input.clone(),
+        revision: revision.max(1),
+        fingerprint: frame.fingerprint(),
+        format: frame.format().id(),
+        width: frame.width(),
+        height: frame.height(),
+        stream,
+        warnings: rendered.warnings.iter().map(warning).collect(),
+    })
+}
+
+/// A display firmware package held in RAM for displays to fetch: never persisted, fetched again after a restart.
+pub struct Package {
+    url: String,
+    bytes: Arc<Vec<u8>>,
+    digest: [u8; 32],
+    model: String,
+    version: String,
+    image_bytes: u32,
+    fetched_s: u64,
+}
+
+/// One display's firmware transfer, as far as its fetches show.
+#[derive(Clone)]
+struct Update {
+    version: String,
+    digest: [u8; 32],
+    /// Bytes of the package the display has fetched, counted to the furthest chunk.
+    done: u32,
+    total: u32,
+    began_s: u64,
+    last_s: u64,
+    /// The display checked in running the version afterwards.
+    installed: bool,
+}
+
+struct Enrollment {
+    passkey: u32,
+    until: u64,
+    /// The address that completed pairing in this window and may now introduce itself.
+    paired: Option<Address>,
+    failures: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct Displays {
+    list: Vec<Association>,
+    seen: BTreeMap<String, Seen>,
+    enrollment: Option<Enrollment>,
+    /// Bonds the BLE layer should delete once the peer has disconnected, or at once if it is not connected.
+    forget: Vec<Address>,
+    /// The stored record could not be read. Keep it untouched and refuse changes.
+    locked: bool,
+    rendering: Option<Rendering>,
+    /// Why the content of this revision cannot be rendered.
+    failure: Option<(RenderInput, u64, String)>,
+    /// The last page preview of unsaved content: never offered to displays.
+    preview: Option<Rendering>,
+    /// Display firmware fetched from the configured URL.
+    package: Option<Package>,
+    /// Why the last package fetch failed.
+    package_error: Option<String>,
+    /// The page asked to fetch the package again although the URL is unchanged.
+    refetch: bool,
+    updates: BTreeMap<String, Update>,
+}
+
+/// What the BLE layer should do after answering an exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkOutcome {
+    Continue,
+    /// Delete this bond when the connection closes.
+    ForgetOnDisconnect(Address),
+}
+
+fn start_name(start: link::Start) -> &'static str {
+    match start {
+        link::Start::PowerUp => "power-up",
+        link::Start::Reset => "reset",
+        link::Start::Abnormal => "abnormal reset",
+        link::Start::Timer => "timer",
+        link::Start::Button => "button",
+        link::Start::Maintenance => "maintenance",
+    }
+}
+
+fn revision(state: Option<FrameState>) -> Option<u64> {
+    state.map(|s| s.revision)
+}
+
+fn reply(response: LinkResponse<'_>) -> Vec<u8> {
+    // Responses built here are within the link limits by construction.
+    link::encode_response(&response).unwrap_or_default()
+}
+
+impl<S: Store> Relay<S> {
+    /// Load the association record. A record that fails verification stays on flash and locks BLE changes.
+    pub fn load_displays(&mut self, bytes: Option<&[u8]>) {
+        let Some(bytes) = bytes else { return };
+        let verified = (|| -> Result<Vec<Association>> {
+            if bytes.len() > MAX_ARCHIVE {
+                return Err(Error::TooLarge);
+            }
+            guard_json(bytes, true)?;
+            let archive: Archive = serde_json::from_slice(bytes)?;
+            if archive.schema != DISPLAYS_SCHEMA {
+                return Err(Error::Version);
+            }
+            if self.store.digest(&serde_json::to_vec(&archive.displays)?)? != archive.sha256 {
+                return Err(Error::Integrity);
+            }
+            if archive.displays.len() > MAX_DISPLAYS
+                || archive.displays.iter().any(|d| d.id.parse::<DeviceId>().is_err())
+            {
+                return Err(Error::Integrity);
+            }
+            Ok(archive.displays)
+        })();
+        match verified {
+            Ok(list) => self.displays.list = list,
+            Err(_) => {
+                self.displays.locked = true;
+                self.event(0, "Display associations unreadable");
+            }
+        }
+    }
+
+    fn commit_displays(&mut self, list: Vec<Association>) -> Result<()> {
+        if self.displays.locked {
+            return Err(Error::Storage);
+        }
+        let sha256 = self.store.digest(&serde_json::to_vec(&list)?)?;
+        let bytes = serde_json::to_vec(&Archive {
+            schema: DISPLAYS_SCHEMA,
+            displays: list.clone(),
+            sha256,
+        })?;
+        if bytes.len() > MAX_ARCHIVE {
+            return Err(Error::TooLarge);
+        }
+        self.store.replace_displays(&bytes)?;
+        self.displays.list = list;
+        Ok(())
+    }
+
+    pub fn display_count(&self) -> usize {
+        self.displays.list.len()
+    }
+
+    /// The passkey of an open enrollment window. Closes an expired window.
+    pub fn enrolling(&mut self, uptime: u64) -> Option<u32> {
+        if self.displays.enrollment.as_ref().is_some_and(|e| uptime >= e.until) {
+            self.displays.enrollment = None;
+            self.event(uptime, "Enrollment window closed");
+        }
+        self.displays.enrollment.as_ref().map(|e| e.passkey)
+    }
+
+    fn open_enrollment(&mut self, code: &str, uptime: u64) -> Result<u64> {
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Settings);
+        }
+        if self.displays.locked {
+            return Err(Error::Storage);
+        }
+        if self.displays.list.len() >= MAX_DISPLAYS {
+            return Err(Error::Busy);
+        }
+        let passkey = code.parse().map_err(|_| Error::Settings)?;
+        self.displays.enrollment = Some(Enrollment {
+            passkey,
+            until: uptime + ENROLL_WINDOW_S,
+            paired: None,
+            failures: 0,
+        });
+        self.event(uptime, "Enrollment window opened");
+        Ok(ENROLL_WINDOW_S)
+    }
+
+    fn known(&self, address: Address) -> Option<usize> {
+        self.displays.list.iter().position(|d| d.address == address)
+    }
+
+    /// Whether a newly connected peer may stay: an associated display, or anyone while a window is open.
+    pub fn ble_peer_allowed(&mut self, address: Address, uptime: u64) -> bool {
+        self.known(address).is_some() || self.enrolling(uptime).is_some()
+    }
+
+    /// Record the result of a new pairing, as opposed to encryption restored from an existing bond. Only a pairing
+    /// inside the enrollment window counts; a reset display may pair again under an address the relay already knows.
+    pub fn ble_paired(&mut self, address: Address, success: bool, uptime: u64) {
+        if self.enrolling(uptime).is_none() {
+            return;
+        }
+        let Some(enrollment) = self.displays.enrollment.as_mut() else {
+            return;
+        };
+        if success {
+            enrollment.paired = Some(address);
+            self.event(uptime, "Display paired, waiting for its introduction");
+        } else {
+            enrollment.failures += 1;
+            let closed = enrollment.failures >= MAX_PAIRING_FAILURES;
+            if closed {
+                self.displays.enrollment = None;
+            }
+            self.event(
+                uptime,
+                if closed {
+                    "Enrollment closed after failed pairings"
+                } else {
+                    "Pairing failed"
+                },
+            );
+        }
+    }
+
+    /// Bonds whose peers this relay no longer knows. The BLE layer deletes them.
+    pub fn take_forgotten(&mut self) -> Vec<Address> {
+        std::mem::take(&mut self.displays.forget)
+    }
+
+    /// Whether a bond belongs to an association or the current enrollment. While the record is unreadable every bond
+    /// is kept, so a storage fault never unpairs displays.
+    pub fn bond_wanted(&self, address: Address) -> bool {
+        self.displays.locked
+            || self.known(address).is_some()
+            || self
+                .displays
+                .enrollment
+                .as_ref()
+                .is_some_and(|e| e.paired == Some(address))
+    }
+
+    /// One exchange on the link: decode a request from an encrypted, authenticated peer and answer it.
+    pub fn ble_exchange(
+        &mut self,
+        address: Address,
+        secure: bool,
+        rssi_dbm: Option<i8>,
+        request: &[u8],
+        uptime: u64,
+        utc_ms: Option<u64>,
+    ) -> (Vec<u8>, LinkOutcome) {
+        if !secure {
+            return (reply(LinkResponse::Rejected(Reject::Unknown)), LinkOutcome::Continue);
+        }
+        match link::decode_request(request) {
+            Ok(LinkRequest::Hello(hello)) => {
+                let (response, outcome) = self.hello(address, rssi_dbm, hello, uptime, utc_ms);
+                (reply(response), outcome)
+            }
+            Ok(other) => (self.transfer(address, other, uptime), LinkOutcome::Continue),
+            Err(hopaganda_proto::Error::UnsupportedVersion) => (
+                reply(LinkResponse::Rejected(Reject::Unsupported)),
+                LinkOutcome::Continue,
+            ),
+            Err(_) => (reply(LinkResponse::Rejected(Reject::Malformed)), LinkOutcome::Continue),
+        }
+    }
+
+    /// The default content every display should show now, and its revision for the link (at least 1).
+    pub fn render_input(&self) -> (RenderInput, u64) {
+        let input = match &self.state.directive {
+            Operation::RemoveOverride => Operation::PlainText(self.preview_text().into()),
+            other => other.clone(),
+        };
+        (input, self.state.revision.max(1))
+    }
+
+    /// Whether the held rendering is missing or no longer matches the content.
+    pub fn needs_rendering(&self) -> bool {
+        let (input, revision) = self.render_input();
+        !self
+            .displays
+            .rendering
+            .as_ref()
+            .is_some_and(|r| r.input == input && r.revision == revision)
+    }
+
+    /// Install a rendering made outside the lock. One made from content that changed meanwhile is dropped.
+    /// Keep a rendering of the current content, or why it failed. A result for older content is dropped.
+    pub fn set_rendering(
+        &mut self,
+        input: RenderInput,
+        rendering: std::result::Result<Rendering, String>,
+        uptime: u64,
+    ) {
+        let (current, revision) = self.render_input();
+        match rendering {
+            Ok(r) if r.input == current && r.revision == revision => {
+                self.displays.rendering = Some(r);
+                self.displays.failure = None;
+                self.event(uptime, "Content rendered for displays");
+            }
+            Ok(_) => {}
+            Err(message) if input == current => {
+                self.displays.rendering = None;
+                self.displays.failure = Some((input, revision, message));
+                self.event(uptime, "Content cannot be rendered for displays");
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// State of the rendering for the current content, for the page.
+    pub(crate) fn rendering_json(&self) -> Value {
+        let (input, revision) = self.render_input();
+        if let Some(r) = self.current_rendering() {
+            return json!({"state": "ready", "revision": revision, "bytes": r.stream.len(), "warnings": r.warnings});
+        }
+        match &self.displays.failure {
+            Some((i, rev, message)) if *i == input && *rev == revision => {
+                json!({"state": "failed", "revision": revision, "error": message})
+            }
+            _ => json!({"state": "pending", "revision": revision}),
+        }
+    }
+
+    /// Keep a page preview and describe it: `ready` with size and warnings, or `failed` with the reason in words.
+    pub fn preview_rendered(&mut self, result: std::result::Result<Rendering, String>) -> crate::Response {
+        let body = match result {
+            Ok(rendering) => {
+                let body = json!({"state": "ready", "bytes": rendering.stream.len(), "warnings": rendering.warnings});
+                self.displays.preview = Some(rendering);
+                body
+            }
+            Err(message) => {
+                self.displays.preview = None;
+                json!({"state": "failed", "error": message})
+            }
+        };
+        crate::Response {
+            status: 200,
+            body: body.to_string().into_bytes(),
+            action: crate::Action::None,
+        }
+    }
+
+    pub(crate) fn preview_stream(&self) -> Option<&[u8]> {
+        self.displays.preview.as_ref().map(|r| r.stream.as_slice())
+    }
+
+    /// The held rendering when it matches the current content.
+    pub(crate) fn current_rendering(&self) -> Option<&Rendering> {
+        let (input, revision) = self.render_input();
+        self.displays
+            .rendering
+            .as_ref()
+            .filter(|r| r.input == input && r.revision == revision)
+    }
+
+    /// `Sync`, `Fetch`, `Stored`, `Firmware` and `FirmwareFetch` from an associated display.
+    fn transfer(&mut self, address: Address, request: LinkRequest<'_>, uptime: u64) -> Vec<u8> {
+        let Some(index) = self.known(address) else {
+            return reply(LinkResponse::Rejected(Reject::Unknown));
+        };
+        let association = self.displays.list[index].clone();
+        let id = association.id.clone();
+        let Some(seen) = self.displays.seen.get(&id).cloned() else {
+            // Sync, Fetch and Stored follow a Hello on the same connection.
+            return reply(LinkResponse::Rejected(Reject::Malformed));
+        };
+        let offer = self.current_rendering().map(|r| FrameOffer {
+            revision: r.revision,
+            fingerprint: r.fingerprint,
+            format: r.format,
+            width: r.width,
+            height: r.height,
+            bytes: r.stream.len() as u32,
+        });
+        match request {
+            LinkRequest::Sync => {
+                let fits = |o: &FrameOffer| {
+                    (o.format, o.width, o.height) == (association.format, association.width, association.height)
+                };
+                let Some(offer) = offer.filter(fits) else {
+                    return reply(LinkResponse::Current);
+                };
+                let held = seen
+                    .stored
+                    .is_some_and(|s| s.fingerprint == offer.fingerprint && s.revision == offer.revision);
+                if held {
+                    return reply(LinkResponse::Current);
+                }
+                if let Some(s) = self.displays.seen.get_mut(&id) {
+                    s.offered = Some(offer.fingerprint);
+                }
+                reply(LinkResponse::Offer(offer))
+            }
+            LinkRequest::Fetch { revision, offset } => {
+                let valid = offer.is_some_and(|o| o.revision == revision && seen.offered == Some(o.fingerprint));
+                let stream = self.current_rendering().map(|r| r.stream.as_slice()).filter(|_| valid);
+                let Some(stream) = stream else {
+                    return reply(LinkResponse::Rejected(Reject::Stale));
+                };
+                let start = offset as usize;
+                if start >= stream.len() {
+                    return reply(LinkResponse::Rejected(Reject::Malformed));
+                }
+                let end = stream.len().min(start + MAX_CHUNK_BYTES);
+                reply(LinkResponse::Chunk {
+                    offset,
+                    data: &stream[start..end],
+                })
+            }
+            LinkRequest::Stored(state) => {
+                let current = offer.is_some_and(|o| o.fingerprint == state.fingerprint);
+                if let Some(s) = self.displays.seen.get_mut(&id) {
+                    s.stored = Some(state);
+                    if current {
+                        s.transferred = Some(state.revision);
+                    }
+                }
+                self.event(uptime, "Display stored a frame");
+                reply(LinkResponse::Ack)
+            }
+            LinkRequest::Firmware => match self.firmware_for(&association) {
+                Some(package) => reply(LinkResponse::Firmware(FirmwareOffer {
+                    version: &package.version,
+                    bytes: package.bytes.len() as u32,
+                    digest: package.digest,
+                })),
+                None => reply(LinkResponse::Current),
+            },
+            LinkRequest::FirmwareFetch { digest, offset } => {
+                let Some(package) = self.firmware_for(&association).filter(|p| p.digest == digest) else {
+                    return reply(LinkResponse::Rejected(Reject::Stale));
+                };
+                let (bytes, version) = (package.bytes.clone(), package.version.clone());
+                let start = offset as usize;
+                if start >= bytes.len() {
+                    return reply(LinkResponse::Rejected(Reject::Malformed));
+                }
+                let end = bytes.len().min(start + MAX_CHUNK_BYTES);
+                let update = self.displays.updates.entry(id).or_insert_with(|| Update {
+                    version: version.clone(),
+                    digest,
+                    done: 0,
+                    total: bytes.len() as u32,
+                    began_s: uptime,
+                    last_s: uptime,
+                    installed: false,
+                });
+                if update.digest != digest || update.installed {
+                    *update = Update {
+                        version,
+                        digest,
+                        done: 0,
+                        total: bytes.len() as u32,
+                        began_s: uptime,
+                        last_s: uptime,
+                        installed: false,
+                    };
+                }
+                if offset == 0 {
+                    update.began_s = uptime;
+                }
+                update.done = update.done.max(end as u32);
+                update.last_s = uptime;
+                reply(LinkResponse::Chunk {
+                    offset,
+                    data: &bytes[start..end],
+                })
+            }
+            LinkRequest::Hello(_) => reply(LinkResponse::Rejected(Reject::Malformed)),
+        }
+    }
+
+    /// The package this display may take: offering is switched on, the model matches and it runs another version.
+    fn firmware_for(&self, display: &Association) -> Option<&Package> {
+        self.displays.package.as_ref().filter(|p| {
+            self.state.settings.display_firmware_offer && p.model == display.model && p.version != display.firmware
+        })
+    }
+
+    /// The page asked to fetch the package again: no retry delay applies.
+    pub fn display_firmware_refetch(&self) -> bool {
+        self.displays.refetch
+    }
+
+    /// The URL to fetch display firmware from, when no package from it is held or the page asked again.
+    pub fn display_firmware_wanted(&self) -> Option<String> {
+        let url = &self.state.settings.display_firmware_url;
+        let held = self.displays.package.as_ref().is_some_and(|p| &p.url == url);
+        (!url.is_empty() && (self.displays.refetch || !held)).then(|| url.clone())
+    }
+
+    /// Keep a fetched package after checking its header against its length. Returns a description for the console.
+    pub fn install_display_firmware(
+        &mut self,
+        url: String,
+        bytes: Vec<u8>,
+        digest: [u8; 32],
+        uptime: u64,
+    ) -> std::result::Result<String, String> {
+        self.displays.refetch = false;
+        let checked = match Header::parse(&bytes) {
+            Ok(h) if h.project != DISPLAY_PROJECT => Err(format!("{} is not display firmware", h.project)),
+            Ok(h) if h.package_bytes() != bytes.len() as u64 => Err(format!(
+                "the package is {} bytes but its header describes {}",
+                bytes.len(),
+                h.package_bytes()
+            )),
+            Ok(h) => Ok((h.model.to_string(), h.version.to_string(), h.image_bytes)),
+            Err(e) => Err(format!("not a display firmware package ({e})")),
+        };
+        let (model, version, image_bytes) = match checked {
+            Ok(fields) => fields,
+            Err(message) => {
+                self.display_firmware_failed(message.clone(), uptime);
+                return Err(message);
+            }
+        };
+        let text = format!(
+            "{model} firmware {version}, {} bytes for a {image_bytes}-byte image",
+            bytes.len()
+        );
+        self.displays.package = Some(Package {
+            url,
+            bytes: Arc::new(bytes),
+            digest,
+            model,
+            version,
+            image_bytes,
+            fetched_s: uptime,
+        });
+        self.displays.package_error = None;
+        self.event(uptime, "Display firmware fetched");
+        Ok(text)
+    }
+
+    /// A new URL drops the held package and fetches at once; an empty one only drops it.
+    pub(crate) fn display_firmware_url_changed(&mut self) {
+        self.displays.package = None;
+        self.displays.package_error = None;
+        self.displays.refetch = !self.state.settings.display_firmware_url.is_empty();
+    }
+
+    pub fn display_firmware_failed(&mut self, message: String, uptime: u64) {
+        self.displays.refetch = false;
+        self.displays.package_error = Some(message);
+        self.event(uptime, "Display firmware fetch failed");
+    }
+
+    fn hello(
+        &mut self,
+        address: Address,
+        rssi_dbm: Option<i8>,
+        hello: Hello<'_>,
+        uptime: u64,
+        utc_ms: Option<u64>,
+    ) -> (LinkResponse<'static>, LinkOutcome) {
+        let relay = self.id;
+        // Displays without network time take the relay's clock from the greeting answer.
+        let welcome = |status| LinkResponse::Welcome { relay, status, utc_ms };
+        let utc = utc_ms.map(|ms| ms / 1000);
+        let id = hello.display.to_string();
+        let paired_now = self.enrolling(uptime).is_some()
+            && self
+                .displays
+                .enrollment
+                .as_ref()
+                .is_some_and(|e| e.paired == Some(address));
+        if paired_now {
+            // A display that was reset and enrolled again replaces its old association and bond.
+            let mut list = self.displays.list.clone();
+            let replaced: Vec<Address> = list
+                .iter()
+                .filter(|d| d.id == id && d.address != address)
+                .map(|d| d.address)
+                .collect();
+            list.retain(|d| d.id != id && d.address != address);
+            list.push(self.associate(&hello, address, utc));
+            if self.commit_displays(list).is_err() {
+                return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
+            }
+            self.displays.forget.extend(replaced);
+            self.displays.enrollment = None;
+            self.saw(&hello, rssi_dbm, uptime, utc);
+            self.event(uptime, "Display enrolled");
+            return (welcome(link::Status::Enrolled), LinkOutcome::Continue);
+        }
+        if let Some(index) = self.known(address) {
+            if self.displays.list[index].id != id {
+                self.event(uptime, "Display claimed another identity");
+                return (LinkResponse::Rejected(Reject::Unknown), LinkOutcome::Continue);
+            }
+            self.saw(&hello, rssi_dbm, uptime, utc);
+            if let Some(update) = self.displays.updates.get_mut(&id)
+                && !update.installed
+                && update.done == update.total
+                && update.version == hello.firmware
+            {
+                update.installed = true;
+                self.event(uptime, "Display firmware updated");
+            }
+            if self.displays.list[index].removing {
+                let mut list = self.displays.list.clone();
+                list.remove(index);
+                if self.commit_displays(list).is_err() {
+                    return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
+                }
+                self.displays.seen.remove(&id);
+                self.event(uptime, "Display removed");
+                return (welcome(link::Status::Removed), LinkOutcome::ForgetOnDisconnect(address));
+            }
+            let updated = self.associate(&hello, address, self.displays.list[index].enrolled_at);
+            if updated != self.displays.list[index] {
+                let mut list = self.displays.list.clone();
+                list[index] = updated;
+                // Capabilities are refreshed later if this write fails.
+                if self.commit_displays(list).is_ok() {
+                    self.event(uptime, "Display capabilities updated");
+                }
+            }
+            return (welcome(link::Status::Known), LinkOutcome::Continue);
+        }
+        (LinkResponse::Rejected(Reject::Unknown), LinkOutcome::Continue)
+    }
+
+    fn associate(&self, hello: &Hello<'_>, address: Address, enrolled_at: Option<u64>) -> Association {
+        Association {
+            id: hello.display.to_string(),
+            address,
+            model: hello.model.into(),
+            firmware: hello.firmware.into(),
+            width: hello.width,
+            height: hello.height,
+            format: hello.format,
+            features: hello.features.0,
+            enrolled_at,
+            removing: false,
+        }
+    }
+
+    fn saw(&mut self, hello: &Hello<'_>, rssi_dbm: Option<i8>, uptime: u64, utc: Option<u64>) {
+        let id = hello.display.to_string();
+        let transferred = self.displays.seen.get(&id).and_then(|s| s.transferred);
+        self.displays.seen.insert(
+            id,
+            Seen {
+                uptime_s: uptime,
+                utc,
+                rssi_dbm,
+                relay_rssi_dbm: hello.relay_rssi_dbm,
+                battery_mv: hello.battery_mv,
+                start: start_name(hello.start),
+                stored: hello.stored,
+                applied: hello.applied,
+                offered: None,
+                transferred,
+            },
+        );
+    }
+
+    pub(crate) fn displays_json(&mut self, uptime: u64) -> Value {
+        let window = self.enrolling(uptime).and(self.displays.enrollment.as_ref());
+        let wanted = self.current_rendering().map(|r| (r.revision, r.fingerprint));
+        let holds = |state: Option<FrameState>| wanted.zip(state).map(|((_, f), s)| s.fingerprint == f);
+        let displays: Vec<Value> = self
+            .displays
+            .list
+            .iter()
+            .map(|d| {
+                let features = Features(d.features);
+                json!({
+                    "id":d.id, "address":d.address.to_string(), "model":d.model, "firmware":d.firmware,
+                    "width":d.width, "height":d.height, "format":d.format,
+                    "battery":features.has(Features::BATTERY), "buttons":features.has(Features::BUTTONS),
+                    "enrolled_at":d.enrolled_at, "removing":d.removing,
+                    "seen":self.displays.seen.get(&d.id).map(|s| json!({
+                        "ago_s":uptime.saturating_sub(s.uptime_s), "utc":s.utc, "rssi_dbm":s.rssi_dbm,
+                        "relay_rssi_dbm":s.relay_rssi_dbm,
+                        "battery_mv":s.battery_mv, "start":s.start, "stored":revision(s.stored),
+                        "applied":revision(s.applied), "transferred":s.transferred,
+                        "stored_current":holds(s.stored), "applied_current":holds(s.applied)
+                    })),
+                    "update":self.displays.updates.get(&d.id).map(|u| json!({
+                        "version":u.version, "done":u.done, "total":u.total, "installed":u.installed,
+                        "seconds":u.last_s.saturating_sub(u.began_s), "ago_s":uptime.saturating_sub(u.last_s),
+                        "running":d.firmware,
+                    })),
+                })
+            })
+            .collect();
+        json!({
+            "enrollment": window.map(|e| json!({
+                "seconds_left": e.until.saturating_sub(uptime), "paired": e.paired.is_some()
+            })),
+            "locked": self.displays.locked,
+            "rendered": self.current_rendering().map(|r| json!({
+                "revision": r.revision, "bytes": r.stream.len(), "fingerprint": r.fingerprint[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            })),
+            "limit": MAX_DISPLAYS,
+            "displays": displays,
+            "firmware": {
+                "url": self.state.settings.display_firmware_url,
+                "offer": self.state.settings.display_firmware_offer,
+                "error": self.displays.package_error,
+                "pending": self.display_firmware_wanted().is_some() && self.displays.package_error.is_none(),
+                "package": self.displays.package.as_ref().map(|p| json!({
+                    "url": p.url, "model": p.model, "version": p.version, "bytes": p.bytes.len(),
+                    "image_bytes": p.image_bytes, "ago_s": uptime.saturating_sub(p.fetched_s),
+                })),
+            },
+        })
+    }
+
+    /// Admin routes under `displays`.
+    pub(crate) fn display_route(&mut self, method: &str, path: &str, body: &[u8], uptime: u64) -> Result<(u16, Value)> {
+        match (method, path) {
+            ("GET", "") => Ok((200, self.displays_json(uptime))),
+            ("POST", "enroll") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Enroll {
+                    code: String,
+                }
+                let request: Enroll = serde_json::from_slice(body)?;
+                let seconds = self.open_enrollment(request.code.trim(), uptime)?;
+                Ok((202, json!({"ok":true,"seconds":seconds})))
+            }
+            ("POST", "firmware/fetch") => {
+                if self.state.settings.display_firmware_url.is_empty() {
+                    return Err(Error::Settings);
+                }
+                self.displays.refetch = true;
+                self.displays.package_error = None;
+                Ok((202, json!({"ok":true})))
+            }
+            ("DELETE", "enroll") => {
+                if self.displays.enrollment.take().is_some() {
+                    self.event(uptime, "Enrollment window cancelled");
+                }
+                Ok((200, json!({"ok":true})))
+            }
+            (method, rest) => {
+                // DELETE marks a display for removal at its next check-in; POST …/forget drops it at once.
+                let (id, force) = match (method, rest.strip_suffix("/forget")) {
+                    ("POST", Some(id)) => (id, true),
+                    ("DELETE", None) => (rest, false),
+                    _ => return Err(Error::NotFound),
+                };
+                id.parse::<DeviceId>().map_err(|_| Error::NotFound)?;
+                let index = self
+                    .displays
+                    .list
+                    .iter()
+                    .position(|d| d.id == id)
+                    .ok_or(Error::NotFound)?;
+                let mut list = self.displays.list.clone();
+                if force {
+                    let removed = list.remove(index);
+                    self.commit_displays(list)?;
+                    self.displays.seen.remove(id);
+                    self.displays.forget.push(removed.address);
+                    self.event(uptime, "Display forgotten");
+                } else {
+                    list[index].removing = true;
+                    self.commit_displays(list)?;
+                    self.event(uptime, "Display marked for removal");
+                }
+                Ok((200, json!({"ok":true,"forgotten":force})))
+            }
+        }
+    }
+}

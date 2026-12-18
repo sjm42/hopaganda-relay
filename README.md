@@ -2,18 +2,18 @@
 
 <img src="images/hopaganda-logo.png" alt="Hopaganda logo" width="420">
 
-Wi-Fi firmware for the Seeed Wio-LR2021 Dev Kit. A relay accepts announcements, keeps them across power cycles and eventually renders them for sleeping BLE signs. It can operate independently or join a centrally managed installation.
+Wi-Fi and BLE firmware for the Seeed Wio-LR2021 Dev Kit. A relay accepts announcements, keeps them across power cycles, renders them and hands the pictures to sleeping BLE displays. It can operate independently or, later, join a centrally managed installation. Start with the [project introduction](https://github.com/sjm42/hopaganda).
 
-**0.1.0 development build.** The Rust and ESP-IDF 6.1 application builds for ESP32-S3.
+**0.2.0 development build, running on one board with one display.** The Rust and ESP-IDF 6.1 application builds for ESP32-S3.
 With the espup `esp` toolchain and a sibling `hopaganda-proto` checkout, run `cargo build` here for
 the complete firmware or `cargo build --release` for the size-optimized image. Cargo sets up ESP-IDF
-on first use. See [prerequisites, flashing and tests](docs/bring-up.md). Hardware acceptance remains open.
+on first use. See [prerequisites, flashing and tests](docs/bring-up.md). Capacity, range and multi-display tests remain open.
 Use a trusted development network. Administration and development OTA use HTTP.
 
 | Stage | What to expect |
 |---|---|
-| 0.1.0 development | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
-| 0.2.0 planned | Standalone E1002 pairing, rendering and BLE delivery |
+| 0.1.0 | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
+| 0.2.0 development | Five templates with preview, E1002 passkey pairing, rendering and BLE delivery, time hand-over, signal reports, display firmware over BLE (untested on hardware) |
 | Later | Politburo enrollment, application protection and private LoRa bridge |
 
 ## First demonstration

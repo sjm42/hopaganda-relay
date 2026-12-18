@@ -14,6 +14,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   padding: 0 20px 4rem;
@@ -57,9 +61,60 @@ body {
   clip-path: polygon(0 0, 100% 0, 100% 56%, 42% 56%, 42% 100%, 0 100%);
 }
 
-#login {
+.session {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
   max-width: 365px;
+}
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.badge::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.badge[data-state="on"] {
+  border-color: #b9dcc3;
+  background: #eef8f0;
+  color: #1d7a3a;
+}
+
+.badge[data-state="busy"],
+.badge[data-state="warn"] {
+  border-color: #ecd3a6;
+  background: #fdf5e6;
+  color: #95580a;
+}
+
+#login {
+  width: 100%;
+  justify-content: flex-end;
 }
 
 #token {
@@ -106,6 +161,13 @@ section {
 
 .panel.danger {
   border-color: #dbb2b4;
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 14px;
+  margin: 0 0 0.65rem;
 }
 
 h1,
@@ -249,11 +311,59 @@ summary {
     width: min(280px, 100%);
   }
 
-  #login {
+  .session {
+    align-items: stretch;
+    max-width: none;
     margin-bottom: 14px;
+  }
+
+  .badges {
+    justify-content: flex-start;
   }
 
   .panel {
     padding: 14px;
   }
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  max-width: 800px;
+  height: auto;
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: white;
+}
+
+select {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  padding: 10px 13px;
+  border: 1px solid var(--control-border);
+  border-radius: 7px;
+  background: white;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 400;
+}
+
+table.markup {
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+table.markup td {
+  padding: 4px 12px 4px 0;
+  vertical-align: top;
+}
+
+#frameWarnings {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--warning, #9a5b00);
+  font-size: 14px;
 }

@@ -8,6 +8,10 @@ release="${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/release"
 # per-package build layout places it in release/build on newer toolchains.
 bootloader="$release/build/bootloader.bin"
 [[ -f $bootloader ]] || bootloader="$release/bootloader.bin"
+# RELAY_ERASE_NVS=1 also clears the default NVS: BLE bonds and the reset marker, never relay settings or content.
+# Needed once after the partition layout moved otadata and phy out of the enlarged nvs region.
+erase=otadata
+[[ ${RELAY_ERASE_NVS:-0} == 1 ]] && erase=otadata,nvs
 exec espflash flash --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
     --bootloader "$bootloader" --partition-table partitions.csv --target-app-partition ota_0 \
-    --erase-parts otadata "$release/hopaganda-relay"
+    --erase-parts "$erase" "$release/hopaganda-relay" "$@"

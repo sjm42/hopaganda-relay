@@ -1,8 +1,12 @@
 //! Standalone relay. The controller serializes commits from REST and MQTT.
 //! Hardware owns transport lifetimes, peripherals, wall clock and NVS.
+// First, so the crate's println! and eprintln! stamp every console line.
+#[macro_use]
+pub mod console;
 mod api;
 #[cfg(target_os = "espidf")]
 mod device;
+mod displays;
 #[cfg(target_os = "espidf")]
 pub use device::run;
 mod settings;
@@ -16,6 +20,7 @@ use settings::Settings;
 use std::collections::{BTreeMap, VecDeque};
 
 pub use api::{Action, Request, Response, ota_allowed};
+pub use displays::{Address, ENROLL_WINDOW_S, LinkOutcome, MAX_DISPLAYS, RenderInput, Rendering, render};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_ARCHIVE: usize = 96 * 1024;
@@ -58,26 +63,14 @@ impl From<wire::Error> for Error {
 /// A failed replacement must leave the previous committed bytes readable.
 pub trait Store {
     fn replace(&mut self, data: &[u8]) -> Result<()>;
+    /// Replace the display association record, kept apart from content and settings.
+    fn replace_displays(&mut self, data: &[u8]) -> Result<()>;
     fn digest(&self, bytes: &[u8]) -> Result<[u8; 32]>;
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Directive {
-    Set(String),
-    Blank,
-    RemoveOverride,
-}
-
-impl Directive {
-    fn operation(&self) -> Operation<'_> {
-        match self {
-            Self::Set(text) => Operation::PlainText(text.as_str().into()),
-            Self::Blank => Operation::Blank,
-            Self::RemoveOverride => Operation::RemoveOverride,
-        }
-    }
-}
+/// The relay default as stored: `{"set": text}`, `"blank"`, `"remove_override"` or a template such as
+/// `{"wifi": {...}}`. Records from before templates read unchanged.
+type Directive = Operation<'static>;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,25 +98,24 @@ struct Archive {
 struct Editor {
     template_id: u16,
     template_revision: u16,
-    values: Values,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Values {
-    text: String,
+    values: hopaganda_proto::json::Strict,
 }
 
 fn editor(bytes: &[u8]) -> Result<Directive> {
-    guard_json(bytes, false)?;
-    let value: Editor = serde_json::from_slice(bytes)?;
-    if (value.template_id, value.template_revision) != (1, 1) {
-        return Err(Error::Unsupported);
+    // Information pairs are arrays; the shared decoder rejects a positional record or `values`.
+    guard_json(bytes, true)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Error::Malformed);
     }
-    Ok(Directive::Set(value.values.text))
+    let value: Editor = serde_json::from_slice(bytes)?;
+    hopaganda_proto::json::operation(value.template_id, value.template_revision, value.values.0).map_err(|e| match e {
+        hopaganda_proto::Error::UnsupportedTemplate => Error::Unsupported,
+        hopaganda_proto::Error::TooLarge => Error::TooLarge,
+        _ => Error::Malformed,
+    })
 }
 
-// Keep parsing depth well below the task stack limit. Content records have no arrays.
+// Keep parsing depth well below the task stack limit.
 fn guard_json(bytes: &[u8], arrays: bool) -> Result<()> {
     let (mut quote, mut escape, mut depth) = (false, false, 0i32);
     for &b in bytes {
@@ -159,6 +151,7 @@ pub struct Relay<S> {
     id: DeviceId,
     state: Snapshot,
     events: VecDeque<(u64, &'static str)>,
+    displays: displays::Displays,
     pub preview: bool,
     pub report_pending: bool,
 }
@@ -173,7 +166,7 @@ impl<S: Store> Relay<S> {
             settings: Settings::default(),
             revision: 0,
             issued_at: None,
-            directive: Directive::RemoveOverride,
+            directive: Operation::RemoveOverride,
             sources: BTreeMap::new(),
         };
         let mut relay = Self {
@@ -181,6 +174,7 @@ impl<S: Store> Relay<S> {
             id,
             state,
             events: VecDeque::new(),
+            displays: displays::Displays::default(),
             preview: false,
             report_pending: false,
         };
@@ -239,7 +233,7 @@ impl<S: Store> Relay<S> {
             return Err(Error::Integrity);
         }
         if state.revision == 0 {
-            if state.directive != Directive::RemoveOverride || state.issued_at.is_some() || !state.sources.is_empty() {
+            if state.directive != Operation::RemoveOverride || state.issued_at.is_some() || !state.sources.is_empty() {
                 return Err(Error::Integrity);
             }
         } else {
@@ -267,16 +261,34 @@ impl<S: Store> Relay<S> {
             target: Target::Relay(self.id),
             revision: state.revision,
             issued_at: state.issued_at,
-            operation: state.directive.operation(),
+            operation: state.directive.clone(),
         }
     }
 
     pub fn preview_text(&self) -> String {
+        let lines = |parts: &[&str]| {
+            parts
+                .iter()
+                .filter(|p| !p.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         match &self.state.directive {
-            Directive::Set(text) => text.clone(),
-            Directive::Blank => String::new(),
-            Directive::RemoveOverride if self.state.settings.welcome.is_empty() => format!("Hopaganda\n{}", self.id),
-            Directive::RemoveOverride => self.state.settings.welcome.clone(),
+            Operation::PlainText(text) => text.to_string(),
+            Operation::Blank => String::new(),
+            Operation::RemoveOverride if self.state.settings.welcome.is_empty() => format!("Hopaganda\n{}", self.id),
+            Operation::RemoveOverride => self.state.settings.welcome.clone(),
+            Operation::Announcement(a) => lines(&[&a.title, &a.body, a.footer.as_deref().unwrap_or("")]),
+            // The OLED is a viewer beside the relay: the passphrase stays on the displays.
+            Operation::Wifi(w) => lines(&[w.heading.as_deref().unwrap_or("Guest Wi-Fi"), &w.ssid]),
+            Operation::TextQr(t) => lines(&[&t.body, "[QR code]"]),
+            Operation::Information(i) => {
+                let pairs: Vec<String> = i.pairs.iter().map(|(l, v)| format!("{l}: {v}")).collect();
+                let mut all = vec![i.title.as_ref()];
+                all.extend(pairs.iter().map(String::as_str));
+                lines(&all)
+            }
         }
     }
 
@@ -309,15 +321,13 @@ impl<S: Store> Relay<S> {
         }
         let topics = Self::topics(self.id, &self.state.settings);
         let directive = if topic == topics[0] {
-            match wire::decode_content(payload, Target::Relay(self.id))?.operation {
-                Operation::PlainText(text) => Directive::Set(text.into_owned()),
-                Operation::RemoveOverride => Directive::RemoveOverride,
-                Operation::Blank => Directive::Blank,
-            }
+            wire::decode_content(payload, Target::Relay(self.id))?
+                .operation
+                .into_owned()
         } else if topic == topics[1] {
             editor(payload)?
         } else if topic == topics[2] {
-            Directive::Set(str::from_utf8(payload).map_err(|_| Error::Malformed)?.into())
+            Operation::PlainText(str::from_utf8(payload).map_err(|_| Error::Malformed)?.to_owned().into())
         } else {
             return Err(Error::Target);
         };
@@ -367,6 +377,16 @@ impl<S: Store> Relay<S> {
     }
 }
 
+/// Markup colour tags, as the renderer knows them.
+#[cfg(any(test, target_os = "espidf"))]
+const COLOURS: [(&str, &str); 5] = [
+    ("[black]", "[/black]"),
+    ("[red]", "[/red]"),
+    ("[yellow]", "[/yellow]"),
+    ("[blue]", "[/blue]"),
+    ("[green]", "[/green]"),
+];
+
 /// Strip only matched, supported styles from the diagnostic preview.
 #[cfg(any(test, target_os = "espidf"))]
 fn oled_text(input: &str) -> String {
@@ -382,8 +402,9 @@ fn oled_text(input: &str) -> String {
         while let Some(pos) = tail.find(['*', '[']) {
             output.push_str(&tail[..pos]);
             tail = &tail[pos..];
-            let (opening, closing) = if tail.starts_with("[accent]") {
-                ("[accent]", "[/accent]")
+            let colour = COLOURS.iter().find(|c| tail.starts_with(c.0));
+            let (opening, closing) = if let Some(&(opening, closing)) = colour {
+                (opening, closing)
             } else if tail.starts_with("***") {
                 ("***", "***")
             } else if tail.starts_with("**") {

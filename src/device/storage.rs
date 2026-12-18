@@ -27,6 +27,22 @@ impl Store for Nvs {
         }
     }
 
+    fn replace_displays(&mut self, data: &[u8]) -> Result<()> {
+        let handle = self.0.as_ref().ok_or(Error::Storage)?.handle();
+        if data.len() > MAX_ARCHIVE {
+            return Err(Error::TooLarge);
+        }
+        unsafe {
+            check(sys::nvs_set_blob(
+                handle,
+                c"displays".as_ptr(),
+                data.as_ptr().cast(),
+                data.len(),
+            ))?;
+            check(sys::nvs_commit(handle))
+        }
+    }
+
     fn digest(&self, data: &[u8]) -> Result<[u8; 32]> {
         Ok(Sha256::digest(data).into())
     }
@@ -45,26 +61,49 @@ pub(super) fn load(id: DeviceId, maintenance: &mut EspDefaultNvs) -> Result<Rela
     // The marker lives outside the partition being erased. Complete an interrupted reset first.
     if maintenance.get_u8("reset").map_err(|_| Error::Storage)?.unwrap_or(0) != 0 {
         check(unsafe { sys::nvs_flash_erase_partition(c"relay".as_ptr()) })?;
+        forget_all_bonds()?;
         maintenance.remove("reset").map_err(|_| Error::Storage)?;
     }
     // Check first because EspCustomNvsPartition auto-erases unsupported NVS formats.
     check(unsafe { sys::nvs_flash_init_partition(c"relay".as_ptr()) })?;
     let partition = EspCustomNvsPartition::take("relay").map_err(|_| Error::Storage)?;
     let nvs = EspCustomNvs::new(partition, "relay", true).map_err(|_| Error::Storage)?;
-    let mut bytes = Vec::new();
-    let record = match nvs.blob_len("record").map_err(|_| Error::Storage)? {
-        None => None,
+    let record = read(&nvs, "record")?;
+    // An unreadable association record locks display changes but never blocks content and settings.
+    let displays = read(&nvs, "displays");
+    let mut relay = Relay::open(id, Nvs(Some(nvs)), record.as_deref())?;
+    match displays {
+        Ok(displays) => relay.load_displays(displays.as_deref()),
+        Err(_) => relay.load_displays(Some(&[])),
+    }
+    Ok(relay)
+}
+
+fn read(nvs: &EspCustomNvs, key: &str) -> Result<Option<Vec<u8>>> {
+    match nvs.blob_len(key).map_err(|_| Error::Storage)? {
+        None => Ok(None),
         Some(size @ 1..=MAX_ARCHIVE) => {
-            bytes.resize(size, 0);
-            Some(
-                nvs.get_blob("record", &mut bytes)
-                    .map_err(|_| Error::Storage)?
-                    .ok_or(Error::Integrity)?,
-            )
+            let mut bytes = vec![0; size];
+            let len = nvs
+                .get_blob(key, &mut bytes)
+                .map_err(|_| Error::Storage)?
+                .ok_or(Error::Integrity)?
+                .len();
+            bytes.truncate(len);
+            Ok(Some(bytes))
         }
-        Some(_) => return Err(Error::Integrity),
-    };
-    Relay::open(id, Nvs(Some(nvs)), record)
+        Some(_) => Err(Error::Integrity),
+    }
+}
+
+/// Erase NimBLE's bond store in the default NVS before the BLE stack starts.
+fn forget_all_bonds() -> Result<()> {
+    let mut handle = 0;
+    let opened = unsafe { sys::nvs_open(c"nimble_bond".as_ptr(), sys::nvs_open_mode_t_NVS_READWRITE, &mut handle) };
+    check(opened)?;
+    let result = unsafe { check(sys::nvs_erase_all(handle)).and_then(|()| check(sys::nvs_commit(handle))) };
+    unsafe { sys::nvs_close(handle) };
+    result
 }
 
 pub(super) fn restricted(id: DeviceId) -> Result<Relay<Nvs>> {

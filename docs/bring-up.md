@@ -22,7 +22,8 @@ An existing activated ESP-IDF 6.1 installation can be selected with `ESP_IDF_TOO
 
 Cargo writes the ELF to `target/xtensa-esp32s3-espidf/<profile>/hopaganda-relay`. Set SDK options
 in `sdkconfig.defaults`. Use `./make_ota_image` to package the release ELF as
-`target/xtensa-esp32s3-espidf/release/hopaganda-relay.bin`.
+`target/xtensa-esp32s3-espidf/release/hopaganda-relay.bin` and copy it to `firmware-relay.bin` in the checkout (Git
+ignores it).
 
 The web UI sources are `web/index.html`, `web/index.css` and `web/form.js`. The build embeds their
 gzip versions along with the compressed logo and favicon.
@@ -54,6 +55,14 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    espflash board-info --port "$ESPFLASH_PORT"
    ./flash
    ./monitor
+   ```
+
+   The BLE build enlarged the default `nvs` partition and moved `otadata` and `phy_init` behind it. OTA cannot
+   change the partition table, so flash such a relay over USB once and clear the old system NVS with it. This
+   keeps relay settings and content, which live in the `relay` partition at an unchanged offset:
+
+   ```sh
+   RELAY_ERASE_NVS=1 ./flash
    ```
 
 2. Check for `Hopaganda 0.1.0 IDF v6.1`, flash 16777216, PSRAM 8388608 and slot `ota_0`.
@@ -105,7 +114,7 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 
    ```sh
    ./make_ota_image rollback
-   # Use target/xtensa-esp32s3-espidf/rollback/hopaganda-relay.bin for the OTA trial.
+   # Use firmware-relay.bin (now the rollback image) for the OTA trial.
    ```
 
    The probe deliberately rejects a pending trial after eight seconds. Verify the previous partition and saved
@@ -139,3 +148,9 @@ board. The Axum release image occupied 1,698,592 bytes of the 6,291,456-byte OTA
 The bootloader checksum matched the image on the board, and the application write to `ota_0` verified.
 The operator confirmed the Axum web UI loads and displays the favicon. The station-side backup and restore
 and the two-board replacement flow still need hardware verification.
+
+On 2026-12-17/18 the same board ran relay 0.2.0 (uncommitted tree, about 3.0 MB of the 6 MiB slot) from `ota_1`
+after an HTTP OTA, then from USB flashes. Station Wi-Fi, NTP and the web interface came up as before. BLE pairing
+with an E1002, check-ins, content delivery and removal work, and the console prints one line per visit with both
+signal readings. Rendering revision 18 took 937 ms and left 116,132 of 196,608 render stack bytes unused, so about
+80 KiB is used. Templates, `[center]` and Preview drew as expected. A phone scanned the Wi-Fi QR code from the panel.

@@ -190,16 +190,23 @@ impl Screen {
                 Some((name, pass)) if recovery => format!("{heading}\n{name}\n{pass}\nhttp://10.42.42.1"),
                 _ => heading.into(),
             }
+        } else if let Some(code) = d.with(|r| r.enrolling(seconds())) {
+            // Keep the screen awake while a display can enroll.
+            self.awake = now;
+            format!("Enroll a display\nCode {code:06}\n\nPress green on\nthe display\n\nHopaganda-{suffix}")
         } else if self.identify > now {
             format!("Identify\nHopaganda-{suffix}\n{}", d.ip())
         } else if self.preview_until > now {
             self.preview.clone()
         } else {
+            let count = d.with(|r| r.display_count());
             format!(
-                "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n0 displays",
+                "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{}{}",
                 d.ip(),
                 s.rssi.load(Relaxed),
-                if s.online.load(Relaxed) { "online" } else { "offline" }
+                if s.online.load(Relaxed) { "online" } else { "offline" },
+                if count == 1 { "" } else { "s" },
+                if s.ble.load(Relaxed) { "" } else { ", no BLE" }
             )
         };
         let pattern = self.check > now;

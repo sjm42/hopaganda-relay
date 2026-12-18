@@ -20,6 +20,8 @@ pub enum Action {
     Restart,
     Broker,
     Ota(String),
+    /// Render unsaved content for the page; the device layer answers the request when it is done.
+    Preview(Box<crate::RenderInput>),
 }
 
 pub struct Response {
@@ -86,9 +88,12 @@ impl<S: Store> Relay<S> {
         let s = &self.state.settings;
         let authenticated = matches_token(r.token, &s.admin_token);
         let admin = authenticated || r.maintenance_ap && s.admin_token.is_empty();
-        let writer =
-            admin || matches_token(r.token, &s.content_token) || s.admin_token.is_empty() && s.content_token.is_empty();
-        let content = matches!(path, "content" | "content/blank" | "content/size");
+        let content_token = matches_token(r.token, &s.content_token);
+        let writer = admin || content_token || s.admin_token.is_empty() && s.content_token.is_empty();
+        let content = matches!(
+            path,
+            "content" | "content/blank" | "content/size" | "content/frame" | "content/preview"
+        );
         if content && !s.content_enabled && !admin {
             return Err(Error::Forbidden);
         }
@@ -101,26 +106,43 @@ impl<S: Store> Relay<S> {
         }
         let mut action = Action::None;
         let mut status = 200;
+        if let Some(rest) = path
+            .strip_prefix("displays")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            let (code, value) = self.display_route(r.method, rest.trim_start_matches('/'), r.body, r.uptime)?;
+            return Ok(Response {
+                status: code,
+                body: serde_json::to_vec(&value)?,
+                action: Action::None,
+            });
+        }
         let value = match route {
             ("GET", "status") | ("GET", "diagnostics") => json!({
                 "firmware":VERSION,"device":self.id.to_string(),"wire":wire::VERSION,"uptime_s":r.uptime,
-                "time_known":r.utc.is_some(),"revision":self.state.revision,"displays":0,"limit":wire::MAX_RECORD_BYTES,
-                "admin_required":!s.admin_token.is_empty(),"maintenance":r.maintenance_ap,"system":r.metrics
+                "time_known":r.utc.is_some(),"utc":r.utc,"revision":self.state.revision,"displays":self.display_count(),
+                "limit":wire::MAX_RECORD_BYTES,
+                "admin_required":!s.admin_token.is_empty(),"maintenance":r.maintenance_ap,"system":r.metrics,
+                // What the presented token grants, so the page can show real access and drop a rejected token.
+                "admin":admin,"editor":writer && s.content_enabled,"token_valid":authenticated || content_token
             }),
             ("GET", "events") => json!(self.events),
-            ("GET", "displays") => json!([]),
             ("GET", "settings") => s.sanitized()?,
             ("PUT", "settings") => {
                 guard_json(r.body, true)?;
                 let updated = s.patch(r.body)?;
                 let restart = s.profiles != updated.profiles || s.hostname != updated.hostname || s.ntp != updated.ntp;
                 let broker = s.mqtt != updated.mqtt;
+                let package_url = s.display_firmware_url != updated.display_firmware_url;
                 let mut next = self.state.clone();
                 if s.mqtt.root != updated.mqtt.root || s.mqtt.uri != updated.mqtt.uri {
                     next.sources.clear();
                 }
                 next.settings = updated;
                 self.commit(next)?;
+                if package_url {
+                    self.display_firmware_url_changed();
+                }
                 if restart {
                     action = Action::Restart;
                 } else if broker {
@@ -130,7 +152,36 @@ impl<S: Store> Relay<S> {
                 json!({"ok":true,"restart":restart})
             }
             ("GET", "content") => json!({"revision":self.state.revision,"issued_at":self.state.issued_at,
-                "directive":self.state.directive,"preview":self.preview_text()}),
+                "directive":self.state.directive,"preview":self.preview_text(),
+                "template":hopaganda_proto::json::values(&self.state.directive).ok().flatten()
+                    .map(|(id, revision, values)| json!({"template_id":id,"template_revision":revision,"values":values})),
+                "rendering":self.rendering_json()}),
+            ("GET", "content/frame") => {
+                // The zlib frame displays receive, for the page preview. Missing until the current content is rendered.
+                let stream = self.current_rendering().ok_or(Error::NotFound)?.stream.clone();
+                return Ok(Response {
+                    status,
+                    body: stream,
+                    action,
+                });
+            }
+            ("POST", "content/preview") => {
+                // Same rules as saving, but nothing is stored or sent: the device layer renders and calls
+                // `preview_rendered`.
+                return Ok(Response {
+                    status: 202,
+                    body: Vec::new(),
+                    action: Action::Preview(Box::new(editor(r.body)?)),
+                });
+            }
+            ("GET", "content/preview") => {
+                let stream = self.preview_stream().ok_or(Error::NotFound)?.to_vec();
+                return Ok(Response {
+                    status,
+                    body: stream,
+                    action,
+                });
+            }
             ("POST", "content/size") => {
                 let mut next = self.state.clone();
                 next.directive = editor(r.body)?;
@@ -144,8 +195,8 @@ impl<S: Store> Relay<S> {
             ("PUT", "content") | ("DELETE", "content") | ("POST", "content/blank") => {
                 let directive = match route {
                     ("PUT", _) => editor(r.body)?,
-                    ("DELETE", _) => Directive::RemoveOverride,
-                    _ => Directive::Blank,
+                    ("DELETE", _) => Operation::RemoveOverride,
+                    _ => Operation::Blank,
                 };
                 if self.state.revision == 0 {
                     status = 201

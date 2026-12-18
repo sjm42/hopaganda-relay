@@ -8,5 +8,8 @@ case "$profile" in
 esac
 cargo build --locked --profile "$profile"
 dir="${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/$profile"
-exec espflash save-image --chip esp32s3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz --partition-table partitions.csv \
+espflash save-image --chip esp32s3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz --partition-table partitions.csv \
     --target-app-partition ota_0 --skip-update-check "$dir/hopaganda-relay" "$dir/hopaganda-relay.bin"
+# A stable name in the checkout for serving over HTTP. Git ignores *.bin.
+cp "$dir/hopaganda-relay.bin" firmware-relay.bin
+echo "OTA image ($profile): $PWD/firmware-relay.bin"

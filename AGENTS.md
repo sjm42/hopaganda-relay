@@ -14,7 +14,7 @@ Read the current [milestone](https://github.com/sjm42/hopaganda-proto/blob/maste
 
 ## Ownership and checks
 
-Read [hardware](notes/hardware.md), [service design](notes/firmware-design.md), [REST](docs/api.md) and the [shared protocol](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md). The 0.1.0 goal is Wi-Fi, diagnostics and persistent local content. The OLED is a viewer only. No BLE or radio service yet. No mDNS, Docker, meter functionality or speculative drivers.
+Read [hardware](notes/hardware.md), [service design](notes/firmware-design.md), [REST](docs/api.md) and the [shared protocol](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md). 0.1.0 brought Wi-Fi, diagnostics and persistent local content; 0.2.0 adds rendering and the BLE peripheral for bound displays ([link v1](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md)). The OLED is a viewer only. No LoRa radio service yet. No mDNS, Docker, meter functionality or speculative drivers.
 
 Use a Tokio current-thread runtime and Axum for the relay web server. Follow the sibling `esp32clock` project
 for Mio's ESP-IDF poll setup, eventfd and embedded gzip assets.

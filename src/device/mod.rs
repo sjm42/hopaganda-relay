@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! ESP32-S3 services. Each task owns its driver, with short, serialized access to relay state.
+mod ble;
 mod board;
 mod font;
 mod http;
 mod mqtt;
 mod ota;
+mod package;
 mod storage;
 mod wifi;
 
@@ -31,6 +33,50 @@ use std::{
 };
 use storage::Nvs;
 
+/// The zlib compressor keeps a 64 KiB buffer inline and builds on the stack: over 64 KiB on Linux, more on Xtensa.
+/// Short-lived render threads therefore get a generous stack in PSRAM, never internal RAM.
+const RENDER_STACK: usize = 256 * 1024;
+
+/// Start `job` on a thread whose stack lives in PSRAM. Such a stack must never be in use while the flash cache is
+/// disabled, so the job only computes: no NVS, OTA or other flash writes, and no relay lock.
+fn spawn_in_psram<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<thread::JoinHandle<T>, String> {
+    unsafe {
+        let mut cfg = sys::esp_pthread_get_default_config();
+        cfg.stack_size = RENDER_STACK;
+        cfg.thread_name = c"render".as_ptr();
+        cfg.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
+        // The configuration belongs to the calling thread: set it for this spawn only.
+        if sys::esp_pthread_set_cfg(&cfg) != sys::ESP_OK {
+            return Err("The relay could not configure its render task.".into());
+        }
+        let spawned = thread::Builder::new().stack_size(RENDER_STACK).spawn(job);
+        let default = sys::esp_pthread_get_default_config();
+        sys::esp_pthread_set_cfg(&default);
+        spawned.map_err(|_| "The relay could not start its render task.".into())
+    }
+}
+
+/// Render and compress `input` in PSRAM; `who` labels the stack report on the console.
+fn render_job(input: RenderInput, revision: u64, who: &'static str) -> impl FnOnce() -> RenderResult + Send {
+    move || {
+        let rendering = render(&input, revision);
+        let free = unsafe { sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) };
+        println!("{who}: render stack {free} of {RENDER_STACK} bytes unused");
+        rendering
+    }
+}
+
+type RenderResult = std::result::Result<Rendering, String>;
+
+/// Render on a PSRAM thread and wait for it. For threads that may block.
+fn render_in_psram(input: RenderInput, revision: u64, who: &'static str) -> RenderResult {
+    spawn_in_psram(render_job(input, revision, who))?
+        .join()
+        .map_err(|_| String::from("The render task failed."))?
+}
+
 #[derive(Default)]
 struct Status {
     recovery: AtomicBool,
@@ -44,6 +90,8 @@ struct Status {
     ota: AtomicI32,
     rssi: AtomicI32,
     stack: AtomicU32,
+    ble: AtomicBool,
+    ble_links: AtomicU32,
     address: Mutex<Option<std::net::IpAddr>>,
     ap: OnceLock<(String, String)>,
 }
@@ -61,6 +109,12 @@ struct Device {
     last_activity: AtomicU32,
     broker_changed: AtomicBool,
     reboot: AtomicBool,
+    /// A page preview is rendering; one at a time.
+    previewing: AtomicBool,
+    /// A display firmware package is being fetched.
+    fetching_package: AtomicBool,
+    /// Uptime second after which a failed package fetch may run again.
+    package_retry_at: AtomicU32,
 }
 
 fn millis() -> u64 {
@@ -73,8 +127,12 @@ fn wait(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
 fn utc() -> Option<u64> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    (now > 1_700_000_000).then_some(now)
+    utc_ms().map(|ms| ms / 1000)
+}
+/// Calendar time in milliseconds, once NTP has set the clock.
+fn utc_ms() -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    (now > 1_700_000_000_000).then_some(now)
 }
 
 impl Device {
@@ -104,7 +162,8 @@ impl Device {
             "heap_min":unsafe{sys::esp_get_minimum_free_heap_size()},"stack_min":s.stack.load(Relaxed),
             "ip":self.ip(),"rssi_dbm":s.rssi.load(Relaxed),"wifi":s.connected.load(Relaxed) as u8,
             "mqtt":s.online.load(Relaxed) as u8,"oled":s.oled.load(Relaxed) as u8,
-            "expander":s.expander.load(Relaxed) as u8,"ota":s.ota.load(Relaxed),
+            "expander":s.expander.load(Relaxed) as u8,"ota":s.ota.load(Relaxed),"pending":s.pending.load(Relaxed) as u8,
+            "ble":s.ble.load(Relaxed) as u8,"ble_links":s.ble_links.load(Relaxed),
             "commit":env!("RELAY_COMMIT"),"build":self.built
         })
     }
@@ -201,9 +260,15 @@ pub fn run() -> anyhow::Result<()> {
         last_activity: AtomicU32::new(0),
         broker_changed: AtomicBool::new(false),
         reboot: AtomicBool::new(false),
+        previewing: AtomicBool::new(false),
+        fetching_package: AtomicBool::new(false),
+        package_retry_at: AtomicU32::new(0),
     });
     let s = &device.status;
     s.pending.store(slot.state == SlotState::Unverified, Relaxed);
+    if slot.state == SlotState::Unverified {
+        println!("Firmware image on trial: confirming in 8 s if healthy, else rolling back");
+    }
     drop(ota);
     let user = PinDriver::input(peripherals.pins.gpio46, Pull::Floating)?;
     let bus = I2cDriver::new(
@@ -217,6 +282,10 @@ pub fn run() -> anyhow::Result<()> {
     let wifi = wifi::start(peripherals.modem, device.clone());
     let broker = mqtt::start(device.clone());
     let server = http::start(device.clone());
+    // Displays are only served with readable settings; a restricted relay could not tell its displays apart.
+    if !restricted && let Err(e) = ble::start(device.clone()) {
+        eprintln!("BLE unavailable: {e:#}");
+    }
     let ready = !restricted && wifi.is_ok() && broker.is_ok() && server.is_ok();
     if !ready {
         eprintln!("Local services unavailable. Hold USER for confirmed reset.");
@@ -224,7 +293,22 @@ pub fn run() -> anyhow::Result<()> {
     let watching = unsafe { sys::esp_task_wdt_add(std::ptr::null_mut()) } == sys::ESP_OK;
     let start = seconds();
     let mut previous = [false; 7];
+    let mut package_check = 0;
     loop {
+        // Fetch display firmware once the network is up, after a URL change or on request from the page.
+        if seconds() >= package_check {
+            package_check = seconds() + 1;
+            if s.connected.load(Relaxed)
+                && !device.fetching_package.load(Relaxed)
+                && let Some(url) = device.with(|r| {
+                    let asked = r.display_firmware_refetch();
+                    r.display_firmware_wanted()
+                        .filter(|_| asked || seconds() >= u64::from(device.package_retry_at.load(Relaxed)))
+                })
+            {
+                package::start(device.clone(), url);
+            }
+        }
         if board.tick(&device, rx.try_recv().ok())
             && s.ota.load(Relaxed) != 1
             && !s.pending.load(Relaxed)
@@ -256,9 +340,11 @@ pub fn run() -> anyhow::Result<()> {
                 || !s.http_listening.load(Relaxed)
                 || ota.mark_running_slot_valid().is_err()
             {
+                eprintln!("Firmware image unhealthy: rolling back");
                 return Err(ota.mark_running_slot_invalid_and_reboot().into());
             }
             s.pending.store(false, Relaxed);
+            println!("Firmware image confirmed");
         }
         if device.reboot.load(Relaxed) && s.ota.load(Relaxed) != 1 {
             wait(1000);

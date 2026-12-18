@@ -4,6 +4,16 @@ use std::{env, fs, io::Write, path::Path, process::Command};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-check-cfg=cfg(rollback_probe)");
+    // Without explicit inputs Cargo reruns this script when any package file changes, even the ignored OTA copy.
+    for source in [
+        "web/index.html",
+        "web/index.css",
+        "web/form.js",
+        "images/favicon.svg",
+        "images/hopaganda-logo.png",
+    ] {
+        println!("cargo:rerun-if-changed={source}");
+    }
     if env::var("CARGO_CFG_TARGET_OS")? != "espidf" {
         return Ok(());
     }

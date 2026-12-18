@@ -56,6 +56,10 @@ pub struct Settings {
     pub welcome: String,
     // Development backup round trips include opaque dummy key material.
     pub private_key: String,
+    /// Where to fetch a display firmware package (`hopg-cli pack-firmware`), kept in RAM for displays to fetch.
+    pub display_firmware_url: String,
+    /// Offer the fetched package to displays of its model that run another version.
+    pub display_firmware_offer: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +75,8 @@ impl Default for Settings {
             oled_timeout: 120,
             welcome: String::new(),
             private_key: String::new(),
+            display_firmware_url: String::new(),
+            display_firmware_offer: false,
         }
     }
 }
@@ -146,6 +152,12 @@ impl Settings {
             || self.oled_timeout > 86400
             || !bounded(&self.welcome, 4000)
             || !bounded(&self.private_key, 8192)
+            || !(self.display_firmware_url.is_empty()
+                || (bounded(&self.display_firmware_url, 255)
+                    && ["http://", "https://"]
+                        .iter()
+                        .any(|p| self.display_firmware_url.starts_with(p))
+                    && !self.display_firmware_url.contains(char::is_whitespace)))
             || [&self.admin_token, &self.content_token]
                 .iter()
                 .any(|t| !t.is_empty() && (!(16..=128).contains(&t.len()) || !t.bytes().all(|b| b.is_ascii_graphic())))
