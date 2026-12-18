@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 1.0.0 (2026-12-19)
+
+The first release of the standalone system: relay, displays and no central service. Developed as 0.2.0.
 
 - Templates on the Content tab: plain text, Announcement, Guest Wi-Fi, Text and QR code, Information list, with a
   markup reference. The tab shows the frame the displays get, renderer warnings, and why content cannot be drawn.

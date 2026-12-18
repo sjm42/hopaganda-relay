@@ -117,7 +117,7 @@ of the [wire specification](https://github.com/sjm42/hopaganda-proto/blob/master
 `values`, or null for blank and welcome) and `rendering`: `{"state":"pending"}`, `ready` with the
 compressed `bytes` and renderer `warnings` such as truncated text, or `failed` with an `error` in words. Values the
 wire accepts can still be undrawable, such as a seven-character Wi-Fi password: the content is saved and `rendering`
-explains. A saved template cannot be read by relay firmware before 0.2.0, so
+explains. A saved template cannot be read by relay firmware 0.1.0, so
 roll back only after setting plain text again.
 
 An illustrative response for a newly persisted default follows. A repeated logical submission preserves the existing revision and returns `changed: false`.
@@ -186,13 +186,14 @@ Example list:
 
 ```json
 {"enrollment":null,"locked":false,"limit":64,"rendered":{"revision":3,"bytes":5210,"fingerprint":"5e1a0c9b72d4"},
- "displays":[{"id":"0a1b2c3d4e5f","address":"0a:1b:2c:3d:4e:61","model":"E1002","firmware":"0.2.0","width":800,
+ "displays":[{"id":"0a1b2c3d4e5f","address":"0a:1b:2c:3d:4e:61","model":"E1002","firmware":"1.0.0","width":800,
  "height":480,"format":3,"battery":false,"buttons":true,"enrolled_at":1765000000,"removing":false,
- "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"start":"timer","stored":3,
- "applied":2,"transferred":3,"stored_current":true,"applied_current":false},
- "update":{"version":"0.2.1","done":655200,"total":1321363,"installed":false,"seconds":95,"ago_s":0,
- "running":"0.2.0"}}],
- "firmware":{"url":"http://192.0.2.10/firmware-disp.hgfw","offer":true,"error":null,"pending":false,
- "package":{"url":"http://192.0.2.10/firmware-disp.hgfw","model":"E1002","version":"0.2.1","bytes":1321363,
- "image_bytes":2072480,"ago_s":3600}}}
+ "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"start":"timer",
+ "stored":3,"applied":2,"transferred":3,"stored_current":true,"applied_current":false,
+ "build":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"},
+ "update":{"version":"1.0.1","done":655200,"total":1321363,"installed":false,"seconds":95,"ago_s":0,"running":"1.0.0",
+ "build":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"}}],
+ "firmware":{"url":"http://192.0.2.10/firmware-disp.hgfw","offer":true,"force":false,"error":null,"pending":false,
+ "package":{"url":"http://192.0.2.10/firmware-disp.hgfw","model":"E1002","version":"1.0.1","bytes":1321363,
+ "image_bytes":2072480,"ago_s":3600,"build":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"}}}
 ```
