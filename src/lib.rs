@@ -86,10 +86,19 @@ struct Snapshot {
     sources: BTreeMap<String, [u8; 32]>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct Archive {
     state: Snapshot,
+    sha256: [u8; 32],
+}
+
+/// An archive as read: the digest covers the state exactly as it was written. Decoding and re-encoding would add
+/// fields newer firmware knows with their defaults, and an older record would no longer match its digest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredArchive<'a> {
+    #[serde(borrow)]
+    state: &'a serde_json::value::RawValue,
     sha256: [u8; 32],
 }
 
@@ -152,7 +161,8 @@ pub struct Relay<S> {
     state: Snapshot,
     events: VecDeque<(u64, &'static str)>,
     displays: displays::Displays,
-    pub preview: bool,
+    /// The default changed; the board flashes the LED once and clears this.
+    pub content_changed: bool,
     pub report_pending: bool,
 }
 
@@ -175,7 +185,7 @@ impl<S: Store> Relay<S> {
             state,
             events: VecDeque::new(),
             displays: displays::Displays::default(),
-            preview: false,
+            content_changed: false,
             report_pending: false,
         };
         if let Some(record) = bytes {
@@ -213,7 +223,11 @@ impl<S: Store> Relay<S> {
             return Err(Error::TooLarge);
         }
         guard_json(data, true)?;
-        let Archive { state, sha256 } = serde_json::from_slice(data)?;
+        let stored: StoredArchive<'_> = serde_json::from_slice(data)?;
+        if self.store.digest(stored.state.get().as_bytes())? != stored.sha256 {
+            return Err(Error::Integrity);
+        }
+        let state: Snapshot = serde_json::from_str(stored.state.get())?;
         let device = state.device.parse::<DeviceId>().map_err(|_| Error::Version)?;
         // A previous slot must still be able to read a compatible trial record.
         if !ota_allowed(&state.firmware, &state.firmware)
@@ -223,9 +237,6 @@ impl<S: Store> Relay<S> {
             || expected_device.is_some_and(|expected| device != expected)
         {
             return Err(Error::Version);
-        }
-        if self.store.digest(&serde_json::to_vec(&state)?)? != sha256 {
-            return Err(Error::Integrity);
         }
         state.settings.validate()?;
         let topics = Self::topics(device, &state.settings);
@@ -265,30 +276,12 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    pub fn preview_text(&self) -> String {
-        let lines = |parts: &[&str]| {
-            parts
-                .iter()
-                .filter(|p| !p.is_empty())
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        match &self.state.directive {
-            Operation::PlainText(text) => text.to_string(),
-            Operation::Blank => String::new(),
-            Operation::RemoveOverride if self.state.settings.welcome.is_empty() => format!("Hopaganda\n{}", self.id),
-            Operation::RemoveOverride => self.state.settings.welcome.clone(),
-            Operation::Announcement(a) => lines(&[&a.title, &a.body, a.footer.as_deref().unwrap_or("")]),
-            // The OLED is a viewer beside the relay: the passphrase stays on the displays.
-            Operation::Wifi(w) => lines(&[w.heading.as_deref().unwrap_or("Guest Wi-Fi"), &w.ssid]),
-            Operation::TextQr(t) => lines(&[&t.body, "[QR code]"]),
-            Operation::Information(i) => {
-                let pairs: Vec<String> = i.pairs.iter().map(|(l, v)| format!("{l}: {v}")).collect();
-                let mut all = vec![i.title.as_ref()];
-                all.extend(pairs.iter().map(String::as_str));
-                lines(&all)
-            }
+    /// What displays show while no default is set: the welcome text, else the relay's name and ID.
+    pub fn welcome_text(&self) -> String {
+        if self.state.settings.welcome.is_empty() {
+            format!("Hopaganda\n{}", self.id)
+        } else {
+            self.state.settings.welcome.clone()
         }
     }
 
@@ -369,64 +362,12 @@ impl<S: Store> Relay<S> {
         }
         self.commit(next)?;
         if decision == Decision::Replace {
-            self.preview = true;
+            self.content_changed = true;
             self.event(uptime, "Default persisted");
         }
         self.report_pending = true;
         Ok(decision)
     }
-}
-
-/// Markup colour tags, as the renderer knows them.
-#[cfg(any(test, target_os = "espidf"))]
-const COLOURS: [(&str, &str); 5] = [
-    ("[black]", "[/black]"),
-    ("[red]", "[/red]"),
-    ("[yellow]", "[/yellow]"),
-    ("[blue]", "[/blue]"),
-    ("[green]", "[/green]"),
-];
-
-/// Strip only matched, supported styles from the diagnostic preview.
-#[cfg(any(test, target_os = "espidf"))]
-fn oled_text(input: &str) -> String {
-    let mut output = String::new();
-    for (i, line) in input.split('\n').enumerate() {
-        if i != 0 {
-            output.push('\n')
-        }
-        let mut tail = line
-            .strip_prefix("## ")
-            .or_else(|| line.strip_prefix("# "))
-            .unwrap_or(line);
-        while let Some(pos) = tail.find(['*', '[']) {
-            output.push_str(&tail[..pos]);
-            tail = &tail[pos..];
-            let colour = COLOURS.iter().find(|c| tail.starts_with(c.0));
-            let (opening, closing) = if let Some(&(opening, closing)) = colour {
-                (opening, closing)
-            } else if tail.starts_with("***") {
-                ("***", "***")
-            } else if tail.starts_with("**") {
-                ("**", "**")
-            } else if tail.starts_with('*') {
-                ("*", "*")
-            } else {
-                output.push('[');
-                tail = &tail[1..];
-                continue;
-            };
-            tail = &tail[opening.len()..];
-            if let Some((text, rest)) = tail.split_once(closing) {
-                output.push_str(text);
-                tail = rest;
-            } else {
-                output.push_str(opening);
-            }
-        }
-        output.push_str(tail);
-    }
-    output
 }
 
 #[cfg(test)]

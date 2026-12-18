@@ -43,7 +43,7 @@
 
         <article class="panel">
           <h2>Local display</h2>
-          <p>The OLED previews saved text and shows the code while a display enrolls.</p>
+          <p>The OLED shows the relay's status, and the code while a display enrolls.</p>
           <div class="row">
             <button type="button" data-job="identify">Identify relay</button>
             <button type="button" data-job="self-test">Test screen</button>
@@ -83,10 +83,27 @@
               <label>Network name (SSID)<input id="t3_ssid" autocomplete="off"></label>
               <label>Password<input id="t3_passphrase" autocomplete="off" spellcheck="false"></label>
               <p class="hint">Both appear on the displays as text and in the QR code.</p>
-              <label>Heading <span class="hint">(optional)</span><input id="t3_heading"></label>
-              <label>Network label <span class="hint">(optional)</span><input id="t3_network_label"></label>
-              <label>Password label <span class="hint">(optional)</span><input id="t3_password_label"></label>
-              <label>Scan instruction <span class="hint">(optional)</span><input id="t3_scan_instruction"></label>
+              <div class="inked aligned">
+                <label>Colour<select id="t3_heading_color" class="ink" data-default="black"
+                    data-paints="t3_heading"></select></label>
+                <label>Heading <span class="hint">(optional)</span><input id="t3_heading"></label>
+                <label>Align<select id="t3_heading_align" data-aligns="t3_heading">
+                    <option value="">Left</option>
+                    <option value="center">Center</option>
+                    <option value="right">Right</option>
+                  </select></label>
+              </div>
+              <div class="inked pair">
+                <label>Colour<select id="t3_label_color" class="ink" data-default="blue"
+                    data-paints="t3_network_label t3_password_label"></select></label>
+                <label>Network label <span class="hint">(optional)</span><input id="t3_network_label"></label>
+                <label>Password label <span class="hint">(optional)</span><input id="t3_password_label"></label>
+              </div>
+              <div class="inked">
+                <label>Colour<select id="t3_scan_color" class="ink" data-default="black"
+                    data-paints="t3_scan_instruction"></select></label>
+                <label>Scan instruction <span class="hint">(optional)</span><input id="t3_scan_instruction"></label>
+              </div>
               <label><input id="t3_show_logo" type="checkbox"> Show the logo</label>
             </div>
             <div data-template="4" hidden>
@@ -123,10 +140,6 @@
           <p id="frameState" class="hint">Loading…</p>
           <ul id="frameWarnings" hidden></ul>
           <canvas id="frame" width="800" height="480" hidden></canvas>
-          <details>
-            <summary>OLED text</summary>
-            <pre id="preview"></pre>
-          </details>
         </article>
 
         <article class="panel">
@@ -158,13 +171,20 @@
 
         <article class="panel">
           <h2>Display firmware</h2>
-          <p>Displays update over Bluetooth from a package that <code>./make_ota_image</code> writes in the display
-            repository (<code>firmware-disp.hgfw</code>). The relay keeps it in memory and fetches it again after a
-            restart. A display takes it at its next check-in when the version is newer than its own.</p>
+          <p>Displays can update their firmware over Bluetooth, without a visit. Build the package with
+            <code>./make_ota_image</code> in the display repository (<code>firmware-disp.hgfw</code>), serve it over
+            HTTP and enter its URL here. The relay downloads it into memory, and again after each restart.</p>
           <form id="packageForm" autocomplete="off">
             <label>Package URL
               <input id="packageUrl" type="url" placeholder="http://192.0.2.1/firmware-disp.hgfw"></label>
-            <label><input type="checkbox" id="packageOffer"> Offer to displays running another version</label>
+            <label><input type="checkbox" id="packageOffer"> Update displays to this firmware</label>
+            <p class="hint">Ticked: displays running an older version install it at their next check-in. Unticked: the
+              relay holds the package and updates nothing.</p>
+            <label><input type="checkbox" id="packageForce"> Force, for development: also install over the same or a
+              newer version</label>
+            <p class="hint">Every display that is not running this exact build installs it, so a test build needs no
+              version bump. A display takes each build once, and never again after it failed its trial. Leave this off
+              in normal use.</p>
             <div class="row">
               <button type="submit" class="primary">Save</button>
               <button type="button" id="packageFetch">Fetch again</button>

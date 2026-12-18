@@ -75,9 +75,9 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    in the same tab, and confirm the token still works. Use Lock and verify the settings require
    unlocking again. Verify Identify and Test screen,
    including the corners, checkerboard offset and active-low LED. Configure a welcome message and a default.
-   Test `Hi`, `Å`, a repeated submission, an explicit blank and removal. Check the five-second OLED preview,
-   short USER press, idle timeout and a power cycle. A repeated submission must keep its revision and time.
-   The OLED clips and substitutes unsupported glyphs. It never advances delivery state.
+   Test `Hi`, `Å`, a repeated submission, an explicit blank and removal. Check the LED flash on a new default, a
+   short USER press waking the OLED, the idle timeout and a power cycle. A repeated submission must keep its revision
+   and time. The OLED shows status only and never advances delivery state.
 4. Save three profiles in priority order. Try Personal, an Enterprise test network with its CA and server domain,
    DHCP, a spare fixed IPv4 address, IPv6 SLAAC and a local NTP server without Internet. With Internet access,
    also clear the NTP field and check that Time becomes Set using the default pool. Settings that affect

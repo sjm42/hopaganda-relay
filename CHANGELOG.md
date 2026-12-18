@@ -7,16 +7,35 @@
   `GET /content/frame` serves it. MQTT `set/json` takes templates too. Rendering runs in a short-lived thread with
   its stack in PSRAM, because the compressor builds a 64 KiB buffer on the stack.
 - Markup colours use the panel ink names `[black]`, `[red]`, `[yellow]`, `[blue]`, `[green]` (renderer
-  `LAYOUT_REVISION` 4). The OLED strips them.
+  `LAYOUT_REVISION` 4).
+- The OLED no longer previews content; the Content tab's frame preview replaces it. A short USER press only wakes the
+  OLED, and a new default flashes the LED briefly as before. `GET /content` drops `preview`, and the page its "OLED
+  text" section.
 - Display firmware over BLE: the relay downloads the display's `HGFW` package from a configured URL into PSRAM and,
-  once *Offer to displays* is ticked, offers it at check-ins. Settings `display_firmware_url` and
-  `display_firmware_offer`, `POST /displays/firmware/fetch`, `firmware` and per-display `update` in `GET /displays`.
+  once *Update displays to this firmware* is ticked, offers it at check-ins to displays running an older version.
+  Settings `display_firmware_url` and `display_firmware_offer`, `POST /displays/firmware/fetch`, `firmware` and
+  per-display `update` in `GET /displays`.
   The Displays tab has the settings, the held package and a progress bar per display. The console logs the fetch,
   the offer, progress every 10 % with the rate, and the result.
+- Builds: displays report the ELF SHA-256 of their running image, and the relay reads the package's from its first
+  block. The console shows the first eight hex digits in each visit, offer and fetch line; the Displays tab shows them
+  for each display and for the package. A transfer counts as installed when the display returns running that build.
+- *Force* (development, setting `display_firmware_force`, stored only while on): the package goes to every display
+  of its model running another build, whatever the versions, so test builds need no version bump. The display takes
+  each build once and refuses one that failed its trial. Displays that report no build get the plain offer.
 - The console names a check-in from a display in maintenance `maintenance` (link start reason 5).
-- Console lines carry the UTC wall-clock time like ESP-IDF's own (`(YY-MM-DD HH:MM:SS.sss)`), or the uptime until
-  the clock is set. ESP-IDF logs use log V2 with full system time.
+- Every console line carries one time format: `(YYYY-MM-DD HH:MM:SS.sss)` in UTC, or `(up S.sss)` until the clock
+  is set. Our lines get it from the crate's `println!`/`eprintln!`. ESP-IDF's log lines (log V2), the Wi-Fi
+  libraries' and Rust `log` records are restamped by a print hook and a small logger that replaces `EspLogger`
+  (it keeps ESP-IDF's per-tag levels). Lines from before the hook, at boot, show milliseconds since boot.
 - The render thread's PSRAM stack is 256 KiB.
+- Guest Wi-Fi: a colour dropdown left of the heading, the two labels and the scan instruction, which also tints
+  those fields in the chosen colour, and an Align dropdown (left, center, right) right of the heading, which aligns
+  the heading field too. Template revision 2 when any is set. The renderer puts the logo in the top-left corner with
+  the heading below it and draws labels bold.
+- The record digest covers the stored state bytes instead of the state decoded and encoded again. Before, a record
+  written without a newly added settings field failed its digest, and the updated relay came up restricted and rolled
+  back. The console now says why a record cannot be used.
 - The console prints one line per display visit: ID, model, firmware, why it woke, signal strength in dBm with a
   plain reading, what happened (check-in, pairing, content sync or transfer with size and time, removal), duration
   and how the link closed. NimBLE's advertising chatter and esp32-nimble's unused-event warnings are muted.

@@ -3,7 +3,7 @@
 //! each bonded identity address belongs to, with its capabilities. Runtime check-in status is not persisted.
 use super::*;
 use hopaganda_proto::{
-    firmware::{DISPLAY_PROJECT, Header},
+    firmware::{BLOCK_BYTES, DISPLAY_PROJECT, Header, app_build},
     link::{
         self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, Reject, Request as LinkRequest,
         Response as LinkResponse,
@@ -69,6 +69,8 @@ struct Seen {
     rssi_dbm: Option<i8>,
     /// This relay as the display receives it, from its `Hello`.
     relay_rssi_dbm: Option<i8>,
+    /// The running image's ELF SHA-256, from displays that report it.
+    build: Option<[u8; 32]>,
     battery_mv: Option<u16>,
     start: &'static str,
     stored: Option<FrameState>,
@@ -181,14 +183,26 @@ pub struct Package {
     digest: [u8; 32],
     model: String,
     version: String,
+    /// The image's ELF SHA-256, from its application descriptor in the first block.
+    build: Option<[u8; 32]>,
     image_bytes: u32,
     fetched_s: u64,
+}
+
+/// The first four bytes of a build in hex: what consoles and pages show, as the ESP-IDF boot log prints it.
+pub fn short_build(build: &[u8; 32]) -> String {
+    build[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn full_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// One display's firmware transfer, as far as its fetches show.
 #[derive(Clone)]
 struct Update {
     version: String,
+    build: Option<[u8; 32]>,
     digest: [u8; 32],
     /// Bytes of the package the display has fetched, counted to the furthest chunk.
     done: u32,
@@ -427,7 +441,7 @@ impl<S: Store> Relay<S> {
     /// The default content every display should show now, and its revision for the link (at least 1).
     pub fn render_input(&self) -> (RenderInput, u64) {
         let input = match &self.state.directive {
-            Operation::RemoveOverride => Operation::PlainText(self.preview_text().into()),
+            Operation::RemoveOverride => Operation::PlainText(self.welcome_text().into()),
             other => other.clone(),
         };
         (input, self.state.revision.max(1))
@@ -580,19 +594,25 @@ impl<S: Store> Relay<S> {
                 self.event(uptime, "Display stored a frame");
                 reply(LinkResponse::Ack)
             }
-            LinkRequest::Firmware => match self.firmware_for(&association) {
-                Some(package) => reply(LinkResponse::Firmware(FirmwareOffer {
+            LinkRequest::Firmware => match self.firmware_for(&association, &seen) {
+                Some((package, force)) => reply(LinkResponse::Firmware(FirmwareOffer {
                     version: &package.version,
                     bytes: package.bytes.len() as u32,
                     digest: package.digest,
+                    // Displays that report no build cannot read the offer that carries one.
+                    build: package.build.filter(|_| seen.build.is_some()),
+                    force,
                 })),
                 None => reply(LinkResponse::Current),
             },
             LinkRequest::FirmwareFetch { digest, offset } => {
-                let Some(package) = self.firmware_for(&association).filter(|p| p.digest == digest) else {
+                let Some((package, _)) = self
+                    .firmware_for(&association, &seen)
+                    .filter(|(p, _)| p.digest == digest)
+                else {
                     return reply(LinkResponse::Rejected(Reject::Stale));
                 };
-                let (bytes, version) = (package.bytes.clone(), package.version.clone());
+                let (bytes, version, build) = (package.bytes.clone(), package.version.clone(), package.build);
                 let start = offset as usize;
                 if start >= bytes.len() {
                     return reply(LinkResponse::Rejected(Reject::Malformed));
@@ -600,6 +620,7 @@ impl<S: Store> Relay<S> {
                 let end = bytes.len().min(start + MAX_CHUNK_BYTES);
                 let update = self.displays.updates.entry(id).or_insert_with(|| Update {
                     version: version.clone(),
+                    build,
                     digest,
                     done: 0,
                     total: bytes.len() as u32,
@@ -610,6 +631,7 @@ impl<S: Store> Relay<S> {
                 if update.digest != digest || update.installed {
                     *update = Update {
                         version,
+                        build,
                         digest,
                         done: 0,
                         total: bytes.len() as u32,
@@ -632,11 +654,25 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    /// The package this display may take: offering is switched on, the model matches and it runs another version.
-    fn firmware_for(&self, display: &Association) -> Option<&Package> {
-        self.displays.package.as_ref().filter(|p| {
-            self.state.settings.display_firmware_offer && p.model == display.model && p.version != display.firmware
-        })
+    /// The package this display may take, and whether the offer is forced. Offering is switched on, the model matches
+    /// and the package is newer than what the display runs. With force on, a display that reports its build also gets
+    /// any package of another build. The display applies the same rules before it takes anything.
+    fn firmware_for(&self, display: &Association, seen: &Seen) -> Option<(&Package, bool)> {
+        let settings = &self.state.settings;
+        let package = self
+            .displays
+            .package
+            .as_ref()
+            .filter(|p| settings.display_firmware_offer && p.model == display.model)?;
+        let force = settings.display_firmware_force && package.build.is_some() && seen.build.is_some();
+        if force && package.build != seen.build {
+            return Some((package, true));
+        }
+        let newer = crate::ota_allowed(&display.firmware, &package.version)
+            && !crate::ota_allowed(&package.version, &display.firmware);
+        // The same build is never offered, forced or not.
+        let other = package.build.is_none() || package.build != seen.build;
+        (newer && other).then_some((package, false))
     }
 
     /// The page asked to fetch the package again: no retry delay applies.
@@ -667,10 +703,18 @@ impl<S: Store> Relay<S> {
                 bytes.len(),
                 h.package_bytes()
             )),
-            Ok(h) => Ok((h.model.to_string(), h.version.to_string(), h.image_bytes)),
+            Ok(h) => {
+                // The first block starts with the image header and application descriptor.
+                let start = h.header_bytes as usize;
+                let first = bytes.get(start..start + h.stream_bytes(0) as usize).unwrap_or_default();
+                let build = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(first, BLOCK_BYTES as usize)
+                    .ok()
+                    .and_then(|image| app_build(&image));
+                Ok((h.model.to_string(), h.version.to_string(), h.image_bytes, build))
+            }
             Err(e) => Err(format!("not a display firmware package ({e})")),
         };
-        let (model, version, image_bytes) = match checked {
+        let (model, version, image_bytes, build) = match checked {
             Ok(fields) => fields,
             Err(message) => {
                 self.display_firmware_failed(message.clone(), uptime);
@@ -678,7 +722,8 @@ impl<S: Store> Relay<S> {
             }
         };
         let text = format!(
-            "{model} firmware {version}, {} bytes for a {image_bytes}-byte image",
+            "{model} firmware {version} build {}, {} bytes for a {image_bytes}-byte image",
+            build.as_ref().map_or("unknown".into(), short_build),
             bytes.len()
         );
         self.displays.package = Some(Package {
@@ -687,6 +732,7 @@ impl<S: Store> Relay<S> {
             digest,
             model,
             version,
+            build,
             image_bytes,
             fetched_s: uptime,
         });
@@ -755,7 +801,10 @@ impl<S: Store> Relay<S> {
             if let Some(update) = self.displays.updates.get_mut(&id)
                 && !update.installed
                 && update.done == update.total
-                && update.version == hello.firmware
+                && match (update.build, hello.build) {
+                    (Some(sent), Some(running)) => sent == running,
+                    _ => update.version == hello.firmware,
+                }
             {
                 update.installed = true;
                 self.event(uptime, "Display firmware updated");
@@ -809,6 +858,7 @@ impl<S: Store> Relay<S> {
                 utc,
                 rssi_dbm,
                 relay_rssi_dbm: hello.relay_rssi_dbm,
+                build: hello.build,
                 battery_mv: hello.battery_mv,
                 start: start_name(hello.start),
                 stored: hello.stored,
@@ -836,13 +886,15 @@ impl<S: Store> Relay<S> {
                     "enrolled_at":d.enrolled_at, "removing":d.removing,
                     "seen":self.displays.seen.get(&d.id).map(|s| json!({
                         "ago_s":uptime.saturating_sub(s.uptime_s), "utc":s.utc, "rssi_dbm":s.rssi_dbm,
+                        "build":s.build.as_ref().map(|b| full_hex(b)),
                         "relay_rssi_dbm":s.relay_rssi_dbm,
                         "battery_mv":s.battery_mv, "start":s.start, "stored":revision(s.stored),
                         "applied":revision(s.applied), "transferred":s.transferred,
                         "stored_current":holds(s.stored), "applied_current":holds(s.applied)
                     })),
                     "update":self.displays.updates.get(&d.id).map(|u| json!({
-                        "version":u.version, "done":u.done, "total":u.total, "installed":u.installed,
+                        "version":u.version, "build":u.build.as_ref().map(|b| full_hex(b)), "done":u.done,
+                        "total":u.total, "installed":u.installed,
                         "seconds":u.last_s.saturating_sub(u.began_s), "ago_s":uptime.saturating_sub(u.last_s),
                         "running":d.firmware,
                     })),
@@ -862,10 +914,12 @@ impl<S: Store> Relay<S> {
             "firmware": {
                 "url": self.state.settings.display_firmware_url,
                 "offer": self.state.settings.display_firmware_offer,
+                "force": self.state.settings.display_firmware_force,
                 "error": self.displays.package_error,
                 "pending": self.display_firmware_wanted().is_some() && self.displays.package_error.is_none(),
                 "package": self.displays.package.as_ref().map(|p| json!({
                     "url": p.url, "model": p.model, "version": p.version, "bytes": p.bytes.len(),
+                    "build": p.build.as_ref().map(|b| full_hex(b)),
                     "image_bytes": p.image_bytes, "ago_s": uptime.saturating_sub(p.fetched_s),
                 })),
             },

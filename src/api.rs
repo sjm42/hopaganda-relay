@@ -152,7 +152,7 @@ impl<S: Store> Relay<S> {
                 json!({"ok":true,"restart":restart})
             }
             ("GET", "content") => json!({"revision":self.state.revision,"issued_at":self.state.issued_at,
-                "directive":self.state.directive,"preview":self.preview_text(),
+                "directive":self.state.directive,
                 "template":hopaganda_proto::json::values(&self.state.directive).ok().flatten()
                     .map(|(id, revision, values)| json!({"template_id":id,"template_revision":revision,"values":values})),
                 "rendering":self.rendering_json()}),

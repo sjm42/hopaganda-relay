@@ -29,8 +29,8 @@ struct Screen {
     awake: u64,
     identify: u64,
     check: u64,
-    preview_until: u64,
-    preview: String,
+    /// The LED flashes until then after the default changed.
+    blink_until: u64,
     last: u64,
     sleeping: bool,
     previous: String,
@@ -72,8 +72,9 @@ impl Board {
         if let Some(bus) = &mut self.bus {
             let s = &d.status;
             let timeout = d.with(|r| {
-                if r.preview {
-                    screen.preview(r, now);
+                if r.content_changed {
+                    r.content_changed = false;
+                    screen.blink_until = now + 500;
                 }
                 r.state.settings.oled_timeout
             });
@@ -86,7 +87,7 @@ impl Board {
             } else if !s.connected.load(Relaxed) {
                 now % 2000 < 800
             } else {
-                screen.preview_until > now + 4500
+                screen.blink_until > now
             };
             if s.expander.load(Relaxed) && led == (self.outputs & LED != 0) {
                 self.outputs ^= LED;
@@ -129,13 +130,6 @@ fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResul
 }
 
 impl Screen {
-    fn preview(&mut self, r: &mut Relay<Nvs>, now: u64) {
-        self.preview = oled_text(&r.preview_text()).chars().take(254).collect();
-        r.preview = false;
-        self.preview_until = now + 5000;
-        self.awake = now;
-    }
-
     fn button(&mut self, down: bool, now: u64, d: &Device) -> bool {
         if self.raw != down {
             self.raw = down;
@@ -155,8 +149,6 @@ impl Screen {
             self.confirm = now + 8000;
         } else if now - self.began >= 3000 {
             d.request_ap.store(true, Relaxed);
-        } else {
-            d.with(|r| self.preview(r, now));
         }
         false
     }
@@ -167,9 +159,7 @@ impl Screen {
         let sleep = timeout > 0
             && now - self.awake >= u64::from(timeout) * 1000
             && !recovery
-            && [self.confirm, self.preview_until, self.identify, self.check]
-                .iter()
-                .all(|&end| end <= now);
+            && [self.confirm, self.identify, self.check].iter().all(|&end| end <= now);
         if sleep != self.sleeping {
             bus.write(OLED, &[0, if sleep { 0xae } else { 0xaf }], 80)?;
             self.sleeping = sleep;
@@ -180,7 +170,7 @@ impl Screen {
         let suffix = &d.id[6..];
         let status = if self.confirm > now {
             "FACTORY RESET?\nPress USER again\nor wait to cancel".into()
-        } else if d.restricted || recovery && self.identify <= now && self.preview_until <= now {
+        } else if d.restricted || recovery && self.identify <= now {
             let heading = if d.restricted {
                 "Storage error\nHold USER 10s\nfor reset"
             } else {
@@ -196,8 +186,6 @@ impl Screen {
             format!("Enroll a display\nCode {code:06}\n\nPress green on\nthe display\n\nHopaganda-{suffix}")
         } else if self.identify > now {
             format!("Identify\nHopaganda-{suffix}\n{}", d.ip())
-        } else if self.preview_until > now {
-            self.preview.clone()
         } else {
             let count = d.with(|r| r.display_count());
             format!(

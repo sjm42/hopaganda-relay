@@ -163,6 +163,26 @@ section {
   border-color: #dbb2b4;
 }
 
+/* A colour picker on the left of the text fields it colours. */
+.inked {
+  display: grid;
+  grid-template-columns: 11rem minmax(0, 1fr);
+  gap: 0 12px;
+  align-items: end;
+}
+
+.inked.pair {
+  grid-template-columns: 11rem minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.inked.aligned {
+  grid-template-columns: 11rem minmax(0, 1fr) 7.5rem;
+}
+
+.inked select {
+  padding-inline: 9px 4px;
+}
+
 progress {
   display: block;
   width: 100%;
@@ -299,6 +319,17 @@ summary {
 }
 
 @media (max-width: 650px) {
+  .inked,
+  .inked.pair,
+  .inked.aligned {
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+  }
+
+  .inked.pair > :last-child,
+  .inked.aligned > :last-child {
+    grid-column: 2;
+  }
+
   body {
     padding-inline: 14px;
   }

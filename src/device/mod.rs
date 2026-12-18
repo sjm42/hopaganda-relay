@@ -240,6 +240,9 @@ pub fn run() -> anyhow::Result<()> {
         .ok_or(Error::Storage)
         .and_then(|nvs| storage::load(id, nvs));
     let restricted = loaded.is_err();
+    if let Err(error) = &loaded {
+        eprintln!("Relay record unavailable ({error:?}); running restricted with defaults");
+    }
     let relay = loaded
         .or_else(|_| storage::restricted(id))
         .map_err(|_| anyhow::anyhow!("Cannot initialize recovery"))?;

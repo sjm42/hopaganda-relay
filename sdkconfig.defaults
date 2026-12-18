@@ -38,6 +38,6 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517
 
-# Log lines carry the wall-clock time once SNTP or the relay has set it (src/console.rs does the same for ours).
+# Log V2 prints each line's prefix in its own call, which src/console.rs restamps with the wall-clock time. Lines
+# before that hook is installed show milliseconds since boot.
 CONFIG_LOG_VERSION_2=y
-CONFIG_LOG_TIMESTAMP_SOURCE_SYSTEM_FULL=y

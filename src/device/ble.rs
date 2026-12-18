@@ -107,7 +107,11 @@ impl Visit {
         use link::{Request as Q, Response as A};
         match (request, response) {
             (Q::Hello(hello), answer) => {
-                self.display = Some(format!("{} {} {}", hello.display, hello.model, hello.firmware));
+                let build = hello
+                    .build
+                    .map(|b| format!(" build {}", crate::displays::short_build(&b)))
+                    .unwrap_or_default();
+                self.display = Some(format!("{} {} {}{build}", hello.display, hello.model, hello.firmware));
                 self.heard = hello.relay_rssi_dbm;
                 self.start = Some(match hello.start {
                     link::Start::PowerUp => "power-up",
@@ -137,7 +141,13 @@ impl Visit {
                 *chunks += 1;
             }
             (Q::Firmware, A::Firmware(offer)) => {
-                self.events.push(format!("offered firmware {}", offer.version));
+                let build = offer
+                    .build
+                    .map(|b| format!(" build {}", crate::displays::short_build(&b)))
+                    .unwrap_or_default();
+                let forced = if offer.force { " (forced)" } else { "" };
+                self.events
+                    .push(format!("offered firmware {}{build}{forced}", offer.version));
                 self.firmware = Some(Firmware {
                     version: offer.version.into(),
                     total: offer.bytes,

@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "hopaganda-proto"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "hopaganda-relay"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -935,6 +935,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "log",
+ "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
  "sha2",

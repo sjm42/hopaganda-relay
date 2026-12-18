@@ -9,7 +9,8 @@ mod descriptor {
 #[cfg(target_os = "espidf")]
 fn main() {
     esp_idf_sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
+    // Before anything logs: one time format on every console line.
+    hopaganda_relay::console::install();
     if let Err(error) = hopaganda_relay::run() {
         eprintln!("Relay startup failed: {error:?}");
     }

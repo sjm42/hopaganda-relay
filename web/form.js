@@ -153,6 +153,42 @@ async function saveConfig() {
 
 // Template forms: build `values` from the inputs and fill the inputs from saved values.
 const optional = (id) => el(id).value.trim() || undefined;
+const INKS = ["black", "red", "yellow", "blue", "green"];
+const WIFI_COLORS = ["heading_color", "label_color", "scan_color"];
+/** Everything that makes a Guest Wi-Fi template revision 2. */
+const WIFI_STYLE = [...WIFI_COLORS, "heading_align"];
+
+// Screen stand-ins for the panel inks; yellow darker than the panel's, to stay readable on a white page.
+const INK_CSS = { black: "#111", red: "#c4262e", yellow: "#b38a00", blue: "#1f4bc4", green: "#1f8a3c" };
+
+/** Colour dropdowns: the template default first, then the panel inks, each option in its own colour. */
+function fillInkOptions() {
+  for (const select of document.querySelectorAll("select.ink")) {
+    const inks = INKS.map((ink) => [ink, ink === "yellow" ? "Yellow (faint)" : ink[0].toUpperCase() + ink.slice(1)]);
+    const options = [["", `Default (${select.dataset.default})`], ...inks].map(([value, text]) => {
+      const option = new Option(text, value);
+      option.style.color = INK_CSS[value || select.dataset.default];
+      return option;
+    });
+    select.replaceChildren(...options);
+    select.addEventListener("change", paintInks);
+  }
+  for (const select of document.querySelectorAll("select[data-aligns]")) select.addEventListener("change", paintInks);
+  paintInks();
+}
+
+/** Show each chosen colour on its dropdown and on the text fields it colours. */
+function paintInks() {
+  for (const select of document.querySelectorAll("select.ink")) {
+    const color = INK_CSS[select.value || select.dataset.default];
+    select.style.color = color;
+    for (const id of select.dataset.paints.split(" ")) el(id).style.color = color;
+  }
+  // The heading field shows its alignment too.
+  for (const select of document.querySelectorAll("select[data-aligns]")) {
+    el(select.dataset.aligns).style.textAlign = select.value || "left";
+  }
+}
 const templates = {
   1: {
     values: () => ({ text: el("message").value }),
@@ -175,12 +211,15 @@ const templates = {
       password_label: optional("t3_password_label"),
       scan_instruction: optional("t3_scan_instruction"),
       show_logo: el("t3_show_logo").checked,
+      ...Object.fromEntries(WIFI_STYLE.map((key) => [key, el(`t3_${key}`).value || undefined])),
     }),
     fill: (v) => {
       for (const key of ["ssid", "passphrase", "heading", "network_label", "password_label", "scan_instruction"]) {
         el(`t3_${key}`).value = v[key] ?? "";
       }
       el("t3_show_logo").checked = v.show_logo;
+      for (const key of WIFI_STYLE) el(`t3_${key}`).value = v[key] ?? "";
+      paintInks();
     },
   },
   4: {
@@ -216,7 +255,10 @@ function showTemplate() {
 
 function editor() {
   const id = Number(el("template").value);
-  return { template_id: id, template_revision: 1, values: templates[id].values() };
+  const values = templates[id].values();
+  // Guest Wi-Fi with a colour is template revision 2; everything else is revision 1.
+  const revision = id === 3 && WIFI_STYLE.some((key) => values[key]) ? 2 : 1;
+  return { template_id: id, template_revision: revision, values };
 }
 
 async function measure() {
@@ -297,7 +339,6 @@ async function previewEdits() {
 
 async function loadContent() {
   const content = await api("content");
-  el("preview").textContent = content.preview;
   loadFrame(content.rendering).catch((error) => (el("frameState").textContent = error.message));
   if (content.template) {
     el("template").value = String(content.template.template_id);
@@ -351,6 +392,12 @@ function signal(seen) {
   return parts.length ? `signal ${parts.join(", ")}` : null;
 }
 
+/** A build identity as consoles print it: the first eight hex digits of the ELF SHA-256. */
+const shortBuild = (build) => (build ? build.slice(0, 8) : null);
+
+/** A version with its build, when known. */
+const versionBuild = (version, build) => (build ? `${version} (build ${shortBuild(build)})` : version);
+
 /** A display's firmware transfer: a progress bar while it runs, then a line on how it ended. */
 function updateState(update) {
   const box = document.createElement("div");
@@ -359,9 +406,9 @@ function updateState(update) {
   const kb = (bytes) => (bytes / 1000).toFixed(0);
   const percent = Math.floor((update.done * 100) / Math.max(update.total, 1));
   if (update.installed) {
-    text.textContent = `Firmware updated to ${update.version}.`;
+    text.textContent = `Firmware updated to ${versionBuild(update.version, update.build)}.`;
   } else if (update.done >= update.total) {
-    text.textContent = `Firmware ${update.version} transferred in ${update.seconds} s. The display installs it, restarts and confirms at its next check-in.`;
+    text.textContent = `Firmware ${versionBuild(update.version, update.build)} transferred in ${update.seconds} s. The display installs it, restarts and confirms at its next check-in.`;
   } else {
     const rate = update.done / Math.max(update.seconds, 1) / 1000;
     const stalled = update.ago_s > 30;
@@ -387,7 +434,9 @@ function displayPanel(display) {
     ? [`Checked in ${ago(display.seen.ago_s)} (${display.seen.start})`, signal(display.seen),
       display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`]
     : ["Not seen since the relay started"];
-  facts.textContent = [`${display.width}×${display.height}`, `firmware ${display.firmware}`, ...seen].filter(Boolean).join(" · ");
+  const firmware = `firmware ${versionBuild(display.firmware, display.seen?.build)}`;
+  facts.textContent = [`${display.width}×${display.height}`, firmware, ...seen].filter(Boolean).join(" · ");
+  if (display.seen?.build) facts.title = `Build (ELF SHA-256) ${display.seen.build}`;
   const delivery = document.createElement("p");
   delivery.className = "hint";
   delivery.textContent = frameState(display.seen);
@@ -446,12 +495,20 @@ function showPackage(firmware) {
   if (!packageEdited) {
     el("packageUrl").value = firmware.url;
     el("packageOffer").checked = firmware.offer;
+    el("packageForce").checked = firmware.force;
   }
+  el("packageForce").disabled = !el("packageOffer").checked;
   const p = firmware.package;
   const mib = (bytes) => (bytes / 1048576).toFixed(2);
+  const offered = !firmware.offer
+    ? "Not offered: tick Update displays to start."
+    : firmware.force && p?.build
+      ? "Forced: every display not running this build installs it at its next check-in."
+      : "Displays running an older version install it at their next check-in.";
   el("packageState").textContent = p
-    ? `Holding ${p.model} firmware ${p.version}: ${mib(p.bytes)} MiB package for a ${mib(p.image_bytes)} MiB image, fetched ${ago(p.ago_s)}. `
-      + (firmware.offer ? "Offered to displays running another version." : "Not offered.")
+    ? `Holding ${p.model} firmware ${versionBuild(p.version, p.build)}: ${mib(p.bytes)} MiB package for a ${mib(p.image_bytes)} MiB image, fetched ${ago(p.ago_s)}. `
+      + offered
+      + (firmware.offer && firmware.force && !p.build ? " The package names no build, so Force has no effect." : "")
     : firmware.error
       ? `Fetch failed: ${firmware.error}. The relay tries again in ten minutes, or use Fetch again.`
       : firmware.url
@@ -463,6 +520,7 @@ async function savePackage() {
   await api("settings", "PUT", {
     display_firmware_url: el("packageUrl").value.trim(),
     display_firmware_offer: el("packageOffer").checked,
+    display_firmware_force: el("packageOffer").checked && el("packageForce").checked,
   });
   packageEdited = false;
   notify("Display firmware settings saved");
@@ -608,6 +666,7 @@ function bindControls() {
     location.reload();
   };
   el("config").onsubmit = handle(saveConfig);
+  fillInkOptions();
   el("templates").oninput = () => {
     clearTimeout(typingTimer);
     typingTimer = setTimeout(measure, 300);
@@ -651,7 +710,10 @@ function bindControls() {
     await api("displays/enroll", "DELETE");
     await loadDisplays();
   });
-  el("packageForm").oninput = () => { packageEdited = true; };
+  el("packageForm").oninput = () => {
+    packageEdited = true;
+    el("packageForce").disabled = !el("packageOffer").checked;
+  };
   el("packageForm").onsubmit = handle(savePackage);
   el("packageFetch").onclick = handle(async () => {
     await api("displays/firmware/fetch", "POST");

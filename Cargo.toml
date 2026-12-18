@@ -1,6 +1,6 @@
 [package]
 name = "hopaganda-relay"
-version = "0.2.0"
+version = "1.0.0"
 authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
 resolver = "3"
@@ -11,7 +11,10 @@ license = "MIT"
 hopaganda-proto = { path = "../hopaganda-proto", features = ["json"] }
 hopaganda-render = { path = "../hopaganda-render", features = ["proto"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# raw_value: record digests cover the stored bytes, so records from before a new field still verify.
+serde_json = { version = "1", features = ["raw_value"] }
+# Reads the build identity from the first block of a display firmware package. The renderer already uses it.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
 opt-level = "z"
@@ -26,6 +29,8 @@ inherits = "release"
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-sys = { version = "0.39", features = ["binstart"] }
 esp-idf-svc = "0.54"
+# Our console logger takes the records esp-idf-svc and esp32-nimble emit.
+log = "0.4"
 esp32-nimble = "0.14"
 sha2 = "0.11"
 anyhow = "1"

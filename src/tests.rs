@@ -95,7 +95,7 @@ fn three_formats_replay_after_rest_reboot_then_live_repeat() {
     for (topic, payload) in &inputs {
         assert_eq!(r.mqtt(topic, payload, true, 3, None), Ok(Decision::Ignore));
     }
-    assert_eq!(r.preview_text(), "B");
+    assert_eq!(shown(&r), "B");
     assert_eq!(r.store.writes, 0);
     assert_eq!(r.mqtt(TOPIC, &binary, false, 4, Some(3000)), Ok(Decision::Replace));
     assert_eq!(r.mqtt(TOPIC, &binary, false, 5, Some(4000)), Ok(Decision::Unchanged));
@@ -112,18 +112,28 @@ fn three_formats_replay_after_rest_reboot_then_live_repeat() {
     );
 }
 
+/// The default as the displays get it: plain text, empty when blank, the welcome text when none is set.
+fn shown(r: &Relay<Memory>) -> String {
+    match &r.state.directive {
+        Operation::PlainText(text) => text.to_string(),
+        Operation::Blank => String::new(),
+        Operation::RemoveOverride => r.welcome_text(),
+        other => format!("{other:?}"),
+    }
+}
+
 #[test]
 fn failed_write_preserves_state_and_fingerprint() {
     let mut r = boot(None);
     let topic = format!("{TOPIC}/text");
     r.mqtt(&topic, b"A", false, 0, None).unwrap();
     r.store.fail = true;
-    r.preview = false;
+    r.content_changed = false;
     r.report_pending = false;
     assert_eq!(r.mqtt(&topic, b"B", false, 1, None), Err(Error::Storage));
     assert_eq!(call(&mut r, "PUT", "content", B, "", false).status, 500);
-    assert!(!r.preview && !r.report_pending);
-    assert_eq!(r.preview_text(), "A");
+    assert!(!r.content_changed && !r.report_pending);
+    assert_eq!(shown(&r), "A");
     let mut restored = boot(Some(&r.store.bytes));
     assert_eq!(restored.mqtt(&topic, b"A", true, 3, None), Ok(Decision::Ignore));
     assert_eq!(restored.mqtt(&topic, b"B", true, 4, None), Ok(Decision::Replace));
@@ -133,7 +143,7 @@ fn failed_write_preserves_state_and_fingerprint() {
 fn controls_size_and_fallback() {
     let mut r = boot(None);
     assert_eq!(config(&mut r, json!({"welcome":"Welcome"})).status, 200);
-    assert_eq!(r.preview_text(), "Welcome");
+    assert_eq!(shown(&r), "Welcome");
     let size = call(&mut r, "POST", "content/size", A, "", false);
     assert_eq!(call(&mut r, "PUT", "content", A, "", false).status, 201);
     assert_eq!(
@@ -141,9 +151,9 @@ fn controls_size_and_fallback() {
         wire::encoded_len(&Message::Content(r.content(&r.state))).unwrap()
     );
     assert_eq!(call(&mut r, "POST", "content/blank", &[], "", false).status, 200);
-    assert_eq!(r.preview_text(), "");
+    assert_eq!(shown(&r), "");
     assert_eq!(call(&mut r, "DELETE", "content", &[], "", false).status, 200);
-    assert_eq!(r.preview_text(), "Welcome");
+    assert_eq!(shown(&r), "Welcome");
     assert_eq!(r.state.revision, 3);
     assert_eq!(boot(Some(&r.store.bytes)).state.revision, 3);
 }
@@ -173,6 +183,30 @@ fn invalid_inputs_never_change_flash() {
     }
     assert_eq!(call(&mut r, "PUT", "content", &vec![0; 16385], "", false).status, 413);
     assert_eq!(r.store.writes, 0);
+}
+
+#[test]
+fn a_record_from_before_new_settings_fields_still_loads() {
+    let r = boot(None);
+    let record = String::from_utf8(r.record(&r.state).unwrap()).unwrap();
+    let (state, _) = record
+        .strip_prefix(r#"{"state":"#)
+        .and_then(|rest| rest.rsplit_once(r#","sha256":"#))
+        .unwrap();
+    // As 0.2.0 firmware before display updates wrote it: without the two display firmware fields.
+    let old = state.replace(r#","display_firmware_url":"","display_firmware_offer":false"#, "");
+    assert_ne!(old, state);
+    let digest = Memory::default().digest(old.as_bytes()).unwrap();
+    let archive = format!(
+        r#"{{"state":{old},"sha256":{}}}"#,
+        serde_json::to_string(&digest).unwrap()
+    );
+    let reopened = Relay::open(ID, Memory::default(), Some(archive.as_bytes())).unwrap();
+    assert!(reopened.state == r.state);
+    // A changed byte in the stored state still fails its digest.
+    let tampered = archive.replacen(r#""schema":1"#, r#""schema": 1"#, 1);
+    assert_ne!(tampered, archive);
+    assert!(Relay::open(ID, Memory::default(), Some(tampered.as_bytes())).is_err());
 }
 
 #[test]
@@ -308,7 +342,7 @@ fn replacement_restores_settings_and_content_under_the_new_identity() {
     assert_eq!(reopened.state.device, DESTINATION.to_string());
     assert_eq!(reopened.state.settings.profiles[0].password, "wifi-secret");
     assert_eq!(reopened.state.settings.ntp, "ntp.example.test");
-    assert_eq!(reopened.preview_text(), "Saved message");
+    assert_eq!(shown(&reopened), "Saved message");
     assert_eq!(reopened.state.revision, source.state.revision);
     assert_eq!(reopened.state.issued_at, source.state.issued_at);
     assert_eq!(reopened.state.settings.private_key, "replacement-key");
@@ -435,16 +469,7 @@ fn cli_submissions_and_reports() {
         assert_eq!(response["result"], "Accepted");
         assert_eq!(response["revision"], i + 1);
     }
-    assert_eq!(relay.preview_text(), "Å");
-}
-
-#[test]
-fn preview_styles_do_not_change_source() {
-    assert_eq!(
-        oled_text("# Header\n**bold** and *italic*\n[blue]Å[/blue] [red]x[/red]\n\n## End"),
-        "Header\nbold and italic\nÅ x\n\nEnd"
-    );
-    assert_eq!(oled_text("[unknown] *open"), "[unknown] *open");
+    assert_eq!(shown(&relay), "Å");
 }
 
 #[test]
@@ -475,6 +500,10 @@ mod display_link {
     };
 
     fn hello(display: DeviceId, firmware: &str) -> Vec<u8> {
+        built(display, firmware, None)
+    }
+
+    fn built(display: DeviceId, firmware: &str, build: Option<[u8; 32]>) -> Vec<u8> {
         link::encode_request(&LinkRequest::Hello(Hello {
             display,
             model: "E1002",
@@ -488,6 +517,7 @@ mod display_link {
             battery_mv: Some(3900),
             start: Start::Button,
             relay_rssi_dbm: Some(-64),
+            build,
         }))
         .unwrap()
     }
@@ -835,12 +865,92 @@ mod display_link {
         let listed: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
         assert_eq!(listed["displays"][0]["update"]["installed"], true);
         assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        // A display already past the package's version is not offered a downgrade.
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "0.3.0"), 80).0,
+            welcome(Status::Known)
+        );
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
         // A new URL drops the package until it is fetched again.
         let body = br#"{"display_firmware_url":"http://192.0.2.1/other.hgfw"}"#;
         assert_eq!(call(&mut r, "PUT", "settings", body, ADMIN, false).status, 200);
         assert!(r.display_firmware_refetch());
         let bad = br#"{"display_firmware_url":"ftp://192.0.2.1/x"}"#;
         assert_ne!(call(&mut r, "PUT", "settings", bad, ADMIN, false).status, 200);
+    }
+
+    #[test]
+    fn forced_display_firmware_goes_by_build() {
+        use hopaganda_proto::firmware::{BLOCK_BYTES, encode_header};
+        // A 70,000-byte image whose application descriptor carries build 32 × 5a.
+        let mut image = vec![0u8; 70_000];
+        image[0] = 0xe9;
+        image[32..36].copy_from_slice(&0xabcd_5432u32.to_le_bytes());
+        image[176..208].fill(0x5a);
+        let blocks: Vec<Vec<u8>> = image
+            .chunks(BLOCK_BYTES as usize)
+            .map(|b| miniz_oxide::deflate::compress_to_vec_zlib(b, 6))
+            .collect();
+        let lengths: Vec<u32> = blocks.iter().map(|b| b.len() as u32).collect();
+        let mut package = encode_header("E1002", "hopaganda-display", "0.2.1", 70_000, &[9; 32], &lengths).unwrap();
+        package.extend(blocks.concat());
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let url = "http://192.0.2.1/firmware-disp.hgfw";
+        let body = format!(r#"{{"display_firmware_url":"{url}","display_firmware_offer":true}}"#);
+        assert_eq!(
+            call(&mut r, "PUT", "settings", body.as_bytes(), ADMIN, false).status,
+            200
+        );
+        let text = r.install_display_firmware(url.into(), package, [7; 32], 60).unwrap();
+        assert!(text.contains("0.2.1 build 5a5a5a5a"), "{text}");
+        // Off, force is not even stored, so older relay firmware still reads the record.
+        assert!(!String::from_utf8_lossy(&r.store.bytes).contains("display_firmware_force"));
+        let mine = [0x11; 32];
+        let check_in = |r: &mut Relay<Memory>, build| {
+            assert_eq!(
+                exchange(r, PEER, &built(DISPLAY, "0.2.1", build), 70).0,
+                welcome(Status::Known)
+            );
+        };
+        // Same version: nothing without force.
+        check_in(&mut r, Some(mine));
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        let force = br#"{"display_firmware_force":true}"#;
+        assert_eq!(call(&mut r, "PUT", "settings", force, ADMIN, false).status, 200);
+        let LinkResponse::Firmware(offer) = request(&mut r, LinkRequest::Firmware) else {
+            panic!("no forced offer")
+        };
+        assert_eq!((offer.build, offer.force), (Some([0x5a; 32]), true));
+        // A display that reports no build cannot be forced.
+        check_in(&mut r, None);
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        // A newer package still reaches it, in the offer without a build.
+        let older = built(DISPLAY, "0.2.0", None);
+        assert_eq!(exchange(&mut r, PEER, &older, 71).0, welcome(Status::Known));
+        let LinkResponse::Firmware(offer) = request(&mut r, LinkRequest::Firmware) else {
+            panic!("no offer")
+        };
+        assert_eq!((offer.build, offer.force), (None, false));
+        // Fetch the whole package as the display with a build, then return running it: installed, offer stops.
+        check_in(&mut r, Some(mine));
+        let mut offset = 0;
+        let fetch = |offset| LinkRequest::FirmwareFetch {
+            digest: [7; 32],
+            offset,
+        };
+        while let LinkResponse::Chunk { data, .. } = request(&mut r, fetch(offset)) {
+            offset += data.len() as u32;
+        }
+        check_in(&mut r, Some([0x5a; 32]));
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+        let listed = call(&mut r, "GET", "displays", b"", ADMIN, false);
+        let listed: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
+        let five_a = "5a".repeat(32);
+        assert_eq!(listed["displays"][0]["update"]["installed"], true);
+        assert_eq!(listed["displays"][0]["seen"]["build"], five_a.as_str());
+        assert_eq!(listed["firmware"]["package"]["build"], five_a.as_str());
+        assert_eq!(listed["firmware"]["force"], true);
     }
 
     #[test]
@@ -983,8 +1093,6 @@ mod display_link {
         let saved = content(&mut r);
         assert_eq!(saved["template"]["template_id"], 3);
         assert_eq!(saved["template"]["values"], wifi);
-        // The OLED summary never shows the passphrase.
-        assert!(!r.preview_text().contains("example-password"));
         assert_eq!(saved["rendering"]["state"], "pending");
         render_now(&mut r);
         assert_eq!(content(&mut r)["rendering"]["state"], "ready");
@@ -997,7 +1105,6 @@ mod display_link {
         let pairs = json!({"title": "Opening hours", "pairs": [["Mon–Fri", "9–17"], ["Sat", "10–14"]]});
         assert_eq!(put(&mut r, 5, pairs), 200);
         render_now(&mut r);
-        assert!(r.preview_text().contains("Sat: 10–14"));
         assert_eq!(put(&mut r, 2, json!({"title": "Hi", "body": "**Yo**"})), 200);
         assert_eq!(
             put(&mut r, 4, json!({"body": "Scan me", "qr_text": "https://example.com/"})),
@@ -1005,6 +1112,35 @@ mod display_link {
         );
         render_now(&mut r);
         assert_eq!(content(&mut r)["rendering"]["state"], "ready");
+    }
+
+    #[test]
+    fn guest_wifi_colours_are_revision_2() {
+        let mut r = admin();
+        let wifi = json!({"ssid": "Example-Guest", "passphrase": "example-password", "show_logo": false,
+            "label_color": "red", "scan_color": "green", "heading_align": "right"});
+        // Colours and alignment need revision 2; revision 1 refuses them rather than dropping them.
+        assert_eq!(put(&mut r, 3, wifi.clone()), 422);
+        let body = json!({"template_id": 3, "template_revision": 2, "values": wifi});
+        assert_eq!(
+            call(
+                &mut r,
+                "PUT",
+                "content",
+                &serde_json::to_vec(&body).unwrap(),
+                EDIT,
+                false
+            )
+            .status,
+            201
+        );
+        let saved = content(&mut r);
+        assert_eq!(saved["template"]["template_revision"], 2);
+        assert_eq!(saved["template"]["values"], wifi);
+        render_now(&mut r);
+        assert_eq!(content(&mut r)["rendering"]["state"], "ready");
+        let mut rebooted = boot(Some(&r.store.bytes));
+        assert_eq!(content(&mut rebooted)["template"]["values"], wifi);
     }
 
     #[test]

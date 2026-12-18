@@ -70,7 +70,7 @@ Set `ntp` to a local server for offline installations. A manually configured ser
 ## A first visit
 
 1. **Overview** shows network and broker state, uptime, version, recent events and last acceptance. Poll lightweight status about every five seconds only while visible.
-2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. The OLED preview may clip. Acknowledge persistence immediately after success.
+2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. Acknowledge persistence immediately after success.
 3. **Displays** lists bound displays with their last check-in and opens the enrollment window. Later show desired, transferred and applied revisions, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
 4. **Settings** includes Wi-Fi priority, IP, hostname, time, optional MQTT, authentication, local input enablement, OLED timeout, welcome and development OTA. Reconnect or reboot after network changes. Restart MQTT within its service. Apply content and display settings live where practical.
 5. **Recent events** shows up to 64 events with uptime in seconds. Keep network credentials and key material out of diagnostics.
@@ -114,10 +114,10 @@ of the [wire specification](https://github.com/sjm42/hopaganda-proto/blob/master
 ```
 
 `GET /api/v1/content` returns the stored `directive`, the editor form `template` (`template_id`, `template_revision`,
-`values`, or null for blank and welcome), the OLED `preview` and `rendering`: `{"state":"pending"}`, `ready` with the
+`values`, or null for blank and welcome) and `rendering`: `{"state":"pending"}`, `ready` with the
 compressed `bytes` and renderer `warnings` such as truncated text, or `failed` with an `error` in words. Values the
 wire accepts can still be undrawable, such as a seven-character Wi-Fi password: the content is saved and `rendering`
-explains. The OLED never shows a Wi-Fi password. A saved template cannot be read by relay firmware before 0.2.0, so
+explains. A saved template cannot be read by relay firmware before 0.2.0, so
 roll back only after setting plain text again.
 
 An illustrative response for a newly persisted default follows. A repeated logical submission preserves the existing revision and returns `changed: false`.
@@ -170,10 +170,14 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
   (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it into PSRAM once its network is up, again
   after each start, when the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten
   minutes. It checks the header and project before keeping it. With `display_firmware_offer` true it offers the
-  package to displays of the package's model that run another version; a display takes only a newer one. `firmware`
-  in the list shows the setting, the held package and the last fetch error. Each display's `update` shows the latest
-  transfer: bytes done of total, seconds spent, seconds since the last chunk, and whether the display has come back
-  running that version (`running` is the version it reported last). See [display firmware](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md#display-firmware).
+  package to displays of the package's model that run an older version; the display checks the same. With
+  `display_firmware_force` also true (development, stored only while true) it offers the package to every display of
+  the model that reports another build, whatever the versions. A build is the image's ELF SHA-256: the relay reads the
+  package's from its first block, displays report theirs in their greeting. `firmware` in the list shows the settings,
+  the held package with its `build` and the last fetch error. Each display's `seen.build` is the build it reported
+  last, null for displays before this field. Its `update` shows the latest transfer: version and build, bytes done of
+  total, seconds spent, seconds since the last chunk, and whether the display has come back running that build (or,
+  without builds, that version; `running` is the version it reported last). See [display firmware](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md#display-firmware).
 - **Signal.** `seen.rssi_dbm` is the display as the relay receives it; `seen.relay_rssi_dbm` is the relay as the display
   received it on the same link, reported in its greeting. Each is null when unknown. The console prints both with a
   plain reading of the weaker one after every visit.

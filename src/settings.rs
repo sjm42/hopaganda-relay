@@ -58,8 +58,12 @@ pub struct Settings {
     pub private_key: String,
     /// Where to fetch a display firmware package (`hopg-cli pack-firmware`), kept in RAM for displays to fetch.
     pub display_firmware_url: String,
-    /// Offer the fetched package to displays of its model that run another version.
+    /// Offer the fetched package to displays of its model that run an older version.
     pub display_firmware_offer: bool,
+    /// Development: offer it to every display of its model running another build, whatever the versions. Stored
+    /// only while on, so the record stays readable by relay firmware from before this field.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub display_firmware_force: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +81,7 @@ impl Default for Settings {
             private_key: String::new(),
             display_firmware_url: String::new(),
             display_firmware_offer: false,
+            display_firmware_force: false,
         }
     }
 }

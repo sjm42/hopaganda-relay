@@ -51,8 +51,8 @@ solely because time is unavailable. See [trust and bootstrapping](https://github
 
 - A virgin board without profiles starts a protected setup AP indefinitely. Show `Hopaganda-` plus ID suffix, generated password and `10.42.42.1` on the OLED. A development build can seed local network defaults. Without OLED, provide an operator-accessible local provisioning fallback, such as a USB-only setup prompt. Never broadcast an open fallback AP.
 - A configured network outage does not start an AP. A deliberate recovery request enables a protected one-shot AP, timing out after 15 idle minutes. In managed mode allow network and time edits only. Corrupt configuration enters restricted recovery without silently overwriting records or bypassing managed restrictions.
-- Debounce USER. Short press shows last propaganda for five seconds. Hold roughly 3 s and release for recovery. At 10 s arm reset instead. Release and press again to confirm, otherwise time out. Do not execute the shorter action while still held.
-- Status shows firmware, short ID, address, RSSI, broker state and display count as space permits. Preview new accepted content for about five seconds. Strip styles, use one small font and silently clip only the preview. No QR on OLED. Return to status and sleep the panel after roughly two idle minutes unless configured always on. Button wakes it.
+- Debounce USER. A short press wakes the OLED. Hold roughly 3 s and release for recovery. At 10 s arm reset instead. Release and press again to confirm, otherwise time out. Do not execute the shorter action while still held.
+- Status shows firmware, short ID, address, RSSI, broker state and display count as space permits. The OLED never shows content: the Content tab's frame preview does that. Return to status and sleep the panel after roughly two idle minutes unless configured always on. Button wakes it.
 - Suggested LED patterns are off at idle, brief pulse for content, slow blink connecting, double blink for setup, fast blink for reset pending. Identification shows the name and blinks for about 30 s.
 
 ## Durable state and OTA
