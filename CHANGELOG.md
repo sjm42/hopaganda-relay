@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- The relay starts without a computer on its USB port, as from a charger. ESP-IDF's USB console fails every write
+  while no host reads it, and Rust's `println!` panics on a failed write, so the first log line restarted the relay
+  in a loop. The console macros and the `log` output now ignore write failures.
+- The OLED shows the version and "starting..." first thing at boot, with the console the image was built for, so a
+  start that stops later still shows on the board.
+- A failed OLED start or write is retried every 5 s, after a minute every 60 s, with longer waits after switching
+  the panel on (150 ms, then 100 ms after reset). The console logs the failure and the recovery.
+
 ## 1.0.0 (2026-12-19)
 
 The first release of the standalone system: relay, displays and no central service. Developed as 0.2.0.

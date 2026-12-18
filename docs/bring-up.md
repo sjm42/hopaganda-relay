@@ -83,7 +83,9 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    also clear the NTP field and check that Time becomes Set using the default pool. Settings that affect
    Wi-Fi or time restart the device. Confirm fallback and recovery after Wi-Fi loss without a reset or automatic AP.
    Use the numeric address shown on the OLED. A three-second USER hold followed by release requests the protected
-   recovery AP. Configured devices return to station mode after 15 idle minutes. Check the missing-OLED fallback.
+   recovery AP. Configured devices return to station mode after 15 idle minutes. Check the missing-OLED fallback,
+   and a cold start from a plain USB charger: the relay must start and serve its web page with no computer attached
+   (passed 2026-12-19 after the console fix; before it, every boot restarted at the first log line).
 5. Exercise the [CLI](../../hopaganda-proto/hopg-cli/README.md) with an isolated TLS broker. Set the same topic
    root, trust and credentials on each side. Check availability, status, telemetry and local acceptance revisions.
    Retain A on one input, save B through REST, power-cycle and confirm that B survives replay. A new live A must

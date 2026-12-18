@@ -13,7 +13,7 @@ Use a trusted development network. Administration and development OTA use HTTP.
 | Stage | What to expect |
 |---|---|
 | 0.1.0 | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
-| 1.0.0 | Five templates with preview, E1002 passkey pairing, rendering and BLE delivery, time hand-over, signal reports, display firmware over BLE (untested on hardware) |
+| 1.0.0 | Five templates with preview, E1002 passkey pairing, rendering and BLE delivery, time hand-over, signal reports, display firmware over BLE |
 | 1.2 or 2.0 | Politburo enrollment and application protection |
 | Later | Private LoRa bridge |
 

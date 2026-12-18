@@ -221,6 +221,15 @@ fn idf_version() -> String {
 
 pub fn run() -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
+    // The OLED first, so a start that stops anywhere later still shows on the board.
+    let mut bus = I2cDriver::new(
+        peripherals.i2c0,
+        peripherals.pins.gpio47,
+        peripherals.pins.gpio48,
+        &I2cConfig::new().baudrate(400.kHz().into()),
+    )
+    .ok();
+    let started = bus.as_mut().and_then(board::starting);
     let mut mac = [0; 6];
     let mut flash_size = 0;
     sys::esp!(unsafe { sys::esp_efuse_mac_get_default(mac.as_mut_ptr()) })?;
@@ -274,14 +283,7 @@ pub fn run() -> anyhow::Result<()> {
     }
     drop(ota);
     let user = PinDriver::input(peripherals.pins.gpio46, Pull::Floating)?;
-    let bus = I2cDriver::new(
-        peripherals.i2c0,
-        peripherals.pins.gpio47,
-        peripherals.pins.gpio48,
-        &I2cConfig::new().baudrate(400.kHz().into()),
-    )
-    .ok();
-    let mut board = board::Board::new(user, bus, s);
+    let mut board = board::Board::new(user, bus, s, started);
     let wifi = wifi::start(peripherals.modem, device.clone());
     let broker = mqtt::start(device.clone());
     let server = http::start(device.clone());

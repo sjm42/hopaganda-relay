@@ -12,11 +12,19 @@ const UNUSED: u8 = (1 << 1) | (1 << 2) | (1 << 4);
 
 type BusResult = std::result::Result<(), EspError>;
 
+/// How often a missing OLED is started again: a cold power-up can leave it unready at boot. After a minute of
+/// failures, once a minute, since each attempt holds the board loop for a quarter of a second.
+const RETRY_MS: u64 = 5000;
+const SLOW_RETRY_MS: u64 = 60_000;
+
 pub(super) struct Board {
     user: PinDriver<'static, Input>,
     bus: Option<I2cDriver<'static>>,
     outputs: u8,
     state: Screen,
+    /// When to start the OLED again while it is unavailable, and how many starts failed in a row.
+    retry_at: u64,
+    failures: u32,
 }
 
 #[derive(Default)]
@@ -37,17 +45,87 @@ struct Screen {
     pattern: bool,
 }
 
+/// The first sign of life, before storage, Wi-Fi or BLE: the version and "starting" on the OLED, with the console
+/// it was built with. Returns the expander outputs once the OLED is up, for [`Board::new`].
+#[allow(unexpected_cfgs)]
+pub(super) fn starting(bus: &mut I2cDriver<'_>) -> Option<u8> {
+    let console = if cfg!(esp_idf_esp_console_usb_serial_jtag) {
+        "USB"
+    } else {
+        "UART, USB out"
+    };
+    let mut outputs = 0;
+    initialize(bus, &mut outputs, &Status::default()).ok()?;
+    draw(
+        bus,
+        &format!("Hopaganda {VERSION}\nstarting...\n\nconsole {console}"),
+        false,
+    )
+    .ok()?;
+    Some(outputs)
+}
+
 impl Board {
-    pub fn new(user: PinDriver<'static, Input>, mut bus: Option<I2cDriver<'static>>, s: &Status) -> Self {
+    /// `started` holds the expander outputs when [`starting`] brought the OLED up already.
+    pub fn new(
+        user: PinDriver<'static, Input>,
+        mut bus: Option<I2cDriver<'static>>,
+        s: &Status,
+        started: Option<u8>,
+    ) -> Self {
         let mut outputs = 0;
-        if let Some(i2c) = &mut bus {
-            s.oled.store(initialize(i2c, &mut outputs, s).is_ok(), Relaxed);
+        let mut failures = 0;
+        if let Some(early) = started {
+            outputs = early;
+            s.expander.store(true, Relaxed);
+            s.oled.store(true, Relaxed);
+        } else if let Some(i2c) = &mut bus {
+            match initialize(i2c, &mut outputs, s) {
+                Ok(()) => s.oled.store(true, Relaxed),
+                Err(e) => {
+                    failures = 1;
+                    eprintln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
+                }
+            }
         }
         Self {
             user,
             bus,
             outputs,
             state: Screen::default(),
+            retry_at: millis() + RETRY_MS,
+            failures,
+        }
+    }
+
+    /// Start the OLED again after a failed start or write. Logs the first failure in a row and the recovery.
+    fn restart_oled(&mut self, now: u64, s: &Status) {
+        let Some(bus) = &mut self.bus else {
+            return;
+        };
+        if s.oled.load(Relaxed) || now < self.retry_at {
+            return;
+        }
+        self.retry_at = now + if self.failures < 12 { RETRY_MS } else { SLOW_RETRY_MS };
+        match initialize(bus, &mut self.outputs, s) {
+            Ok(()) => {
+                match self.failures {
+                    0 => println!("OLED: started again"),
+                    n => println!("OLED: started after {n} failed attempts"),
+                }
+                self.failures = 0;
+                s.oled.store(true, Relaxed);
+                // Draw from scratch: the panel lost what it showed, and it is switched on.
+                self.state.previous.clear();
+                self.state.sleeping = false;
+                self.state.awake = now;
+            }
+            Err(e) => {
+                if self.failures == 0 {
+                    eprintln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
+                }
+                self.failures += 1;
+            }
         }
     }
 
@@ -68,6 +146,8 @@ impl Board {
         if now - screen.last < 200 {
             return false;
         }
+        self.restart_oled(now, &d.status);
+        let screen = &mut self.state;
         screen.last = now;
         if let Some(bus) = &mut self.bus {
             let s = &d.status;
@@ -94,7 +174,10 @@ impl Board {
                 s.expander
                     .store(bus.write(EXPANDER, &[2, self.outputs], 60).is_ok(), Relaxed);
             }
-            if s.oled.load(Relaxed) && screen.show(bus, d, now, timeout).is_err() {
+            if s.oled.load(Relaxed)
+                && let Err(e) = screen.show(bus, d, now, timeout)
+            {
+                eprintln!("OLED: write failed ({e}); starting it again");
                 s.oled.store(false, Relaxed);
                 if s.recovery.load(Relaxed) {
                     d.print_setup();
@@ -114,7 +197,8 @@ fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResul
     bus.write(EXPANDER, &[2, *outputs], 60)?;
     bus.write(EXPANDER, &[6, direction[0] & !(UNUSED | RESET | POWER | LED)], 60)?;
     s.expander.store(true, Relaxed);
-    for (bit, delay) in [(POWER, 40), (RESET, 60)] {
+    // Generous waits: after a cold power-up the panel needs longer than after a reset with power kept.
+    for (bit, delay) in [(POWER, 150), (RESET, 100)] {
         *outputs |= bit;
         bus.write(EXPANDER, &[2, *outputs], 60)?;
         wait(delay);

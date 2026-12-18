@@ -7,17 +7,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Clock readings before November 2023 count as unset.
 const CLOCK_SET_S: u64 = 1_700_000_000;
 
-/// Prefix the crate's `println!` and `eprintln!` lines.
+/// Prefix the crate's `println!` and `eprintln!` lines. A failed write is ignored, unlike std's macros, which panic:
+/// ESP-IDF's USB console fails every write while no computer reads it, as on a charger, and a panic restarts the relay.
 #[macro_export]
 macro_rules! println {
-    () => { ::std::println!("{}", $crate::console::stamp()) };
-    ($($arg:tt)*) => { ::std::println!("{}{}", $crate::console::stamp(), format_args!($($arg)*)) };
+    () => { $crate::console::out(::std::format_args!("{}\n", $crate::console::stamp())) };
+    ($($arg:tt)*) => {
+        $crate::console::out(::std::format_args!("{}{}\n", $crate::console::stamp(), ::std::format_args!($($arg)*)))
+    };
 }
 
 #[macro_export]
 macro_rules! eprintln {
-    () => { ::std::eprintln!("{}", $crate::console::stamp()) };
-    ($($arg:tt)*) => { ::std::eprintln!("{}{}", $crate::console::stamp(), format_args!($($arg)*)) };
+    () => { $crate::console::err(::std::format_args!("{}\n", $crate::console::stamp())) };
+    ($($arg:tt)*) => {
+        $crate::console::err(::std::format_args!("{}{}\n", $crate::console::stamp(), ::std::format_args!($($arg)*)))
+    };
+}
+
+/// Write to stdout, ignoring failure. Use through [`println!`].
+pub fn out(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_fmt(text);
+}
+
+/// Write to stderr, ignoring failure. Use through [`eprintln!`].
+pub fn err(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_fmt(text);
 }
 
 /// `(time) ` for the start of a line.
@@ -164,7 +181,12 @@ mod device {
                     log::Level::Debug => 'D',
                     log::Level::Trace => 'V',
                 };
-                ::std::println!("{level} ({}) {}: {}", super::time(), record.target(), record.args());
+                super::out(format_args!(
+                    "{level} ({}) {}: {}\n",
+                    super::time(),
+                    record.target(),
+                    record.args()
+                ));
             }
         }
 
