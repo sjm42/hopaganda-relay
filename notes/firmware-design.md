@@ -148,7 +148,8 @@ over HTTPS. Relay backup restore remains a local admin operation. After restorat
 The managed relay accepts an independent settings revision over MQTT, including its infrastructure Wi-Fi profiles
 and admin token hash. Stage a new profile set: keep the last working set and revert if the broker is unreachable
 within a bounded time. Report a local emergency repair as a network override. Displays inherit the relay's
-WPA-Personal profiles. Approved associations and display names arrive on `relay/R/displays`. On every MQTT connect
+WPA-Personal profiles. New pairings go to Politburo over device HTTPS. Approved associations and display names
+arrive on `relay/R/displays`. On every MQTT connect
 republish all retained status records. Negotiate managed policy on BLE,
 enforce centrally owned fields and report the policy and settings fingerprint each sign confirmed. Use that
 confirmed policy for fleet status deadlines.
