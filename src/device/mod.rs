@@ -233,6 +233,19 @@ pub fn run() -> anyhow::Result<()> {
     let mut flash_size = 0;
     sys::esp!(unsafe { sys::esp_efuse_mac_get_default(mac.as_mut_ptr()) })?;
     sys::esp!(unsafe { sys::esp_flash_get_size(std::ptr::null_mut(), &mut flash_size) })?;
+    let mut maintenance = storage::maintenance().ok();
+    // A relay restored as the replacement of another runs as that one: same device ID, MAC addresses and BLE
+    // identity, so its displays and network know it. Set before Wi-Fi and BLE derive their addresses.
+    let adopted = maintenance.as_ref().and_then(storage::identity);
+    if let Some(identity) = adopted {
+        match sys::esp!(unsafe { sys::esp_base_mac_addr_set(identity.0.as_ptr()) }) {
+            Ok(()) => {
+                println!("Running as relay {identity}, replacing hardware {}", DeviceId(mac));
+                mac = identity.0;
+            }
+            Err(e) => eprintln!("Cannot take over identity {identity}: {e}"),
+        }
+    }
     let id = DeviceId(mac);
     let ota = EspOta::new()?;
     let slot = ota.get_running_slot()?;
@@ -242,7 +255,6 @@ pub fn run() -> anyhow::Result<()> {
         unsafe { sys::esp_psram_get_size() },
         slot.label
     );
-    let mut maintenance = storage::maintenance().ok();
     let loaded = maintenance
         .as_mut()
         .ok_or(Error::Storage)

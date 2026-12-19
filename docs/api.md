@@ -1,6 +1,6 @@
 # Local administration and REST
 
-**0.1.0 development interface.** Axum on Tokio serves the HTML page, stylesheet, script, logo and favicon.
+**Standalone relay API.** Axum on Tokio serves the HTML page, stylesheet, script, logo and favicon.
 Cargo gzips all five at build time. The firmware stores and sends the gzip bytes directly. Use
 `curl --compressed` to read static assets from the command line. An explicit `Accept-Encoding`
 that excludes gzip gets HTTP 406. API responses are still JSON without gzip.
@@ -24,18 +24,24 @@ credentials on an untrusted network.
 - OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development.
   Status reports the OTA state as 0 idle, 1 downloading or −1 failed. Success reboots the device.
 - Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
-  The JSON archive contains a versioned snapshot, identity, model, firmware, plaintext secrets,
-  application-owned dummy key material and input digests. SHA-256 detects corruption. Protect the file against
-  modification and disclosure. Both restore routes check compatibility and integrity before replacing the NVS record.
-- Standard restore requires the original device ID and restores the entire snapshot. In **Maintenance**,
-  select **Restore to replacement hardware** to import an archive from a different relay of the same model.
-  This restores network settings, local tokens and saved content under the receiving relay's ID. It keeps any
-  private key already on the destination, clears the archived MQTT credentials and input digests, and disables
-  MQTT until you configure the broker for the new ID. After either restore, reconnect using the restored
-  network settings and unlock with the admin token from the backup.
-- Request bodies are limited to 16 KiB, except 96 KiB for both restore routes. A complete Postcard record must fit 4,096 bytes.
+  A backup is everything a relay needs to carry on: the settings record (network and MQTT secrets in plain text,
+  token hashes, display defaults with their Wi-Fi passwords, private key material, content and input digests),
+  the display associations and the BLE bonds with their keys. Each part carries a SHA-256 digest that detects
+  corruption; the archive is not encrypted or signed. Protect the file against modification and disclosure: it can
+  impersonate the relay to its displays and its broker. Both restore routes check every part before changing
+  anything. Archives from firmware before full backups hold only the settings record and still restore.
+- Standard restore requires the original device ID and restores the entire archive. In **Maintenance**,
+  select **Restore to replacement hardware** to make other hardware of the same model take over a relay that
+  failed or was retired. The replacement takes the backed-up device ID: from its restart it uses the original's
+  MAC addresses, so its BLE address, its displays and their pairings, its MQTT client ID and topics, its keys and
+  its content all carry on unchanged. Displays need nothing. Take the original out of service first: two relays
+  with one identity disturb each other's displays and broker sessions. A factory reset of the replacement returns
+  it to its own identity, with an empty configuration. After either restore, reconnect using the restored network
+  settings and unlock with the admin token from the backup.
+- Request bodies are limited to 16 KiB, except 256 KiB for both restore routes. A complete Postcard record must fit
+  4,096 bytes.
   Use `POST /api/v1/content/size` with the editor body to check the prospective size without committing.
-  Only template 1 revision 1 is supported.
+  The editor supports [templates 1–5](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md#content-body), including guest Wi-Fi revision 2.
 
 ## Settings updates
 
@@ -86,7 +92,7 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | Method and suffix | Meaning |
 |---|---|
 | GET `/status` | Minimal public snapshot. No content or secrets. |
-| GET, PUT `/settings` | Sanitized settings, write-only infrastructure credentials. Omitted secrets remain unchanged. |
+| GET, PUT `/settings` | Sanitized settings, write-only infrastructure credentials. Omitted secrets remain unchanged. `display` holds the display defaults, see below. |
 | GET, PUT, DELETE `/content` | Read, replace or remove relay default. Removal reveals welcome or identification. |
 | POST `/content/blank` | Explicit blank, suppressing fallback |
 | GET `/content/frame` | The rendered E1002 frame of the current content as a zlib stream; 404 until rendered |
@@ -96,6 +102,10 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | POST `/displays/enroll` | Open a five-minute enrollment window for the code `{"code":"123456"}` shown on a display |
 | DELETE `/displays/enroll` | Close the enrollment window |
 | POST `/displays/firmware/fetch` | Download the display firmware package from `display_firmware_url` again, 202 |
+| PUT `/displays/{id}` | Name a display: `{"name":"lobby-sign"}`, also its hostname; empty clears it. 422 for a name that is not a hostname. |
+| POST `/displays/{id}/reset-settings` | The display drops its own settings at its next check-in and inherits every field. 422 for firmware without relay settings. |
+| POST, DELETE `/displays/{id}/maintenance` | Ask the display to enter maintenance after its next check-in, or withdraw the request. Sent once. 422 for firmware without relay settings. |
+| POST `/displays/reset-settings` | The same for every display that takes settings from the relay |
 | DELETE `/displays/{id}` | Remove a display: it is told at its next check-in, then forgotten |
 | POST `/displays/{id}/forget` | Forget a display at once, for one that never returns |
 | GET `/displays/{id}` | Later, desired state and delivery progress |
@@ -104,8 +114,8 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | GET `/events`, GET `/diagnostics` | Local events and downloadable sanitized report |
 | POST `/identify`, POST `/self-test` | Identify relay or start a bounded hardware check |
 | POST `/ota` | Start authorized URL-based update |
-| POST `/backup`, POST `/restore` | Download a full configuration archive or restore it to the original relay. |
-| POST `/restore/replacement` | Import an archive from another relay of the same model. |
+| POST `/backup`, POST `/restore` | Download a full backup or restore it to the original relay. |
+| POST `/restore/replacement` | Take over the identity, displays and configuration of the relay in the archive. |
 
 A default exists independently of external displays. `PUT /api/v1/content` and MQTT `set/json` take any template
 of the [wire specification](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md) with its
@@ -148,6 +158,36 @@ Wi-Fi, MQTT, screen and expander state, configured limits, revision, flash, PSRA
 and minimum remaining main-task stack. Memory quantities are bytes. Status counts bound displays; diagnostics add
 whether BLE runs and how many display links are open.
 
+## Display settings
+
+Displays with firmware that reports the `SETTINGS` feature take their settings from the relay: Wi-Fi networks,
+admin token, power mode, check-in intervals and jitter, minimum redraw, daily refresh hour, status line, maintenance
+timeout, stay-awake and sounds. Each display field is either **inherited** from the relay or **local**, set on that
+display's own page; a local value always wins. The relay keeps one set of defaults for all displays, plus a name per
+display that becomes its hostname. A relay starts with the firmware defaults in
+[`hopaganda_proto::settings`](https://github.com/sjm42/hopaganda-proto/blob/master/src/settings.rs).
+
+`GET /settings` returns them under `display`, with Wi-Fi passwords left out and `admin_token` true or false.
+`PUT /settings` changes them field by field:
+
+```json
+{"display":{"profiles":[{"ssid":"Example-Site","password":"example-secret"}],"sounds":false,"admin_token":"display-admin-token-1"}}
+```
+
+A Wi-Fi network sent without its password keeps the saved one. `admin_token` is stored as a salted PBKDF2-HMAC-SHA256
+hash and never returned; `null` withdraws it. With no token the relay sends none, and each display keeps its own: the
+relay never spreads an empty token. The relay page warns about that.
+
+At each check-in `Welcome` names the SHA-256 of the display's record; a display holding another one asks for it with
+`Settings` before content and firmware. The display reports which fields it sets itself, and `GET /displays` shows
+that under `settings`: `{"reported":true,"current":true,"local":["sounds"],"reset_pending":false}`, or `null` for
+firmware without relay settings. A display in maintenance on station Wi-Fi reports its address, and the list
+carries `"maintenance":{"url":"http://192.0.2.17/","ago_s":12}` with a link on the page. **Enter maintenance**
+sets `maintenance_requested` until the display's next check-in; pressing green on the display checks in at once. It goes when the display
+checks in from outside maintenance, which it does as it leaves, or after two of its check-in intervals and its jitter
+without word, up to two days for a display with its own interval. **Use relay settings** on one display, or **Also make every display drop its own
+values** when saving the defaults, sets `reset_pending` until the display's next check-in.
+
 ## Displays over BLE
 
 The relay is the BLE peripheral of the [link contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md).
@@ -160,7 +200,7 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
   exchange characteristic requires authenticated encryption. A bonded peer must greet with the display ID it enrolled with.
 - **Records.** The association record lives under its own NVS key beside the settings record, with a SHA-256 digest.
   An unreadable record keeps every bond and locks enrollment and removal until a reset. Bonds themselves live in the
-  default `nvs` partition. Backups do not include displays: a restored or replacement relay enrolls its displays again.
+  default `nvs` partition. Backups include both, so a restored or replacement relay keeps its displays.
 - **Remove.** `DELETE /displays/{id}` marks the display. At its next check-in it receives `Removed`, then the relay deletes
   the association and the bond. `POST /displays/{id}/forget` deletes both at once; that display keeps its own pairing
   until reset. A bond without an association is deleted when no link is open.
@@ -169,7 +209,7 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
   revision, outside the relay lock, and keeps only that frame in RAM. At each check-in a display asks with `Sync`; the
   relay answers `Current` when the display already holds that revision and fingerprint, otherwise it offers the frame and
   serves it in chunks. A content change while a display fetches makes its next `Fetch` stale. The display reports what it
-  stored. Physical refresh is not reported yet: `applied` comes only from the greeting.
+  stored. The relay learns the sign's last confirmed `applied` state from a later BLE greeting.
 - **Firmware.** `display_firmware_url` names an `HGFW` package from `./make_ota_image` in the display repository
   (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it into PSRAM once its network is up, again
   after each start, when the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten

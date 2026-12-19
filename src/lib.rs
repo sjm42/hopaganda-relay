@@ -4,6 +4,7 @@
 #[macro_use]
 pub mod console;
 mod api;
+mod backup;
 #[cfg(target_os = "espidf")]
 mod device;
 mod displays;
@@ -25,6 +26,8 @@ pub use displays::{Address, ENROLL_WINDOW_S, LinkOutcome, MAX_DISPLAYS, RenderIn
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_ARCHIVE: usize = 96 * 1024;
+/// A full backup: the settings archive, the display associations and the BLE bonds, hex encoded.
+pub const MAX_BACKUP: usize = 256 * 1024;
 const MODEL: &str = "Wio-LR2021";
 const SCHEMA: u16 = 1;
 
@@ -67,6 +70,15 @@ pub trait Store {
     /// Replace the display association record, kept apart from content and settings.
     fn replace_displays(&mut self, data: &[u8]) -> Result<()>;
     fn digest(&self, bytes: &[u8]) -> Result<[u8; 32]>;
+    /// Sixteen random bytes, for a token hash salt.
+    fn salt(&mut self) -> [u8; 16];
+    /// The BLE stack's bond store, entry by entry: NVS key and blob. Empty where there is no stack.
+    fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>>;
+    /// Replace the bond store with these entries at the next start, before the BLE stack runs.
+    fn restore_bonds(&mut self, bonds: &[(String, Vec<u8>)]) -> Result<()>;
+    /// Run as this device from the next start: its MAC addresses, BLE identity and device ID. A factory reset returns
+    /// to the hardware's own.
+    fn adopt_identity(&mut self, id: DeviceId) -> Result<()>;
 }
 
 /// The relay default as stored: `{"set": text}`, `"blank"`, `"remove_override"` or a template such as
@@ -162,6 +174,9 @@ pub struct Relay<S> {
     state: Snapshot,
     events: VecDeque<(u64, &'static str)>,
     displays: displays::Displays,
+    /// Tokens already checked against the settings, by SHA-256: whether each is the admin and the content token.
+    /// Hashed tokens take a tenth of a second to check. Cleared when settings change.
+    tokens: Vec<([u8; 32], bool, bool)>,
     /// The default changed; the board flashes the LED once and clears this.
     pub content_changed: bool,
     pub report_pending: bool,
@@ -186,6 +201,7 @@ impl<S: Store> Relay<S> {
             state,
             events: VecDeque::new(),
             displays: displays::Displays::default(),
+            tokens: Vec::new(),
             content_changed: false,
             report_pending: false,
         };
@@ -223,6 +239,11 @@ impl<S: Store> Relay<S> {
         if data.len() > MAX_ARCHIVE {
             return Err(Error::TooLarge);
         }
+        self.verify_archive_unbounded(data, expected_device)
+    }
+
+    /// [`Self::verify_archive`] for the settings part of a backup, whose size the backup limit already bounds.
+    fn verify_archive_unbounded(&self, data: &[u8], expected_device: Option<DeviceId>) -> Result<Snapshot> {
         guard_json(data, true)?;
         let stored: StoredArchive<'_> = serde_json::from_slice(data)?;
         if self.store.digest(stored.state.get().as_bytes())? != stored.sha256 {
@@ -264,8 +285,32 @@ impl<S: Store> Relay<S> {
         next.firmware = VERSION.into();
         let data = self.record(&next)?;
         self.store.replace(&data)?;
+        if next.settings != self.state.settings {
+            self.tokens.clear();
+        }
         self.state = next;
         Ok(())
+    }
+
+    /// Whether `token` is the admin token and whether it is the content token. Remembers recent answers.
+    fn token_grants(&mut self, token: &str) -> (bool, bool) {
+        if token.is_empty() {
+            return (false, false);
+        }
+        let Ok(key) = self.store.digest(token.as_bytes()) else {
+            return (false, false);
+        };
+        if let Some(&(_, admin, content)) = self.tokens.iter().find(|(k, ..)| *k == key) {
+            return (admin, content);
+        }
+        let settings = &self.state.settings;
+        let admin = settings.admin_token.verify(token);
+        let content = !admin && settings.content_token.verify(token);
+        if self.tokens.len() >= 8 {
+            self.tokens.remove(0);
+        }
+        self.tokens.push((key, admin, content));
+        (admin, content)
     }
 
     fn content<'a>(&self, state: &'a Snapshot) -> Content<'a> {

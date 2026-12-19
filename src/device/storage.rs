@@ -46,6 +46,165 @@ impl Store for Nvs {
     fn digest(&self, data: &[u8]) -> Result<[u8; 32]> {
         Ok(Sha256::digest(data).into())
     }
+
+    fn salt(&mut self) -> [u8; 16] {
+        let mut salt = [0; 16];
+        unsafe { sys::esp_fill_random(salt.as_mut_ptr().cast(), salt.len()) };
+        salt
+    }
+
+    fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        read_bonds()
+    }
+
+    fn restore_bonds(&mut self, bonds: &[(String, Vec<u8>)]) -> Result<()> {
+        let handle = self.0.as_ref().ok_or(Error::Storage)?.handle();
+        let staged = stage(bonds)?;
+        unsafe {
+            check(sys::nvs_set_blob(
+                handle,
+                STAGED_BONDS.as_ptr(),
+                staged.as_ptr().cast(),
+                staged.len(),
+            ))?;
+            check(sys::nvs_commit(handle))
+        }
+    }
+
+    fn adopt_identity(&mut self, id: DeviceId) -> Result<()> {
+        // The device holds the maintenance namespace open already; a second handle is fine for NVS.
+        let mut handle = 0;
+        check(unsafe { sys::nvs_open(c"maintenance".as_ptr(), sys::nvs_open_mode_t_NVS_READWRITE, &mut handle) })?;
+        let written = unsafe {
+            check(sys::nvs_set_blob(
+                handle,
+                c"identity".as_ptr(),
+                id.0.as_ptr().cast(),
+                id.0.len(),
+            ))
+            .and_then(|()| check(sys::nvs_commit(handle)))
+        };
+        unsafe { sys::nvs_close(handle) };
+        written
+    }
+}
+
+/// Bonds from a restore, applied at the next start before the BLE stack opens its store.
+const STAGED_BONDS: &std::ffi::CStr = c"bonds";
+/// The base MAC of the relay this one replaces, in the maintenance namespace beside the reset marker.
+const IDENTITY: &str = "identity";
+const BOND_NAMESPACE: &std::ffi::CStr = c"nimble_bond";
+
+/// Bond entries as one blob: per entry a key length byte, the key, a little-endian u16 length and the data.
+fn stage(bonds: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for (key, data) in bonds {
+        let length = u16::try_from(data.len()).map_err(|_| Error::TooLarge)?;
+        if key.is_empty() || key.len() > 15 || !key.is_ascii() {
+            return Err(Error::Malformed);
+        }
+        out.push(key.len() as u8);
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+fn unstage(mut bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut bonds = Vec::new();
+    while let Some((&key_len, rest)) = bytes.split_first() {
+        let (key, rest) = rest.split_at_checked(key_len.into()).ok_or(Error::Integrity)?;
+        let (length, rest) = rest.split_first_chunk::<2>().ok_or(Error::Integrity)?;
+        let (data, rest) = rest
+            .split_at_checked(u16::from_le_bytes(*length).into())
+            .ok_or(Error::Integrity)?;
+        bonds.push((
+            String::from_utf8(key.to_vec()).map_err(|_| Error::Integrity)?,
+            data.to_vec(),
+        ));
+        bytes = rest;
+    }
+    Ok(bonds)
+}
+
+/// Every blob in NimBLE's bond namespace: keys, IRKs and peer records.
+fn read_bonds() -> Result<Vec<(String, Vec<u8>)>> {
+    let mut keys = Vec::new();
+    let mut iterator: sys::nvs_iterator_t = std::ptr::null_mut();
+    let mut found = unsafe {
+        sys::nvs_entry_find(
+            c"nvs".as_ptr(),
+            BOND_NAMESPACE.as_ptr(),
+            sys::nvs_type_t_NVS_TYPE_BLOB,
+            &mut iterator,
+        )
+    };
+    while found == sys::ESP_OK {
+        let mut info = sys::nvs_entry_info_t::default();
+        if unsafe { sys::nvs_entry_info(iterator, &mut info) } == sys::ESP_OK {
+            let key = unsafe { std::ffi::CStr::from_ptr(info.key.as_ptr()) };
+            keys.push(key.to_owned());
+        }
+        found = unsafe { sys::nvs_entry_next(&mut iterator) };
+    }
+    unsafe { sys::nvs_release_iterator(iterator) };
+    if found != sys::ESP_ERR_NVS_NOT_FOUND {
+        return Err(Error::Storage);
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut handle = 0;
+    check(unsafe { sys::nvs_open(BOND_NAMESPACE.as_ptr(), sys::nvs_open_mode_t_NVS_READONLY, &mut handle) })?;
+    let read = keys
+        .iter()
+        .map(|key| {
+            let mut size = 0;
+            check(unsafe { sys::nvs_get_blob(handle, key.as_ptr(), std::ptr::null_mut(), &mut size) })?;
+            let mut data = vec![0u8; size];
+            check(unsafe { sys::nvs_get_blob(handle, key.as_ptr(), data.as_mut_ptr().cast(), &mut size) })?;
+            data.truncate(size);
+            Ok((key.to_string_lossy().into_owned(), data))
+        })
+        .collect();
+    unsafe { sys::nvs_close(handle) };
+    read
+}
+
+/// Replace NimBLE's bond store with entries staged by a restore. Runs before the BLE stack starts.
+fn apply_staged_bonds(relay: &EspCustomNvs) -> Result<()> {
+    let Some(staged) = read(relay, "bonds")? else {
+        return Ok(());
+    };
+    let bonds = unstage(&staged)?;
+    let mut handle = 0;
+    check(unsafe { sys::nvs_open(BOND_NAMESPACE.as_ptr(), sys::nvs_open_mode_t_NVS_READWRITE, &mut handle) })?;
+    let written = (|| {
+        check(unsafe { sys::nvs_erase_all(handle) })?;
+        for (key, data) in &bonds {
+            let key = std::ffi::CString::new(key.as_str()).map_err(|_| Error::Integrity)?;
+            check(unsafe { sys::nvs_set_blob(handle, key.as_ptr(), data.as_ptr().cast(), data.len()) })?;
+        }
+        check(unsafe { sys::nvs_commit(handle) })
+    })();
+    unsafe { sys::nvs_close(handle) };
+    written?;
+    check(unsafe { sys::nvs_erase_key(relay.handle(), STAGED_BONDS.as_ptr()) })?;
+    check(unsafe { sys::nvs_commit(relay.handle()) })?;
+    println!("Restored {} BLE bond store entries", bonds.len());
+    Ok(())
+}
+
+/// The identity this relay took over from the one it replaces, if any. Read before Wi-Fi and BLE start. A pending
+/// factory reset drops it.
+pub(super) fn identity(maintenance: &EspDefaultNvs) -> Option<DeviceId> {
+    if maintenance.get_u8("reset").ok().flatten().unwrap_or(0) != 0 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    let bytes = maintenance.get_blob(IDENTITY, &mut mac).ok().flatten()?;
+    (bytes.len() == 6).then_some(DeviceId(mac))
 }
 
 fn check(code: i32) -> Result<()> {
@@ -62,12 +221,17 @@ pub(super) fn load(id: DeviceId, maintenance: &mut EspDefaultNvs) -> Result<Rela
     if maintenance.get_u8("reset").map_err(|_| Error::Storage)?.unwrap_or(0) != 0 {
         check(unsafe { sys::nvs_flash_erase_partition(c"relay".as_ptr()) })?;
         forget_all_bonds()?;
+        // Back to the hardware's own identity from the next start.
+        maintenance.remove(IDENTITY).map_err(|_| Error::Storage)?;
         maintenance.remove("reset").map_err(|_| Error::Storage)?;
     }
     // Check first because EspCustomNvsPartition auto-erases unsupported NVS formats.
     check(unsafe { sys::nvs_flash_init_partition(c"relay".as_ptr()) })?;
     let partition = EspCustomNvsPartition::take("relay").map_err(|_| Error::Storage)?;
     let nvs = EspCustomNvs::new(partition, "relay", true).map_err(|_| Error::Storage)?;
+    if let Err(e) = apply_staged_bonds(&nvs) {
+        eprintln!("Restored BLE bonds not applied ({e:?})");
+    }
     let record = read(&nvs, "record")?;
     // An unreadable association record locks display changes but never blocks content and settings.
     let displays = read(&nvs, "displays");

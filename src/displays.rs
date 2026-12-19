@@ -6,8 +6,9 @@ use hopaganda_proto::{
     firmware::{BLOCK_BYTES, DISPLAY_PROJECT, Header, app_build},
     link::{
         self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, Reject, Request as LinkRequest,
-        Response as LinkResponse,
+        Response as LinkResponse, SettingsOffer, SettingsState,
     },
+    settings::{self as display_settings, Field as SettingsField},
 };
 use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Warning};
 use serde_json::{Value, json};
@@ -51,6 +52,16 @@ struct Association {
     enrolled_at: Option<u64>,
     /// The operator removed the display. It is told at its next check-in, then forgotten.
     removing: bool,
+    /// The operator's name for the display, sent to it as its hostname. Stored only when set, so the record stays
+    /// readable by relay firmware from before names.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
+    /// The operator asked the display to drop its local settings. Told at its next check-in, then cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reset_local: bool,
+    /// The operator asked the display to enter maintenance. Told at its next check-in, then cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    maintenance: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +91,10 @@ struct Seen {
     offered: Option<[u8; 32]>,
     /// The revision the display confirmed with `Stored` since the relay started.
     transferred: Option<u64>,
+    /// The relay settings the display holds and its local fields, from displays that take settings.
+    settings: Option<SettingsState>,
+    /// The display's address while it serves its maintenance page on station Wi-Fi.
+    address: Option<[u8; 4]>,
 }
 
 /// What every display shows in standalone mode: the relay's default content, with `RemoveOverride` resolved to the
@@ -259,9 +274,10 @@ pub(crate) struct Displays {
     firmware_waited: bool,
 }
 
-/// A firmware transfer holds the slot this long after its last offer or fetch. Two at once crashed the BLE
-/// controller in ROM (`rwble.c` 513): each runs at the fastest connection interval beside the relay's Wi-Fi.
-const FIRMWARE_SLOT_S: u64 = 30;
+/// A firmware transfer holds the slot this long after its last offer or fetch, longer than a display keeps resuming.
+/// Two at once crashed the BLE controller in ROM (`rwble.c` 513): each runs at the fastest connection interval beside
+/// the relay's Wi-Fi.
+const FIRMWARE_SLOT_S: u64 = link::FIRMWARE_TURN_S;
 
 /// What the BLE layer should do after answering an exchange.
 #[derive(Debug, PartialEq, Eq)]
@@ -297,32 +313,59 @@ impl<S: Store> Relay<S> {
     /// Load the association record. A record that fails verification stays on flash and locks BLE changes.
     pub fn load_displays(&mut self, bytes: Option<&[u8]>) {
         let Some(bytes) = bytes else { return };
-        let verified = (|| -> Result<Vec<Association>> {
-            if bytes.len() > MAX_ARCHIVE {
-                return Err(Error::TooLarge);
-            }
-            guard_json(bytes, true)?;
-            let archive: Archive = serde_json::from_slice(bytes)?;
-            if archive.schema != DISPLAYS_SCHEMA {
-                return Err(Error::Version);
-            }
-            if self.store.digest(&serde_json::to_vec(&archive.displays)?)? != archive.sha256 {
-                return Err(Error::Integrity);
-            }
-            if archive.displays.len() > MAX_DISPLAYS
-                || archive.displays.iter().any(|d| d.id.parse::<DeviceId>().is_err())
-            {
-                return Err(Error::Integrity);
-            }
-            Ok(archive.displays)
-        })();
-        match verified {
+        match self.verify_displays(bytes) {
             Ok(list) => self.displays.list = list,
             Err(_) => {
                 self.displays.locked = true;
                 self.event(0, "Display associations unreadable");
             }
         }
+    }
+
+    fn verify_displays(&self, bytes: &[u8]) -> Result<Vec<Association>> {
+        if bytes.len() > MAX_ARCHIVE {
+            return Err(Error::TooLarge);
+        }
+        guard_json(bytes, true)?;
+        let archive: Archive = serde_json::from_slice(bytes)?;
+        if archive.schema != DISPLAYS_SCHEMA {
+            return Err(Error::Version);
+        }
+        if self.store.digest(&serde_json::to_vec(&archive.displays)?)? != archive.sha256 {
+            return Err(Error::Integrity);
+        }
+        if archive.displays.len() > MAX_DISPLAYS || archive.displays.iter().any(|d| d.id.parse::<DeviceId>().is_err()) {
+            return Err(Error::Integrity);
+        }
+        Ok(archive.displays)
+    }
+
+    /// The association record as stored, for a backup. `None` while the stored record is unreadable.
+    pub(crate) fn displays_archive(&self) -> Result<Option<Vec<u8>>> {
+        if self.displays.locked {
+            return Ok(None);
+        }
+        let sha256 = self.store.digest(&serde_json::to_vec(&self.displays.list)?)?;
+        Ok(Some(serde_json::to_vec(&Archive {
+            schema: DISPLAYS_SCHEMA,
+            displays: self.displays.list.clone(),
+            sha256,
+        })?))
+    }
+
+    /// Check an association record from a backup before anything is written.
+    pub(crate) fn check_displays_archive(&self, bytes: &[u8]) -> Result<()> {
+        self.verify_displays(bytes).map(|_| ())
+    }
+
+    /// Store a checked association record from a backup, replacing even an unreadable one.
+    pub(crate) fn restore_displays(&mut self, bytes: &[u8]) -> Result<()> {
+        let list = self.verify_displays(bytes)?;
+        self.store.replace_displays(bytes)?;
+        self.displays.list = list;
+        self.displays.locked = false;
+        self.displays.seen.clear();
+        Ok(())
     }
 
     fn commit_displays(&mut self, list: Vec<Association>) -> Result<()> {
@@ -695,6 +738,12 @@ impl<S: Store> Relay<S> {
                     data: &bytes[start..end],
                 })
             }
+            LinkRequest::Settings => match self.settings_for(&association) {
+                Some((record, _)) if Features(association.features).has(Features::SETTINGS) => {
+                    reply(LinkResponse::Settings(&record))
+                }
+                _ => reply(LinkResponse::Rejected(Reject::Unsupported)),
+            },
             LinkRequest::Hello(_) => reply(LinkResponse::Rejected(Reject::Malformed)),
         }
     }
@@ -839,11 +888,12 @@ impl<S: Store> Relay<S> {
             crate::timezone::Zone::parse(&self.state.settings.time_zone)
                 .map_or(0, |zone| zone.offset_min(i64::try_from(ms / 1000).unwrap_or(0)))
         });
-        let welcome = |status| LinkResponse::Welcome {
+        let welcome = |status, settings| LinkResponse::Welcome {
             relay,
             status,
             utc_ms,
             utc_offset_min,
+            settings,
         };
         let utc = utc_ms.map(|ms| ms / 1000);
         let id = hello.display.to_string();
@@ -862,7 +912,10 @@ impl<S: Store> Relay<S> {
                 .map(|d| d.address)
                 .collect();
             list.retain(|d| d.id != id && d.address != address);
-            list.push(self.associate(&hello, address, utc));
+            let mut association = self.associate(&hello, address, None);
+            association.enrolled_at = utc;
+            let offer = self.settings_offer(&association);
+            list.push(association);
             if self.commit_displays(list).is_err() {
                 return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
             }
@@ -870,7 +923,7 @@ impl<S: Store> Relay<S> {
             self.displays.enrollment = None;
             self.saw(&hello, rssi_dbm, uptime, utc);
             self.event(uptime, "Display enrolled");
-            return (welcome(link::Status::Enrolled), LinkOutcome::Continue);
+            return (welcome(link::Status::Enrolled, offer), LinkOutcome::Continue);
         }
         if let Some(index) = self.known(address) {
             if self.displays.list[index].id != id {
@@ -897,23 +950,61 @@ impl<S: Store> Relay<S> {
                 }
                 self.displays.seen.remove(&id);
                 self.event(uptime, "Display removed");
-                return (welcome(link::Status::Removed), LinkOutcome::ForgetOnDisconnect(address));
+                return (
+                    welcome(link::Status::Removed, None),
+                    LinkOutcome::ForgetOnDisconnect(address),
+                );
             }
-            let updated = self.associate(&hello, address, self.displays.list[index].enrolled_at);
+            let mut updated = self.associate(&hello, address, Some(&self.displays.list[index]));
+            let offer = self.settings_offer(&updated);
+            // Requests go out once; a display that misses this answer does not get them again.
+            let (reset, maintenance) = (updated.reset_local, updated.maintenance);
+            updated.reset_local = false;
+            updated.maintenance = false;
             if updated != self.displays.list[index] {
+                let capabilities = {
+                    let mut before = self.displays.list[index].clone();
+                    before.reset_local = false;
+                    before.maintenance = false;
+                    before != updated
+                };
                 let mut list = self.displays.list.clone();
                 list[index] = updated;
-                // Capabilities are refreshed later if this write fails.
-                if self.commit_displays(list).is_ok() {
-                    self.event(uptime, "Display capabilities updated");
+                // Capabilities are refreshed later if this write fails. A request that cannot be cleared is not
+                // sent, so it is not repeated at every check-in.
+                match self.commit_displays(list) {
+                    Ok(()) => {
+                        if capabilities {
+                            self.event(uptime, "Display capabilities updated");
+                        }
+                        if reset {
+                            self.event(uptime, "Display told to drop its local settings");
+                        }
+                        if maintenance {
+                            self.event(uptime, "Display told to enter maintenance");
+                        }
+                    }
+                    Err(_) => {
+                        return (
+                            welcome(
+                                link::Status::Known,
+                                offer.map(|o| SettingsOffer {
+                                    reset_local: false,
+                                    maintenance: false,
+                                    ..o
+                                }),
+                            ),
+                            LinkOutcome::Continue,
+                        );
+                    }
                 }
             }
-            return (welcome(link::Status::Known), LinkOutcome::Continue);
+            return (welcome(link::Status::Known, offer), LinkOutcome::Continue);
         }
         (LinkResponse::Rejected(Reject::Unknown), LinkOutcome::Continue)
     }
 
-    fn associate(&self, hello: &Hello<'_>, address: Address, enrolled_at: Option<u64>) -> Association {
+    fn associate(&self, hello: &Hello<'_>, address: Address, previous: Option<&Association>) -> Association {
         Association {
             id: hello.display.to_string(),
             address,
@@ -923,9 +1014,35 @@ impl<S: Store> Relay<S> {
             height: hello.height,
             format: hello.format,
             features: hello.features.0,
-            enrolled_at,
+            enrolled_at: previous.and_then(|p| p.enrolled_at),
             removing: false,
+            name: previous.map(|p| p.name.clone()).unwrap_or_default(),
+            reset_local: previous.is_some_and(|p| p.reset_local),
+            maintenance: previous.is_some_and(|p| p.maintenance),
         }
+    }
+
+    /// The settings record for one display, encoded, and its fingerprint: the display defaults with the display's
+    /// name as hostname.
+    fn settings_for(&self, display: &Association) -> Option<(Vec<u8>, [u8; 32])> {
+        let mut record = self.state.settings.display.clone();
+        record.hostname = (!display.name.is_empty()).then(|| display.name.clone());
+        let bytes = record.encode().ok()?;
+        let fingerprint = display_settings::fingerprint(&bytes);
+        Some((bytes, fingerprint))
+    }
+
+    /// What `Welcome` says about settings: for displays that take them, the record to hold and the reset request.
+    fn settings_offer(&self, display: &Association) -> Option<SettingsOffer> {
+        if !Features(display.features).has(Features::SETTINGS) {
+            return None;
+        }
+        let (_, fingerprint) = self.settings_for(display)?;
+        Some(SettingsOffer {
+            fingerprint,
+            reset_local: display.reset_local,
+            maintenance: display.maintenance,
+        })
     }
 
     fn saw(&mut self, hello: &Hello<'_>, rssi_dbm: Option<i8>, uptime: u64, utc: Option<u64>) {
@@ -946,8 +1063,44 @@ impl<S: Store> Relay<S> {
                 applied: hello.applied,
                 offered: None,
                 transferred,
+                settings: hello.settings,
+                address: hello.address,
             },
         );
+    }
+
+    /// How long after a check-in from maintenance its page link is shown: two of the display's check-in intervals and
+    /// its jitter, as the display would use them. The display checks in again when it leaves maintenance, so this
+    /// only covers a display that lost power or restarted there. A display that sets its own interval or power mode
+    /// may use any interval, up to a day.
+    fn maintenance_window(&self, seen: &Seen) -> u64 {
+        let defaults = display_settings::DisplaySettings::defaults();
+        let d = &self.state.settings.display;
+        let local = seen.settings.map_or(0, |s| s.local);
+        let own = [
+            SettingsField::PowerMode,
+            SettingsField::CheckinBatteryS,
+            SettingsField::CheckinUsbS,
+        ]
+        .iter()
+        .any(|f| local & f.bit() != 0);
+        let interval = if own {
+            *display_settings::CHECKIN_S.end()
+        } else {
+            let usb = match d.power_mode.unwrap_or_default() {
+                display_settings::PowerMode::Usb => true,
+                display_settings::PowerMode::Battery => false,
+                display_settings::PowerMode::Auto => seen.power.is_some_and(link::Power::external),
+            };
+            let (field, default) = if usb {
+                (d.checkin_usb_s, defaults.checkin_usb_s)
+            } else {
+                (d.checkin_battery_s, defaults.checkin_battery_s)
+            };
+            field.or(default).unwrap_or(60)
+        };
+        let jitter = d.checkin_jitter_s.or(defaults.checkin_jitter_s).unwrap_or(0);
+        2 * u64::from(interval) + u64::from(jitter) + 60
     }
 
     pub(crate) fn displays_json(&mut self, uptime: u64) -> Value {
@@ -960,8 +1113,32 @@ impl<S: Store> Relay<S> {
             .iter()
             .map(|d| {
                 let features = Features(d.features);
+                let seen = self.displays.seen.get(&d.id);
+                let settings = features.has(Features::SETTINGS).then(|| {
+                    let wanted = self.settings_for(d).map(|(_, f)| f);
+                    let state = seen.and_then(|s| s.settings);
+                    let local: Vec<&str> = SettingsField::ALL
+                        .into_iter()
+                        .filter(|f| state.is_some_and(|s| s.local & f.bit() != 0))
+                        .map(SettingsField::name)
+                        .collect();
+                    json!({
+                        "reported": state.is_some(),
+                        "current": state.is_some_and(|s| s.fingerprint.is_some() && s.fingerprint == wanted),
+                        "local": local, "reset_pending": d.reset_local,
+                    })
+                });
+                // The maintenance page, while the display last checked in from maintenance with an address.
+                let maintenance = seen
+                    .filter(|s| uptime.saturating_sub(s.uptime_s) <= self.maintenance_window(s))
+                    .and_then(|s| {
+                        let address = std::net::Ipv4Addr::from(s.address?);
+                        Some(json!({"url": format!("http://{address}/"), "ago_s": uptime.saturating_sub(s.uptime_s)}))
+                    });
                 json!({
-                    "id":d.id, "address":d.address.to_string(), "model":d.model, "firmware":d.firmware,
+                    "id":d.id, "name":d.name, "settings":settings, "maintenance":maintenance,
+                    "maintenance_requested":d.maintenance,
+                    "address":d.address.to_string(), "model":d.model, "firmware":d.firmware,
                     "width":d.width, "height":d.height, "format":d.format,
                     "battery":features.has(Features::BATTERY), "buttons":features.has(Features::BUTTONS),
                     "enrolled_at":d.enrolled_at, "removing":d.removing,
@@ -1032,6 +1209,73 @@ impl<S: Store> Relay<S> {
             ("DELETE", "enroll") => {
                 if self.displays.enrollment.take().is_some() {
                     self.event(uptime, "Enrollment window cancelled");
+                }
+                Ok((200, json!({"ok":true})))
+            }
+            ("POST", "reset-settings") => {
+                // Every display drops its local settings at its next check-in.
+                let mut list = self.displays.list.clone();
+                for d in &mut list {
+                    d.reset_local = Features(d.features).has(Features::SETTINGS);
+                }
+                self.commit_displays(list)?;
+                self.event(uptime, "Displays asked to drop local settings");
+                Ok((200, json!({"ok":true})))
+            }
+            (method, rest)
+                if rest.ends_with("/reset-settings") || rest.ends_with("/maintenance") || method == "PUT" =>
+            {
+                let (id, request) = rest.split_once('/').unwrap_or((rest, ""));
+                id.parse::<DeviceId>().map_err(|_| Error::NotFound)?;
+                let index = self
+                    .displays
+                    .list
+                    .iter()
+                    .position(|d| d.id == id)
+                    .ok_or(Error::NotFound)?;
+                let mut list = self.displays.list.clone();
+                // Both requests travel with the settings offer, which only displays that take settings understand.
+                let supported = Features(list[index].features).has(Features::SETTINGS);
+                match (method, request) {
+                    ("POST", "reset-settings") => {
+                        if !supported {
+                            return Err(Error::Unsupported);
+                        }
+                        list[index].reset_local = true;
+                        self.commit_displays(list)?;
+                        self.event(uptime, "Display asked to drop local settings");
+                    }
+                    ("POST" | "DELETE", "maintenance") => {
+                        if !supported {
+                            return Err(Error::Unsupported);
+                        }
+                        list[index].maintenance = method == "POST";
+                        self.commit_displays(list)?;
+                        self.event(
+                            uptime,
+                            if method == "POST" {
+                                "Display asked to enter maintenance"
+                            } else {
+                                "Maintenance request withdrawn"
+                            },
+                        );
+                    }
+                    ("PUT", "") => {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Rename {
+                            name: String,
+                        }
+                        let rename: Rename = serde_json::from_slice(body)?;
+                        let name = rename.name.trim().to_owned();
+                        if !display_settings::valid_hostname(&name) {
+                            return Err(Error::Settings);
+                        }
+                        list[index].name = name;
+                        self.commit_displays(list)?;
+                        self.event(uptime, "Display renamed");
+                    }
+                    _ => return Err(Error::NotFound),
                 }
                 Ok((200, json!({"ok":true})))
             }

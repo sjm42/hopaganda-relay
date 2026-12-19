@@ -84,24 +84,21 @@
               <label>Password<input id="t3_passphrase" autocomplete="off" spellcheck="false"></label>
               <p class="hint">Both appear on the displays as text and in the QR code.</p>
               <div class="inked aligned">
-                <label>Colour<select id="t3_heading_color" class="ink" data-default="black"
-                    data-paints="t3_heading"></select></label>
+                <label>Colour<select id="t3_heading_color" class="ink" data-default="black"></select></label>
                 <label>Heading <span class="hint">(optional)</span><input id="t3_heading"></label>
-                <label>Align<select id="t3_heading_align" data-aligns="t3_heading">
+                <label>Align<select id="t3_heading_align">
                     <option value="">Left</option>
                     <option value="center">Center</option>
                     <option value="right">Right</option>
                   </select></label>
               </div>
               <div class="inked pair">
-                <label>Colour<select id="t3_label_color" class="ink" data-default="blue"
-                    data-paints="t3_network_label t3_password_label"></select></label>
+                <label>Colour<select id="t3_label_color" class="ink" data-default="blue"></select></label>
                 <label>Network label <span class="hint">(optional)</span><input id="t3_network_label"></label>
                 <label>Password label <span class="hint">(optional)</span><input id="t3_password_label"></label>
               </div>
               <div class="inked">
-                <label>Colour<select id="t3_scan_color" class="ink" data-default="black"
-                    data-paints="t3_scan_instruction"></select></label>
+                <label>Colour<select id="t3_scan_color" class="ink" data-default="black"></select></label>
                 <label>Scan instruction <span class="hint">(optional)</span><input id="t3_scan_instruction"></label>
               </div>
               <label><input id="t3_show_logo" type="checkbox"> Show the logo</label>
@@ -297,6 +294,68 @@
             </label>
           </article>
 
+          <article class="panel" id="displayDefaults">
+            <h2>Display defaults</h2>
+            <p>Every display inherits these settings at its next check-in, unless it has its own value for a field.
+              Its hostname is its name from the Displays tab. Leave password fields empty to keep saved passwords.</p>
+            <div class="grid">
+              <label>Wi-Fi 1 network name<input id="d_0ssid" maxlength="32"></label>
+              <label>Wi-Fi 1 password<input type="password" id="d_0password" maxlength="63"></label>
+              <label>Wi-Fi 2 network name<input id="d_1ssid" maxlength="32"></label>
+              <label>Wi-Fi 2 password<input type="password" id="d_1password" maxlength="63"></label>
+              <label>Wi-Fi 3 network name<input id="d_2ssid" maxlength="32"></label>
+              <label>Wi-Fi 3 password<input type="password" id="d_2password" maxlength="63"></label>
+              <label>
+                Power mode
+                <select id="d_power_mode">
+                  <option value="auto">Auto (the charger tells battery from USB)</option>
+                  <option value="battery">Battery</option>
+                  <option value="usb">USB</option>
+                </select>
+              </label>
+              <label>
+                Battery check-in, seconds
+                <input id="d_checkin_battery_s" type="number" min="10" max="86400">
+              </label>
+              <label>
+                USB check-in, seconds
+                <input id="d_checkin_usb_s" type="number" min="10" max="86400">
+              </label>
+              <label>
+                Check-in jitter, seconds
+                <input id="d_checkin_jitter_s" type="number" min="0" max="3600">
+              </label>
+              <label>
+                Minimum redraw interval, seconds
+                <input id="d_min_redraw_s" type="number" min="0" max="604800">
+              </label>
+              <label>
+                Daily refresh at, hour
+                <input id="d_refresh_hour" type="number" min="0" max="23">
+                <small>Local time, 0–23.</small>
+              </label>
+              <label>
+                Maintenance idle timeout, seconds
+                <input id="d_maintenance_idle_s" type="number" min="60" max="86400">
+              </label>
+              <label>
+                New display admin token
+                <input type="password" id="d_admin_token" minlength="16" maxlength="128">
+                <small id="d_admin_token_state">16–128 printable ASCII characters. Keep a copy.</small>
+              </label>
+            </div>
+            <label><input id="d_status_line" type="checkbox"> Status line on content: battery, ID, revision and update time</label>
+            <label><input id="d_sounds" type="checkbox"> Confirmation sounds</label>
+            <label><input id="d_stay_awake" type="checkbox"> Development: stay in maintenance instead of sleeping</label>
+            <label id="d_withdraw_row" hidden><input id="d_withdraw_token" type="checkbox"> Send no admin token: displays
+              keep their own</label>
+            <label><input id="d_reset_all" type="checkbox"> With this save, also tell every display to drop its own
+              values once
+              <small>Not stored: it unchecks after saving. Displays inherit these defaults anyway wherever they have
+                no value of their own. To do this for one display, use <b>Use relay settings</b> in Displays.</small>
+            </label>
+          </article>
+
           <div class="row">
             <button class="primary" type="submit">Save settings</button>
             <small>Network and time changes restart the relay.</small>
@@ -309,8 +368,9 @@
 
         <article class="panel">
           <h2>Full backup</h2>
-          <p>Unlock with your admin token on a trusted network.
-            Backups contain private keys and network passwords. Store them securely.</p>
+          <p>Unlock with your admin token on a trusted network. A backup holds everything: settings, content,
+            the displays and their BLE pairing keys, private keys, network passwords and token hashes. Store it
+            securely.</p>
           <button type="button" id="backup">Download backup</button>
           <hr>
           <label>
@@ -321,7 +381,9 @@
             <input type="checkbox" id="replacement" aria-describedby="replacement-hint">
             Restore to replacement hardware
           </label>
-          <p id="replacement-hint"><small>Keeps this relay’s device ID. Configure MQTT for the new device after restore.</small></p>
+          <p id="replacement-hint"><small>This relay becomes the one backed up: the same device ID, MAC addresses,
+            displays and BLE pairings, from its restart. Take the original relay out of service first; two relays
+            with one identity disturb each other. A factory reset returns this hardware to its own identity.</small></p>
           <button type="button" id="restore">Restore and restart</button>
         </article>
 

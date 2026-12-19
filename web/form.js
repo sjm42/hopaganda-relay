@@ -26,6 +26,18 @@ const profileFields = {
   dns: "DNS server",
 };
 const savedSecrets = new Set(["username", "password", "ca", "identity", "content_token", "admin_token"]);
+/** Display settings the relay hands its displays, as fields in the Display defaults panel. */
+const displayFields = [
+  "power_mode", "checkin_battery_s", "checkin_usb_s", "checkin_jitter_s", "min_redraw_s", "refresh_hour",
+  "maintenance_idle_s", "status_line", "sounds", "stay_awake",
+];
+/** Display settings in words, for the local values a display reports. */
+const DISPLAY_FIELD_NAMES = {
+  profiles: "Wi-Fi", hostname: "hostname", admin_token: "admin token", power_mode: "power mode",
+  checkin_battery_s: "battery check-in", checkin_usb_s: "USB check-in", checkin_jitter_s: "jitter",
+  min_redraw_s: "minimum redraw", refresh_hour: "refresh hour", status_line: "status line",
+  maintenance_idle_s: "maintenance timeout", stay_awake: "stay awake", sounds: "sounds",
+};
 
 let token = loadToken();
 /** What the relay's last status said the presented token grants. */
@@ -134,6 +146,30 @@ async function loadConfig() {
   fillFields(config);
   fillFields(config.mqtt);
   config.profiles.forEach((value, index) => fillFields(value, String(index)));
+  const display = config.display ?? {};
+  for (const key of displayFields) {
+    if (key in display) fillFields({ [key]: display[key] }, "d_");
+  }
+  (display.profiles ?? []).forEach((profile, index) => { el(`d_${index}ssid`).value = profile.ssid; });
+  el("d_admin_token_state").textContent = display.admin_token
+    ? "A token is set. Type a new one to replace it."
+    : "None set: displays keep their own. 16–128 printable ASCII characters.";
+  el("d_withdraw_row").hidden = !display.admin_token;
+}
+
+/** The Display defaults panel as a settings change. */
+function readDisplayDefaults() {
+  const display = readFields(displayFields, "d_");
+  display.profiles = [0, 1, 2]
+    .map((index) => {
+      const profile = { ssid: el(`d_${index}ssid`).value };
+      if (el(`d_${index}password`).value) profile.password = el(`d_${index}password`).value;
+      return profile;
+    })
+    .filter((profile) => profile.ssid);
+  if (el("d_withdraw_token").checked) display.admin_token = null;
+  else if (el("d_admin_token").value) display.admin_token = el("d_admin_token").value;
+  return display;
 }
 
 async function saveConfig() {
@@ -142,14 +178,19 @@ async function saveConfig() {
     .map((index) => readFields(Object.keys(profileFields), String(index)))
     .filter((profile) => profile.ssid);
   config.mqtt = readFields(["uri", "username", "password", "root", "ca", "allow_plaintext"]);
+  config.display = readDisplayDefaults();
+  const resetAll = el("d_reset_all").checked;
+  if (resetAll && !confirm("Every display drops its own settings at its next check-in. Continue?")) return;
 
   if (config.profiles.length && !config.admin_token && !token) {
     if (!confirm("Without an admin token, settings will require the physical recovery AP. Continue?")) return;
   }
   const result = await api("settings", "PUT", config);
   if (config.admin_token) setToken(config.admin_token);
+  if (resetAll) await api("displays/reset-settings", "POST");
   el("config").reset();
-  notify(result.restart ? "Saved. Reconnect at the new address." : "Settings saved");
+  const told = resetAll ? " Every display drops its own values at its next check-in." : "";
+  notify((result.restart ? "Saved. Reconnect at the new address." : "Settings saved.") + told);
   if (!result.restart) await loadConfig();
 }
 
@@ -175,20 +216,13 @@ function fillInkOptions() {
     select.replaceChildren(...options);
     select.addEventListener("change", paintInks);
   }
-  for (const select of document.querySelectorAll("select[data-aligns]")) select.addEventListener("change", paintInks);
   paintInks();
 }
 
-/** Show each chosen colour on its dropdown and on the text fields it colours. */
+/** Show each chosen colour on its dropdown. The text fields stay plain: the preview shows the result. */
 function paintInks() {
   for (const select of document.querySelectorAll("select.ink")) {
-    const color = INK_CSS[select.value || select.dataset.default];
-    select.style.color = color;
-    for (const id of select.dataset.paints.split(" ")) el(id).style.color = color;
-  }
-  // The heading field shows its alignment too.
-  for (const select of document.querySelectorAll("select[data-aligns]")) {
-    el(select.dataset.aligns).style.textAlign = select.value || "left";
+    select.style.color = INK_CSS[select.value || select.dataset.default];
   }
 }
 const templates = {
@@ -440,7 +474,12 @@ function displayPanel(display) {
   const facts = document.createElement("p");
   const row = document.createElement("div");
   panel.className = "panel";
-  title.textContent = `${display.id} · ${display.model}`;
+  if (display.name) {
+    const name = document.createElement("strong");
+    name.textContent = display.name;
+    title.append(name, " · ");
+  }
+  title.append(`${display.id} · ${display.model}`);
   const seen = display.seen
     ? [`Checked in ${ago(display.seen.ago_s)} (${display.seen.start})`, signal(display.seen),
       [display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`,
@@ -477,10 +516,75 @@ function displayPanel(display) {
     await loadDisplays();
   });
   row.append(forget);
-  panel.append(title, facts, delivery);
+  const rename = document.createElement("button");
+  rename.type = "button";
+  rename.textContent = display.name ? "Rename" : "Name";
+  rename.onclick = handle(async () => {
+    const name = prompt("Name, also the display's hostname: letters, digits and hyphens, at most 31", display.name);
+    if (name === null) return;
+    await api(`displays/${display.id}`, "PUT", { name: name.trim() });
+    await loadDisplays();
+  });
+  row.prepend(rename);
+  const settings = document.createElement("p");
+  settings.className = "hint";
+  settings.textContent = settingsState(display.settings);
+  if (display.settings && !display.settings.reset_pending) {
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.textContent = "Use relay settings";
+    reset.title = "The display drops its own values and inherits every field at its next check-in";
+    reset.onclick = handle(async () => {
+      if (!confirm(`Make ${display.name || display.id} drop its own settings at its next check-in?`)) return;
+      await api(`displays/${display.id}/reset-settings`, "POST");
+      await loadDisplays();
+    });
+    row.prepend(reset);
+  }
+  if (display.settings) {
+    // A request the display takes at its next check-in; green on the display checks in at once.
+    const enter = document.createElement("button");
+    enter.type = "button";
+    enter.textContent = display.maintenance_requested ? "Cancel maintenance" : "Enter maintenance";
+    enter.title = "The display enters maintenance after its next check-in. Press green on it to check in now.";
+    enter.onclick = handle(async () => {
+      await api(`displays/${display.id}/maintenance`, display.maintenance_requested ? "DELETE" : "POST");
+      await loadDisplays();
+    });
+    row.prepend(enter);
+  }
+  panel.append(title, facts);
+  if (display.maintenance_requested) {
+    const line = document.createElement("p");
+    line.textContent = "Enters maintenance at its next check-in. Press green on the display to check in now.";
+    panel.append(line);
+  }
+  if (display.maintenance) {
+    // Only an http:// address on the local network comes from the relay; the page itself is the display's.
+    const line = document.createElement("p");
+    const link = document.createElement("a");
+    link.href = display.maintenance.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = display.maintenance.url;
+    line.append("In maintenance at ", link, ` · reported ${ago(display.maintenance.ago_s)}`);
+    panel.append(line);
+  }
+  panel.append(delivery, settings);
   if (display.update) panel.append(updateState(display.update));
   panel.append(row);
   return panel;
+}
+
+/** Whether a display holds the relay's settings, and which fields it sets itself. */
+function settingsState(settings) {
+  if (!settings) return "Settings: its firmware does not take settings from the relay.";
+  if (!settings.reported) return "Settings: not reported since the relay started.";
+  const parts = [settings.current ? "Settings: current" : "Settings: update pending"];
+  if (settings.local.length) parts.push(`own values: ${settings.local.map((f) => DISPLAY_FIELD_NAMES[f] ?? f).join(", ")}`);
+  else parts.push("all inherited");
+  if (settings.reset_pending) parts.push("told to drop its own values at its next check-in");
+  return parts.join(" · ");
 }
 
 async function loadDisplays() {
@@ -647,11 +751,11 @@ async function downloadBackup() {
 
 async function restoreBackup() {
   const file = el("file").files[0];
-  if (!file || file.size > 98304) throw new Error("Select a backup up to 96 KiB");
+  if (!file || file.size > 262144) throw new Error("Select a backup up to 256 KiB");
   const replacement = el("replacement").checked;
   const prompt = replacement
-    ? "Restore this backup on the replacement relay? You will need to configure MQTT again."
-    : "Replace all settings and content?";
+    ? "Make this relay the one in the backup? Take the original out of service first."
+    : "Replace all settings, content, displays and pairings?";
   if (!confirm(prompt)) return;
   await api(replacement ? "restore/replacement" : "restore", "POST", await file.text());
   notify("Restored. After restart, reconnect and unlock with the admin token from the backup.");

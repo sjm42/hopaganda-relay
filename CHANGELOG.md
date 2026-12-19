@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 1.2.2 (2026-12-19)
+
+- Guest Wi-Fi: the heading, label and scan instruction fields are no longer tinted or aligned as their colour and
+  Align dropdowns are set; the dropdowns keep their colours and **Try** previews the result.
+- Display settings from the relay. **Settings → Display defaults** sets Wi-Fi networks, admin token, power mode,
+  check-in intervals, redraw, refresh hour, maintenance timeout, status line, sounds and stay-awake for every display;
+  a display's own value for a field wins. Displays are told the fingerprint of their record in `Welcome` and fetch it
+  before content and firmware. A display without a relay token keeps its own token: an empty one is never sent.
+  Needs displays from the same change; older displays are unaffected.
+- Display names: **Name** on a display gives it a name, shown in bold before its ID and sent to it as its hostname.
+  The list shows whether each display holds the current settings and which fields it sets itself. **Use relay
+  settings**, or the checkbox when saving the defaults, makes displays drop their own values at their next check-in.
+- **Enter maintenance** on a display asks it to enter maintenance after its next check-in, once; **Cancel
+  maintenance** withdraws the request. Press green on the display to check in at once. Needs displays from the same
+  change.
+- A display in maintenance shows a link to its page in the display list, `In maintenance at http://…/`, from its
+  report as it gets an address until it leaves; a display that goes quiet loses the link after two check-in
+  intervals. The console visit line names the page and a settings transfer. Needs displays from the same change.
+- Full backups: the archive now also holds the display associations and the BLE bonds, so a restored relay keeps its
+  displays. **Restore to replacement hardware** makes the new relay take over the original's device ID, MAC addresses
+  and everything else, MQTT and keys included; displays carry on without enrolling again. A factory reset returns it
+  to its own ID. Restore accepts archives up to 256 KiB. Archives from older firmware still restore.
+- Admin and content tokens are stored as salted PBKDF2-HMAC-SHA256 hashes, from the next settings save on. Until
+  then the plain tokens stay, so a rollback still reads the record.
 
 - Displays' power state from the reordered `Hello`: the visit line reads `battery 3.98 V charging`, the display list
   in the API carries `power` and the Displays tab shows it. Needs displays from the same change.
@@ -16,8 +39,8 @@
   its part.
 - Display firmware goes to one display at a time. Two transfers side by side crashed the BLE controller in ROM
   (`BLE assert rwble.c 513`, then the interrupt watchdog). Another display asking meanwhile is told nothing is on
-  offer and asks again at its next check-in; a transfer stalled for 30 s loses its turn and is refused (`Busy`) if
-  it resumes beside a newer one.
+  offer and asks again at its next check-in; a transfer stalled for 90 s (`FIRMWARE_TURN_S`, longer than a display
+  keeps resuming) loses its turn and is refused (`Busy`) if it resumes beside a newer one.
 - A time zone setting (`time_zone`, a POSIX TZ rule, with common cities offered on the settings page). Displays
   that announce local time get its current UTC offset in `Welcome`, daylight saving included. The relay evaluates
   the rule itself and refuses a malformed one.

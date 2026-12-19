@@ -1,4 +1,5 @@
 use crate::{Error, Result};
+use hopaganda_proto::settings::{DisplaySettings, Field, TokenHash, valid_token};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::Ipv4Addr;
@@ -42,6 +43,71 @@ impl Default for Broker {
     }
 }
 
+/// A local access token as stored: a salted PBKDF2 hash, or the plain text of a record from before hashing, kept
+/// until settings are next saved so that older firmware can still read the record. Empty plain text means none.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Token {
+    Plain(String),
+    Hash(TokenHash),
+}
+
+impl Default for Token {
+    fn default() -> Self {
+        Token::Plain(String::new())
+    }
+}
+
+impl Token {
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Token::Plain(text) if text.is_empty())
+    }
+
+    /// Whether `input` is this token. Takes about 0.1 s for a hash on the relay; callers cache the answer.
+    pub fn verify(&self, input: &str) -> bool {
+        match self {
+            Token::Plain(expected) => {
+                !expected.is_empty()
+                    && input.len() == expected.len()
+                    && input
+                        .bytes()
+                        .zip(expected.bytes())
+                        .fold(0, |diff, (a, b)| diff | (a ^ b))
+                        == 0
+            }
+            Token::Hash(hash) => hash.verify(input),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Token::Plain(text) => text.is_empty() || valid_token(text),
+            Token::Hash(hash) => hash.valid(),
+        }
+    }
+
+    /// The same token, hashed with `salt` if it was plain text.
+    fn hashed(&self, salt: [u8; 16]) -> Token {
+        match self {
+            Token::Plain(text) if !text.is_empty() => Token::Hash(TokenHash::new(text, salt)),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether two set tokens are the same. A hash is compared through the other side's plain text.
+    fn same(&self, other: &Token) -> bool {
+        match (self, other) {
+            (Token::Plain(a), Token::Plain(b)) => !a.is_empty() && a == b,
+            (Token::Plain(text), hashed) | (hashed, Token::Plain(text)) => hashed.verify(text),
+            (Token::Hash(a), Token::Hash(b)) => a == b,
+        }
+    }
+}
+
+fn is_display_default(display: &DisplaySettings) -> bool {
+    *display == DisplaySettings::defaults()
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -49,8 +115,8 @@ pub struct Settings {
     pub hostname: String,
     pub ntp: String,
     pub mqtt: Broker,
-    pub admin_token: String,
-    pub content_token: String,
+    pub admin_token: Token,
+    pub content_token: Token,
     pub content_enabled: bool,
     pub oled_timeout: u32,
     pub welcome: String,
@@ -69,6 +135,11 @@ pub struct Settings {
     /// so the record stays readable by relay firmware from before this field.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub time_zone: String,
+    /// What displays inherit: every display setting but the hostname, which comes from each display's name. Without
+    /// an admin token the relay sends none, and displays keep their own. Stored only when changed, so the record
+    /// stays readable by relay firmware from before this field.
+    #[serde(skip_serializing_if = "is_display_default")]
+    pub display: DisplaySettings,
 }
 
 impl Default for Settings {
@@ -78,8 +149,8 @@ impl Default for Settings {
             hostname: String::new(),
             ntp: String::new(),
             mqtt: Broker::default(),
-            admin_token: String::new(),
-            content_token: String::new(),
+            admin_token: Token::default(),
+            content_token: Token::default(),
             content_enabled: true,
             oled_timeout: 120,
             welcome: String::new(),
@@ -88,6 +159,7 @@ impl Default for Settings {
             display_firmware_offer: false,
             display_firmware_force: false,
             time_zone: String::new(),
+            display: DisplaySettings::defaults(),
         }
     }
 }
@@ -169,11 +241,14 @@ impl Settings {
                         .iter()
                         .any(|p| self.display_firmware_url.starts_with(p))
                     && !self.display_firmware_url.contains(char::is_whitespace)))
-            || [&self.admin_token, &self.content_token]
-                .iter()
-                .any(|t| !t.is_empty() && (!(16..=128).contains(&t.len()) || !t.bytes().all(|b| b.is_ascii_graphic())))
-            || (!self.content_token.is_empty() && self.content_token == self.admin_token)
+            || !self.admin_token.valid()
+            || !self.content_token.valid()
+            || self.content_token.same(&self.admin_token)
             || (!self.time_zone.is_empty() && crate::timezone::Zone::parse(&self.time_zone).is_none())
+            || self.display.validate().is_err()
+            || self.display.hostname.is_some()
+            || self.display.fields() | Field::Hostname.bit() | Field::AdminToken.bit()
+                != DisplaySettings::defaults().fields() | Field::Hostname.bit() | Field::AdminToken.bit()
         {
             return Err(Error::Settings);
         }
@@ -201,12 +276,71 @@ impl Settings {
                 obj.remove(field);
             }
         }
+        // Display Wi-Fi passwords stay write-only; the admin token reads as whether one is set.
+        if let Some(display) = v.get_mut("display").and_then(Value::as_object_mut) {
+            display.insert("admin_token".into(), self.display.admin_token.is_some().into());
+            if let Some(profiles) = display.get_mut("profiles").and_then(Value::as_array_mut) {
+                for p in profiles {
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.remove("password");
+                    }
+                }
+            }
+        } else if let Some(obj) = v.as_object_mut() {
+            let mut display = serde_json::to_value(&self.display)?;
+            display["admin_token"] = false.into();
+            obj.insert("display".into(), display);
+        }
         Ok(v)
     }
 
-    /// Omitted secrets stay with their original peer even when profiles are reordered.
-    pub fn patch(&self, bytes: &[u8]) -> Result<Self> {
+    /// Omitted secrets stay with their original peer even when profiles are reordered. Tokens come in as plain text
+    /// and leave hashed, each with a salt from `salt`; a plain token from an older record is hashed too.
+    ///
+    /// `display` merges field by field. Its `admin_token` is a new token as text, `null` to send none, or left out to
+    /// keep the current one.
+    pub fn patch(&self, bytes: &[u8], mut salt: impl FnMut() -> [u8; 16]) -> Result<Self> {
         let mut update: Value = serde_json::from_slice(bytes)?;
+        if let Some(display) = update.get_mut("display") {
+            let Value::Object(changes) = display.take() else {
+                return Err(Error::Settings);
+            };
+            let mut merged = serde_json::to_value(&self.display)?;
+            let target = merged.as_object_mut().ok_or(Error::Settings)?;
+            for (key, mut value) in changes {
+                match key.as_str() {
+                    "admin_token" => match value {
+                        Value::Null => {
+                            target.remove("admin_token");
+                        }
+                        Value::String(text) if valid_token(&text) => {
+                            target.insert(key, serde_json::to_value(TokenHash::new(&text, salt()))?);
+                        }
+                        _ => return Err(Error::Settings),
+                    },
+                    "profiles" => {
+                        for profile in value.as_array_mut().ok_or(Error::Settings)? {
+                            let old = self
+                                .display
+                                .profiles
+                                .iter()
+                                .flatten()
+                                .find(|p| profile["ssid"] == p.ssid);
+                            if let (Some(old), Some(obj)) = (old, profile.as_object_mut())
+                                && !obj.contains_key("password")
+                            {
+                                obj.insert("password".into(), old.password.clone().into());
+                            }
+                        }
+                        target.insert(key, value);
+                    }
+                    _ => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+            *display = merged;
+        }
         let mut base = serde_json::to_value(self)?;
         if let Some(profiles) = update.get_mut("profiles").and_then(Value::as_array_mut) {
             for profile in profiles {
@@ -227,8 +361,10 @@ impl Settings {
             *mqtt = merged;
         }
         merge(&mut base, update)?;
-        let result: Self = serde_json::from_value(base)?;
+        let mut result: Self = serde_json::from_value(base)?;
         result.validate()?;
+        result.admin_token = result.admin_token.hashed(salt());
+        result.content_token = result.content_token.hashed(salt());
         Ok(result)
     }
 }

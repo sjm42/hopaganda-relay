@@ -151,6 +151,10 @@ impl Visit {
                     A::Rejected(reason) => format!("refused ({reason:?})"),
                     _ => "odd greeting answer".into(),
                 });
+                if let Some(address) = hello.address {
+                    self.events
+                        .push(format!("page at http://{}/", std::net::Ipv4Addr::from(address)));
+                }
             }
             (Q::Sync, A::Current) => self.events.push("content current".into()),
             (Q::Sync, A::Offer(offer)) => self
@@ -231,6 +235,7 @@ impl Visit {
                 self.fetch = None;
                 self.events.push("transfer stale: content changed".into());
             }
+            (Q::Settings, A::Settings(record)) => self.events.push(format!("sent settings ({} bytes)", record.len())),
             (Q::Stored(state), A::Ack) => match self.fetch.take() {
                 Some((revision, bytes, chunks, began)) if revision == state.revision => self.events.push(format!(
                     "sent revision {revision}: {bytes} bytes in {chunks} chunks, {:.1} s",

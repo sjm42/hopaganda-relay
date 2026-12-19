@@ -15,6 +15,10 @@ struct Memory {
     displays: Vec<u8>,
     writes: usize,
     fail: bool,
+    salts: u8,
+    bonds: Vec<(String, Vec<u8>)>,
+    staged_bonds: Option<Vec<(String, Vec<u8>)>>,
+    identity: Option<DeviceId>,
 }
 
 impl Store for Memory {
@@ -41,6 +45,27 @@ impl Store for Memory {
         let mut out = [0; 32];
         out[..8].copy_from_slice(&h.finish().to_le_bytes());
         Ok(out)
+    }
+    fn salt(&mut self) -> [u8; 16] {
+        self.salts += 1;
+        [self.salts; 16]
+    }
+    fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self.bonds.clone())
+    }
+    fn restore_bonds(&mut self, bonds: &[(String, Vec<u8>)]) -> Result<()> {
+        if self.fail {
+            return Err(Error::Storage);
+        }
+        self.staged_bonds = Some(bonds.to_vec());
+        Ok(())
+    }
+    fn adopt_identity(&mut self, id: DeviceId) -> Result<()> {
+        if self.fail {
+            return Err(Error::Storage);
+        }
+        self.identity = Some(id);
+        Ok(())
     }
 }
 
@@ -217,21 +242,18 @@ fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
         .unwrap();
     let backup = call(&mut r, "POST", "backup", &[], ADMIN, false);
     assert_eq!(backup.status, 200);
-    for secret in [
-        "dummy-secret",
-        "wifi-secret",
-        "mqtt-secret",
-        ADMIN,
-        EDIT,
-        "visitor-secret",
-    ] {
-        assert!(str::from_utf8(&backup.body).unwrap().contains(secret));
+    let text = str::from_utf8(&backup.body).unwrap();
+    for secret in ["dummy-secret", "wifi-secret", "mqtt-secret", "visitor-secret"] {
+        assert!(text.contains(secret));
         for path in ["status", "settings", "events", "diagnostics"] {
             let reply = call(&mut r, "GET", path, &[], ADMIN, true);
             assert_eq!(reply.status, 200);
             assert!(!str::from_utf8(&reply.body).unwrap().contains(secret));
         }
     }
+    // Tokens exist only as salted hashes, in the record and so in the backup.
+    assert!(!text.contains(ADMIN) && !text.contains(EDIT));
+    assert!(!str::from_utf8(&r.store.bytes).unwrap().contains(ADMIN));
     let mut fresh = boot(None);
     config(&mut fresh, json!({"admin_token":ADMIN}));
     let before = fresh.store.bytes.clone();
@@ -252,17 +274,36 @@ fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
         call(&mut fresh, "POST", "restore", &backup.body, ADMIN, false).action,
         Action::Restart
     );
-    assert_eq!(fresh.store.bytes, backup.body);
+    assert_eq!(fresh.store.bytes, r.store.bytes);
     assert_eq!(fresh.state.settings.private_key, "dummy-secret");
-    assert!(Relay::open(DeviceId([1; 6]), Memory::default(), Some(&backup.body)).is_err());
+    assert!(fresh.store.identity.is_none());
+    // The restored hashes still accept the original tokens.
+    assert_eq!(call(&mut fresh, "GET", "settings", &[], ADMIN, false).status, 200);
+    assert_eq!(call(&mut fresh, "PUT", "content", A, EDIT, false).status, 200);
+    assert!(Relay::open(DeviceId([1; 6]), Memory::default(), Some(&r.store.bytes)).is_err());
     let mut future = fresh.state.clone();
     future.schema += 1;
     assert!(fresh.verify(&fresh.record(&future).unwrap()).is_err());
-    assert!(fresh.verify(&backup.body[..backup.body.len() - 1]).is_err());
+    let truncated = &backup.body[..backup.body.len() - 1];
+    assert_eq!(call(&mut fresh, "POST", "restore", truncated, ADMIN, false).status, 400);
 }
 
 #[test]
-fn replacement_restores_settings_and_content_under_the_new_identity() {
+fn a_backup_from_before_full_backups_still_restores() {
+    let mut r = boot(None);
+    setup(&mut r);
+    let old = r.store.bytes.clone();
+    let mut fresh = boot(None);
+    assert_eq!(call(&mut fresh, "POST", "restore", &old, "", true).status, 403);
+    config(&mut fresh, json!({"admin_token":ADMIN}));
+    assert_eq!(call(&mut fresh, "POST", "restore", &old, ADMIN, false).status, 200);
+    assert_eq!(fresh.store.bytes, old);
+    // Without displays and bonds in the backup, both stay as they are.
+    assert!(fresh.store.staged_bonds.is_none());
+}
+
+#[test]
+fn replacement_takes_over_the_original_identity() {
     const DESTINATION: DeviceId = DeviceId([1; 6]);
     const TEMP_ADMIN: &str = "temporary-admin-token";
     let mut source = boot(None);
@@ -278,6 +319,10 @@ fn replacement_restores_settings_and_content_under_the_new_identity() {
     source
         .mqtt(&format!("{TOPIC}/text"), b"Saved message", true, 1, Some(1234))
         .unwrap();
+    source.store.bonds = vec![
+        ("our_sec_1".into(), vec![1, 2, 3]),
+        ("peer_sec_1".into(), vec![4, 5, 6]),
+    ];
     let backup = call(&mut source, "POST", "backup", &[], ADMIN, false);
     assert_eq!(
         call(&mut source, "POST", "restore/replacement", &backup.body, ADMIN, false).status,
@@ -294,24 +339,29 @@ fn replacement_restores_settings_and_content_under_the_new_identity() {
         200
     );
     let before = dest.store.bytes.clone();
+    // The ordinary restore insists on the same relay.
     assert_eq!(
         call(&mut dest, "POST", "restore", &backup.body, TEMP_ADMIN, false).status,
         409
     );
     let mut tampered: Value = serde_json::from_slice(&backup.body).unwrap();
     tampered["state"]["settings"]["hostname"] = json!("tampered");
-    assert_eq!(
-        call(
-            &mut dest,
-            "POST",
-            "restore/replacement",
-            tampered.to_string().as_bytes(),
-            TEMP_ADMIN,
-            false
-        )
-        .status,
-        409
-    );
+    let mut bad_bonds: Value = serde_json::from_slice(&backup.body).unwrap();
+    bad_bonds["bonds"]["entries"][0]["data"] = json!("0102");
+    for bad in [tampered, bad_bonds] {
+        assert_eq!(
+            call(
+                &mut dest,
+                "POST",
+                "restore/replacement",
+                bad.to_string().as_bytes(),
+                TEMP_ADMIN,
+                false
+            )
+            .status,
+            409
+        );
+    }
     dest.store.fail = true;
     assert_eq!(
         call(
@@ -326,6 +376,7 @@ fn replacement_restores_settings_and_content_under_the_new_identity() {
         500
     );
     assert_eq!(dest.store.bytes, before);
+    assert!(dest.store.identity.is_none());
     dest.store.fail = false;
     let restored = call(
         &mut dest,
@@ -337,19 +388,20 @@ fn replacement_restores_settings_and_content_under_the_new_identity() {
     );
     assert_eq!(restored.status, 200);
     assert_eq!(restored.action, Action::Restart);
+    assert_eq!(dest.store.identity, Some(ID));
+    assert_eq!(dest.store.staged_bonds.as_ref(), Some(&source.store.bonds));
 
-    let mut reopened = Relay::open(DESTINATION, Memory::default(), Some(&dest.store.bytes)).unwrap();
-    assert_eq!(reopened.state.device, DESTINATION.to_string());
+    // From its next start the replacement runs as the original, with everything the original had.
+    let mut reopened = Relay::open(ID, Memory::default(), Some(&dest.store.bytes)).unwrap();
+    assert_eq!(reopened.state.device, ID.to_string());
     assert_eq!(reopened.state.settings.profiles[0].password, "wifi-secret");
     assert_eq!(reopened.state.settings.ntp, "ntp.example.test");
     assert_eq!(shown(&reopened), "Saved message");
     assert_eq!(reopened.state.revision, source.state.revision);
     assert_eq!(reopened.state.issued_at, source.state.issued_at);
-    assert_eq!(reopened.state.settings.private_key, "replacement-key");
-    assert!(reopened.state.sources.is_empty());
-    assert!(reopened.state.settings.mqtt.uri.is_empty());
-    assert!(reopened.state.settings.mqtt.username.is_empty());
-    assert!(reopened.state.settings.mqtt.password.is_empty());
+    assert_eq!(reopened.state.settings.private_key, "dummy-secret");
+    assert_eq!(reopened.state.sources, source.state.sources);
+    assert!(reopened.state.settings.mqtt == source.state.settings.mqtt);
     assert_eq!(
         call(&mut reopened, "GET", "settings", &[], TEMP_ADMIN, false).status,
         403
@@ -488,6 +540,7 @@ mod display_link {
     use hopaganda_proto::link::{
         self, Features, Hello, Reject, Request as LinkRequest, Response as LinkResponse, Start, Status,
     };
+    use hopaganda_proto::settings::{DisplaySettings, Field as SettingsField};
 
     const DISPLAY: DeviceId = DeviceId([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]);
     const PEER: Address = Address {
@@ -519,6 +572,8 @@ mod display_link {
             relay_rssi_dbm: Some(-64),
             stored: None,
             applied: None,
+            settings: None,
+            address: None,
         }))
         .unwrap()
     }
@@ -543,6 +598,7 @@ mod display_link {
             status,
             utc_ms: Some(5_000_000),
             utc_offset_min: None,
+            settings: None,
         }
     }
 
@@ -634,6 +690,210 @@ mod display_link {
         // A malformed zone is refused and the saved one kept.
         assert_eq!(config(&mut r, json!({"time_zone":"Europe/Helsinki"})).status, 422);
         assert_eq!(local(&mut r, 53), Some(330));
+    }
+
+    /// A greeting from a display that takes relay settings, holding `held` with `local` fields of its own.
+    fn settings_hello(held: Option<[u8; 32]>, local: u32) -> Vec<u8> {
+        let request = hello(DISPLAY, "1.1.0");
+        let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+            unreachable!()
+        };
+        greeting.features = Features(greeting.features.0 | Features::SETTINGS);
+        greeting.settings = Some(link::SettingsState {
+            fingerprint: held,
+            local,
+        });
+        link::encode_request(&LinkRequest::Hello(greeting)).unwrap()
+    }
+
+    fn offer(r: &mut Relay<Memory>, held: Option<[u8; 32]>, local: u32, uptime: u64) -> Option<link::SettingsOffer> {
+        match exchange(r, PEER, &settings_hello(held, local), uptime).0 {
+            LinkResponse::Welcome { settings, .. } => settings,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn record(r: &mut Relay<Memory>) -> DisplaySettings {
+        match request(r, LinkRequest::Settings) {
+            LinkResponse::Settings(bytes) => DisplaySettings::decode(bytes).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn listed(r: &mut Relay<Memory>) -> Value {
+        let list: Value = serde_json::from_slice(&call(r, "GET", "displays", &[], ADMIN, false).body).unwrap();
+        list["displays"][0].clone()
+    }
+
+    #[test]
+    fn displays_inherit_the_relay_defaults_with_their_name() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        // Displays that do not announce settings get none and cannot ask.
+        assert_eq!(
+            welcome(Status::Known),
+            exchange(&mut r, PEER, &hello(DISPLAY, "1.0.0"), 50).0
+        );
+        assert_eq!(
+            request(&mut r, LinkRequest::Settings),
+            LinkResponse::Rejected(Reject::Unsupported)
+        );
+        assert!(listed(&mut r)["settings"].is_null());
+
+        // A relay with nothing saved offers the firmware defaults.
+        let first = offer(&mut r, None, 0, 51).unwrap();
+        assert!(!first.reset_local);
+        assert_eq!(record(&mut r), DisplaySettings::defaults());
+        assert_eq!(listed(&mut r)["settings"]["current"], false);
+        assert_eq!(offer(&mut r, Some(first.fingerprint), 0x1001, 52), Some(first));
+        let state = listed(&mut r);
+        assert_eq!(state["settings"]["current"], true);
+        assert_eq!(state["settings"]["local"], json!(["profiles", "sounds"]));
+
+        // A name becomes the hostname, which changes the record.
+        let rename = |r: &mut Relay<Memory>, name: &str| {
+            let body = json!({"name": name}).to_string();
+            call(r, "PUT", &format!("displays/{DISPLAY}"), body.as_bytes(), ADMIN, false).status
+        };
+        assert_eq!(rename(&mut r, "lobby.sign"), 422);
+        assert_eq!(rename(&mut r, "lobby-sign"), 200);
+        assert_eq!(listed(&mut r)["name"], "lobby-sign");
+        let named = offer(&mut r, Some(first.fingerprint), 0, 53).unwrap();
+        assert_ne!(named.fingerprint, first.fingerprint);
+        assert_eq!(record(&mut r).hostname.as_deref(), Some("lobby-sign"));
+
+        // Defaults change field by field; Wi-Fi passwords and the token stay write-only.
+        let change = json!({"display":{"sounds":false,"profiles":[{"ssid":"Site","password":"site-secret"}],
+            "admin_token":"display-admin-token"}});
+        assert_eq!(config(&mut r, change).status, 200);
+        let settings = call(&mut r, "GET", "settings", &[], ADMIN, false);
+        let text = str::from_utf8(&settings.body).unwrap();
+        assert!(!text.contains("site-secret") && !text.contains("display-admin-token"));
+        let shown: Value = serde_json::from_slice(&settings.body).unwrap();
+        assert_eq!(shown["display"]["admin_token"], true);
+        assert_eq!(shown["display"]["sounds"], false);
+        let sent = record(&mut r);
+        assert_eq!(sent.sounds, Some(false));
+        assert_eq!(sent.checkin_battery_s, Some(1800));
+        assert!(sent.admin_token.unwrap().verify("display-admin-token"));
+        // Reordering keeps each password; a new network needs one; null withdraws the token.
+        let keep = json!({"display":{"profiles":[{"ssid":"Other","password":"other-secret"},{"ssid":"Site"}]}});
+        assert_eq!(config(&mut r, keep).status, 200);
+        assert_eq!(record(&mut r).profiles.unwrap()[1].password, "site-secret");
+        for bad in [
+            json!({"display":{"profiles":[{"ssid":"New"}]}}),
+            json!({"display":{"checkin_usb_s":5}}),
+            json!({"display":{"admin_token":"short"}}),
+            json!({"display":{"hostname":"everyone"}}),
+        ] {
+            assert_eq!(config(&mut r, bad.clone()).status, 422, "{bad}");
+        }
+        assert_eq!(config(&mut r, json!({"display":{"unknown":1}})).status, 400);
+        assert_eq!(config(&mut r, json!({"display":{"admin_token":null}})).status, 200);
+        assert_eq!(record(&mut r).admin_token, None);
+        // The defaults survive a restart.
+        let mut reopened = boot(Some(&r.store.bytes));
+        assert_eq!(reopened.state.settings.display.sounds, Some(false));
+        assert_eq!(call(&mut reopened, "GET", "settings", &[], ADMIN, false).status, 200);
+    }
+
+    #[test]
+    fn a_display_in_maintenance_links_to_its_page_until_it_leaves_or_goes_quiet() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let greet = |address: Option<[u8; 4]>, local: u32| {
+            let request = settings_hello(None, local);
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+                unreachable!()
+            };
+            greeting.start = Start::Maintenance;
+            greeting.address = address;
+            link::encode_request(&LinkRequest::Hello(greeting)).unwrap()
+        };
+        let page = |r: &mut Relay<Memory>, uptime: u64| r.displays_json(uptime)["displays"][0]["maintenance"].clone();
+        exchange(&mut r, PEER, &greet(Some([192, 0, 2, 17]), 0), 100);
+        assert_eq!(page(&mut r, 130), json!({"url": "http://192.0.2.17/", "ago_s": 30}));
+        // Charging is external power: two USB intervals of 60 s, the jitter of 120 s and a minute to spare.
+        assert!(!page(&mut r, 400).is_null());
+        assert!(page(&mut r, 401).is_null());
+        // Leaving maintenance, the display checks in without an address and the link goes at once.
+        exchange(&mut r, PEER, &greet(Some([192, 0, 2, 17]), 0), 500);
+        exchange(&mut r, PEER, &greet(None, 0), 510);
+        assert!(page(&mut r, 511).is_null());
+        // A display with its own check-in interval may wait up to a day.
+        exchange(
+            &mut r,
+            PEER,
+            &greet(Some([192, 0, 2, 17]), SettingsField::CheckinUsbS.bit()),
+            600,
+        );
+        assert!(!page(&mut r, 600 + 2 * 86_400).is_null());
+    }
+
+    #[test]
+    fn a_maintenance_request_goes_out_once_and_can_be_withdrawn() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let path = format!("displays/{DISPLAY}/maintenance");
+        // Displays that do not take settings cannot be told.
+        assert_eq!(call(&mut r, "POST", &path, &[], ADMIN, false).status, 422);
+        let held = offer(&mut r, None, 0, 50).unwrap().fingerprint;
+        assert_eq!(call(&mut r, "POST", &path, &[], ADMIN, false).status, 200);
+        assert_eq!(listed(&mut r)["maintenance_requested"], true);
+        assert_eq!(call(&mut r, "DELETE", &path, &[], ADMIN, false).status, 200);
+        assert_eq!(listed(&mut r)["maintenance_requested"], false);
+        assert!(!offer(&mut r, Some(held), 0, 51).unwrap().maintenance);
+        assert_eq!(call(&mut r, "POST", &path, &[], ADMIN, false).status, 200);
+        let told = offer(&mut r, Some(held), 0, 52).unwrap();
+        assert!(told.maintenance && !told.reset_local);
+        assert!(!offer(&mut r, Some(held), 0, 53).unwrap().maintenance);
+        assert_eq!(listed(&mut r)["maintenance_requested"], false);
+        // Only the administrator asks, and only for a known display.
+        assert_eq!(
+            call(&mut r, "POST", &path, &[], "wrong-token-wrong-token", false).status,
+            403
+        );
+        assert_eq!(
+            call(&mut r, "POST", "displays/001122334455/maintenance", &[], ADMIN, false).status,
+            404
+        );
+    }
+
+    #[test]
+    fn a_reset_request_goes_out_once() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let held = offer(&mut r, None, 0, 50).unwrap().fingerprint;
+        let reset = format!("displays/{DISPLAY}/reset-settings");
+        assert_eq!(call(&mut r, "POST", &reset, &[], ADMIN, false).status, 200);
+        assert_eq!(listed(&mut r)["settings"]["reset_pending"], true);
+        // It survives a restart until the display has been told.
+        let mut r = {
+            let mut reopened = boot(Some(&r.store.bytes));
+            reopened.load_displays(Some(&r.store.displays));
+            reopened
+        };
+        assert!(offer(&mut r, Some(held), 0x10, 51).unwrap().reset_local);
+        assert!(!offer(&mut r, Some(held), 0, 52).unwrap().reset_local);
+        assert_eq!(listed(&mut r)["settings"]["reset_pending"], false);
+        // Every display at once, as the Settings tab asks after saving defaults.
+        assert_eq!(
+            call(&mut r, "POST", "displays/reset-settings", &[], ADMIN, false).status,
+            200
+        );
+        assert!(offer(&mut r, Some(held), 0, 53).unwrap().reset_local);
+        assert_eq!(
+            call(
+                &mut r,
+                "POST",
+                "displays/001122334455/reset-settings",
+                &[],
+                ADMIN,
+                false
+            )
+            .status,
+            404
+        );
     }
 
     #[test]
@@ -985,16 +1245,16 @@ mod display_link {
         );
         assert!(matches!(ask(&mut r, PEER, fetch(0), 110), LinkResponse::Chunk { .. }));
         assert_eq!(
-            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 139),
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 199),
             LinkResponse::Current
         );
-        // 30 s after its last fetch the first transfer has stalled: the second display gets its turn, and the first
+        // 90 s after its last fetch the first transfer has stalled: the second display gets its turn, and the first
         // cannot resume beside it.
         assert!(matches!(
-            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 140),
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 200),
             LinkResponse::Firmware(_)
         ));
-        assert_eq!(ask(&mut r, PEER, fetch(480), 141), LinkResponse::Rejected(Reject::Busy));
+        assert_eq!(ask(&mut r, PEER, fetch(480), 201), LinkResponse::Rejected(Reject::Busy));
         // Fetch again drops the held package at once: the transfer is cut, nothing is offered until the new one is in.
         assert_eq!(
             call(&mut r, "POST", "displays/firmware/fetch", b"", ADMIN, false).status,
@@ -1002,25 +1262,25 @@ mod display_link {
         );
         assert_eq!(r.display_firmware_held(), None);
         assert_eq!(
-            ask(&mut r, SECOND_PEER, fetch(480), 141),
+            ask(&mut r, SECOND_PEER, fetch(480), 201),
             LinkResponse::Rejected(Reject::Stale)
         );
-        assert_eq!(ask(&mut r, PEER, LinkRequest::Firmware, 141), LinkResponse::Current);
+        assert_eq!(ask(&mut r, PEER, LinkRequest::Firmware, 201), LinkResponse::Current);
         assert_eq!(r.display_firmware_wanted().as_deref(), Some(url));
-        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 141)
+        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 201)
             .unwrap();
         assert!(matches!(
-            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 141),
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 201),
             LinkResponse::Firmware(_)
         ));
         // The last chunk frees the slot at once.
         let mut offset = 0;
-        while let LinkResponse::Chunk { data, .. } = ask(&mut r, SECOND_PEER, fetch(offset), 142) {
+        while let LinkResponse::Chunk { data, .. } = ask(&mut r, SECOND_PEER, fetch(offset), 202) {
             offset += data.len() as u32;
         }
         assert!(offset > 0);
         assert!(matches!(
-            ask(&mut r, PEER, LinkRequest::Firmware, 143),
+            ask(&mut r, PEER, LinkRequest::Firmware, 203),
             LinkResponse::Firmware(_)
         ));
     }
@@ -1359,4 +1619,38 @@ fn status_reports_what_the_token_grants() {
     );
     assert_eq!(config(&mut r, json!({"content_enabled":false})).status, 200);
     assert_eq!(access(&mut r, EDIT, false), (json!(false), json!(false), json!(true)));
+}
+
+#[test]
+fn plain_tokens_from_older_records_work_until_settings_are_saved() {
+    let r = boot(None);
+    let record = String::from_utf8(r.record(&r.state).unwrap()).unwrap();
+    let (state, _) = record
+        .strip_prefix(r#"{"state":"#)
+        .and_then(|rest| rest.rsplit_once(r#","sha256":"#))
+        .unwrap();
+    // As firmware before token hashing wrote it.
+    let old = state.replace(
+        r#""admin_token":"","content_token":"""#,
+        &format!(r#""admin_token":"{ADMIN}","content_token":"{EDIT}""#),
+    );
+    assert_ne!(old, state);
+    let digest = Memory::default().digest(old.as_bytes()).unwrap();
+    let archive = format!(
+        r#"{{"state":{old},"sha256":{}}}"#,
+        serde_json::to_string(&digest).unwrap()
+    );
+    let mut r = Relay::open(ID, Memory::default(), Some(archive.as_bytes())).unwrap();
+    assert_eq!(call(&mut r, "GET", "settings", &[], ADMIN, false).status, 200);
+    assert_eq!(call(&mut r, "GET", "settings", &[], EDIT, false).status, 403);
+    assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+    // Content changes keep the record readable by that firmware.
+    assert!(str::from_utf8(&r.store.bytes).unwrap().contains(ADMIN));
+    assert_eq!(config(&mut r, json!({"oled_timeout":60})).status, 200);
+    let stored = str::from_utf8(&r.store.bytes).unwrap();
+    assert!(!stored.contains(ADMIN) && !stored.contains(EDIT));
+    assert_eq!(call(&mut r, "GET", "settings", &[], ADMIN, false).status, 200);
+    assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 200);
+    // The two tokens may not be the same, even with one of them already hashed.
+    assert_eq!(config(&mut r, json!({"content_token":ADMIN})).status, 422);
 }

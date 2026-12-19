@@ -5,7 +5,7 @@
 Wi-Fi and BLE firmware for the Seeed Wio-LR2021 Dev Kit. A relay accepts announcements, keeps them across power cycles, renders them and hands the pictures to sleeping BLE displays. It can operate independently or, later, join a centrally managed installation. Start with the [project introduction](https://github.com/sjm42/hopaganda).
 
 **1.0.0, running on one board with one display.** The Rust and ESP-IDF 6.1 application builds for ESP32-S3.
-With the espup `esp` toolchain and a sibling `hopaganda-proto` checkout, run `cargo build` here for
+With the espup `esp` toolchain and sibling `hopaganda-proto` and `hopaganda-render` checkouts, run `cargo build` here for
 the complete firmware or `cargo build --release` for the size-optimized image. Cargo sets up ESP-IDF
 on first use. See [prerequisites, flashing and tests](docs/bring-up.md). Capacity, range and multi-display tests remain open.
 Use a trusted development network. Administration and development OTA use HTTP.
@@ -14,7 +14,8 @@ Use a trusted development network. Administration and development OTA use HTTP.
 |---|---|
 | 0.1.0 | Wi-Fi setup, web editor, REST, optional MQTT, durable welcome/default text, OLED diagnostics, OTA |
 | 1.0.0 | Five templates with preview, E1002 passkey pairing, rendering and BLE delivery, time hand-over, signal reports, display firmware over BLE |
-| 1.2 or 2.0 | Politburo enrollment and application protection |
+| 1.2.0 checkout | Standalone display defaults and names, full backup with bonds, and replacement restore. See the [changelog](CHANGELOG.md). |
+| Managed pilot | One Politburo default per relay, per-sign delivery status and admin-only local fallback. [Implementation plan](https://github.com/sjm42/hopaganda-politburo/blob/master/docs/implementation-plan.md) |
 | Later | Private LoRa bridge |
 
 ## First demonstration

@@ -1,6 +1,6 @@
 # Relay firmware design
 
-## 0.1.0 implementation
+## Standalone implementation
 
 The [development build](../docs/bring-up.md) uses ESP-IDF 6.1 with separate board, Wi-Fi and ESP-MQTT
 tasks. Axum runs on its own Tokio current-thread runtime, following `esp32clock`'s Mio and eventfd
@@ -15,6 +15,15 @@ The two 6 MiB application slots share one 1,536 KiB relay NVS partition for vers
 System NVS holds the interrupted-reset marker and the NimBLE bonds of up to 64 displays in 128 KiB. Display
 associations are a second record, `displays`, in the relay partition with its own schema and digest. The first
 schema has no predecessor to migrate.
+
+A full backup carries the settings record, the association record and every blob in the `nimble_bond` namespace,
+each with its digest. Restore checks all of them, then stages the bonds as one blob, `bonds`, in the relay partition
+and writes the records; the next boot replaces the bond namespace from the staged blob before NimBLE starts, and
+then erases it. A replacement restore also stores the backed-up device ID as `identity` in the system `maintenance`
+namespace. At boot, before Wi-Fi or BT start, the relay sets that as its base MAC with `esp_base_mac_addr_set`, so
+its BLE public address and MQTT client ID are the original's and the bonds match. A factory reset erases it. Admin
+and content tokens are stored as salted PBKDF2-HMAC-SHA256 hashes; a record from older firmware keeps its plain
+tokens until settings are next saved, so a rollback can still read it.
 A compatible image can read the previous record without rewriting it. Unknown schemas remain read-only.
 The broker always requests a clean MQTT 3.1.1 session. Incoming RETAIN and the SHA-256 of the original
 payload per exact topic distinguish replay from live edits. The board test plan covers recovery and timing.
@@ -69,14 +78,19 @@ Proposed **budget**, not final offsets. Validate bootloader, alignment, OTA meta
 | Unassigned reserve | 2,304 |
 | Total | 16,384 |
 
-Embed fonts and optional branding in the later renderer-enabled application. They roll back with their renderer. Keep system settings and content in separate storage. Distinguish network, configuration, identity, associations and desired content records. Size storage using actual encoded records, spare pages, compaction, previous state and bond metadata. A 64 × 4,096-byte raw content budget alone uses 256 KiB. [NVS guidance](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/storage/nvs_flash.html) favours small records. Evaluate storage for larger bounded data separately.
+Embed fonts and optional branding in the renderer-enabled application. They roll back with their renderer. Keep system settings and content in separate storage. Distinguish network, configuration, identity, associations and desired content records. Size storage using actual encoded records, spare pages, compaction, previous state and bond metadata. A 64 × 4,096-byte raw content budget alone uses 256 KiB. [NVS guidance](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/storage/nvs_flash.html) favours small records. Evaluate storage for larger bounded data separately.
 
 Use explicit record schemas, integrity checks and recoverable updates. Migrate into a new record before switching the active version. A failed migration preserves the prior usable state. Preserve rollback-readable settings during trial boots. Avoid replacing unmodified content or configuration. Network maintenance must not remove enrollments. Keep a reset-in-progress marker outside the data being erased until all required domains are cleared. Production factory reset has no compiled credentials. Development defaults may return after reset.
 
-Development OTA initially fetches a compatible image from a local HTTP server on a trusted network. Later Politburo hosts images. Isolate the insecure development path from managed operation. Check target hardware and image integrity before activation. A checksum alone cannot authenticate a publisher. Allow equal and newer semantic versions. Refuse older ordinary OTA requests. Keep automatic rollback independent of version comparison.
+Development OTA initially fetches a compatible image from a local HTTP server on a trusted network. Managed image hosting is a later milestone. Isolate the insecure development path from managed operation. Check target hardware and image integrity before activation. A checksum alone cannot authenticate a publisher. Allow equal and newer semantic versions. Refuse older ordinary OTA requests. Keep automatic rollback independent of version comparison.
 
 Enable [ESP-IDF rollback](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/system/ota.html). Confirm the trial boot after storage, runtime progress, network management and recovery functionality pass local checks. Optional peripherals and remote services never gate validation. Test incompatible images, corrupt download, power loss, same-version reinstall, migration failure and a failed trial boot.
 
-## Later external signs
+## External signs and managed delivery
 
-Keep persistent directives, configuration, render identity, frame fingerprint and progress per sign. Allocate temporary rendering memory on demand. No rendered frame cache. Raise and test NimBLE bond storage for the intended capacity, independently of connection count. [NimBLE settings](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/kconfig-reference.html#config-bt-nimble-max-bonds) default to three bonds. Follow the [shared check-in contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/rendering.md).
+The standalone relay persists display associations and serves one compressed default frame from RAM. It tracks
+individual stored and applied states from BLE visits. The managed pilot reuses that default rendering path and local
+pairing. Store the last central directive and temporary admin fallback separately. Give BLE its own local frame
+revision, and report a central revision as applied only from a matching BLE report for a frame with that central
+origin. When Politburo confirms the current default on a fresh round trip, reselect it and clear the fallback.
+[Shared check-in contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/rendering.md) · [Politburo implementation plan](https://github.com/sjm42/hopaganda-politburo/blob/master/docs/implementation-plan.md)

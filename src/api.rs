@@ -32,20 +32,10 @@ pub struct Response {
 
 pub(crate) fn body_limit(method: &str, path: &str) -> usize {
     if method == "POST" && matches!(path, "/api/v1/restore" | "/api/v1/restore/replacement") {
-        MAX_ARCHIVE
+        MAX_BACKUP
     } else {
         16384
     }
-}
-
-fn matches_token(input: &str, expected: &str) -> bool {
-    !expected.is_empty()
-        && input.len() == expected.len()
-        && input
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0, |diff, (a, b)| diff | (a ^ b))
-            == 0
 }
 
 impl Error {
@@ -85,11 +75,10 @@ impl<S: Store> Relay<S> {
         if r.body.len() > body_limit(r.method, r.path) {
             return Err(Error::TooLarge);
         }
+        let (authenticated, content_token) = self.token_grants(r.token);
         let s = &self.state.settings;
-        let authenticated = matches_token(r.token, &s.admin_token);
-        let admin = authenticated || r.maintenance_ap && s.admin_token.is_empty();
-        let content_token = matches_token(r.token, &s.content_token);
-        let writer = admin || content_token || s.admin_token.is_empty() && s.content_token.is_empty();
+        let admin = authenticated || r.maintenance_ap && !s.admin_token.is_set();
+        let writer = admin || content_token || !s.admin_token.is_set() && !s.content_token.is_set();
         let content = matches!(
             path,
             "content" | "content/blank" | "content/size" | "content/frame" | "content/preview"
@@ -122,7 +111,7 @@ impl<S: Store> Relay<S> {
                 "firmware":VERSION,"device":self.id.to_string(),"wire":wire::VERSION,"uptime_s":r.uptime,
                 "time_known":r.utc.is_some(),"utc":r.utc,"revision":self.state.revision,"displays":self.display_count(),
                 "limit":wire::MAX_RECORD_BYTES,
-                "admin_required":!s.admin_token.is_empty(),"maintenance":r.maintenance_ap,"system":r.metrics,
+                "admin_required":s.admin_token.is_set(),"maintenance":r.maintenance_ap,"system":r.metrics,
                 // What the presented token grants, so the page can show real access and drop a rejected token.
                 "admin":admin,"editor":writer && s.content_enabled,"token_valid":authenticated || content_token
             }),
@@ -130,7 +119,7 @@ impl<S: Store> Relay<S> {
             ("GET", "settings") => s.sanitized()?,
             ("PUT", "settings") => {
                 guard_json(r.body, true)?;
-                let updated = s.patch(r.body)?;
+                let updated = s.patch(r.body, || self.store.salt())?;
                 let restart = s.profiles != updated.profiles || s.hostname != updated.hostname || s.ntp != updated.ntp;
                 let broker = s.mqtt != updated.mqtt;
                 let package_url = s.display_firmware_url != updated.display_firmware_url;
@@ -220,33 +209,11 @@ impl<S: Store> Relay<S> {
                 if path == "backup" {
                     return Ok(Response {
                         status,
-                        body: self.record(&self.state)?,
+                        body: self.backup()?,
                         action,
                     });
                 }
-                let restored = if path == "restore/replacement" {
-                    let mut replacement = self.verify_archive(r.body, None)?;
-                    if replacement.device == self.state.device {
-                        return Err(Error::Version);
-                    }
-                    replacement.device.clone_from(&self.state.device);
-                    replacement.sources.clear();
-                    replacement
-                        .settings
-                        .private_key
-                        .clone_from(&self.state.settings.private_key);
-                    // The replacement gets broker access provisioned for its own device ID.
-                    replacement.settings.mqtt.uri.clear();
-                    replacement.settings.mqtt.username.clear();
-                    replacement.settings.mqtt.password.clear();
-                    replacement
-                } else {
-                    self.verify(r.body)?
-                };
-                if !ota_allowed(&restored.firmware, VERSION) {
-                    return Err(Error::Version);
-                }
-                self.commit(restored)?;
+                self.restore(r.body, path == "restore/replacement")?;
                 action = Action::Restart;
                 json!({"ok":true,"restart":true})
             }

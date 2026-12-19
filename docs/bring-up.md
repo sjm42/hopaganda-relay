@@ -1,13 +1,13 @@
-# Relay 0.1.0 development build
+# Relay bring-up and development use
 
-This is a USB-powered Wio-LR2021 development image. BLE, external signs and radio transmission are outside this build.
+These instructions cover the USB-powered Wio-LR2021 relay and its BLE-connected signs. LoRa is deferred.
 Use an isolated test network, fictional content and disposable credentials. Administration is HTTP and the
 development updater accepts unsigned HTTP images. Keep the USB console private. Guest text and a complete
 backup can both contain secrets.
 
 ## Build and Linux checks
 
-Keep `hopaganda-proto` beside this checkout. On Linux, use the `esp` toolchain from espup, `ldproxy`,
+Keep `hopaganda-proto` and `hopaganda-render` beside this checkout. On Linux, use the `esp` toolchain from espup, `ldproxy`,
 Git and Python 3 with venv and pip. Use `espflash` for USB flashing, the serial console and OTA packaging.
 
 ```sh
@@ -95,13 +95,15 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 6. On trusted station Wi-Fi, unlock with the admin token and use **Maintenance → Download backup**.
    Include a dummy private key and store the backup privately. Check that a content token cannot download
    or restore it, and that a corrupted archive is rejected. Restore using the admin token on the same network
-   and confirm the relay restarts with the saved settings, content, keys and input history.
+   and confirm the relay restarts with the saved settings, content, keys, input history, displays and pairings:
+   its displays check in without enrolling again.
 
-   For a replacement, take the old relay offline before reusing its network settings. Join the new relay's
-   setup AP and set a temporary admin token. Unlock with it, select the archive in **Maintenance** and check
-   **Restore to replacement hardware**. After restart, reconnect at the address shown on the OLED and unlock
-   with the admin token from the archive. Confirm that the saved settings and content returned, the new relay's
-   ID stayed the same and MQTT is disabled. Configure broker access and publishers for the new device ID.
+   For a replacement, power the old relay off for good. Join the new relay's setup AP and set a temporary admin
+   token. Unlock with it, select the archive in **Maintenance** and check **Restore to replacement hardware**.
+   After restart the console logs `Running as relay <original ID>, replacing hardware <own ID>`. Reconnect at the
+   address shown on the OLED and unlock with the admin token from the archive. Confirm the original's ID on the
+   OLED and the page, MQTT connected under that ID, and each display checking in at its next wake without
+   enrolling again. A factory reset of the replacement must bring back its own ID.
 
    On a disposable unit, hold USER ten seconds, release, then press and release again within eight seconds to
    confirm reset. Waiting cancels. Rejoin the setup AP, set a temporary admin token and restore the original
@@ -128,13 +130,13 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 
 The Rust release build used `esp-idf-sys` 0.39.0, `esp-idf-svc` 0.54.2, `embuild` 0.33.7,
 ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.54.2 and Axum 0.8.9.
-The release image was 1,693,264 bytes in a 6,291,456-byte OTA slot (26.91%).
+The recorded release image was 1,693,264 bytes in a 6,291,456-byte OTA slot (26.91%).
 The five embedded web assets occupy 47,495 bytes as gzip.
 The bootloader was 21,232 bytes. The release ELF contained 83,787 bytes of IRAM vectors and text
 and 42,237 bytes of DRAM data and BSS. These are link-time section sizes. Runtime heap and stack
 margins need measurement on the board.
 
-The image checksum and validation hash passed esptool inspection. All 12 Linux tests passed, including
+The image checksum and validation hash passed esptool inspection. At that checkpoint 12 Linux tests passed, including
 the replacement restore and `hopg-cli` integration tests.
 
 ## Hardware evidence
@@ -157,3 +159,6 @@ after an HTTP OTA, then from USB flashes. Station Wi-Fi, NTP and the web interfa
 with an E1002, check-ins, content delivery and removal work, and the console prints one line per visit with both
 signal readings. Rendering revision 18 took 937 ms and left 116,132 of 196,608 render stack bytes unused, so about
 80 KiB is used. Templates, `[center]` and Preview drew as expected. A phone scanned the Wi-Fi QR code from the panel.
+
+On 2026-12-19 a relay 1.2 development build (about 3.2 MB of the 6 MiB slot) served two E1002 displays. One took a
+BLE firmware update while the other checked in and fetched content; neither transfer failed.
