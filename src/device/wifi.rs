@@ -93,7 +93,11 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                 if !s.oled.load(Relaxed) {
                     d.print_setup();
                 }
-                while profiles.is_empty() || (seconds() as u32).saturating_sub(d.last_activity.load(Relaxed)) < 900 {
+                // A configured relay leaves after 15 minutes without a page request, or when USER is held again.
+                while profiles.is_empty()
+                    || ((seconds() as u32).saturating_sub(d.last_activity.load(Relaxed)) < 900
+                        && !d.request_ap.swap(false, Relaxed))
+                {
                     wait(500);
                 }
                 s.recovery.store(false, Relaxed);

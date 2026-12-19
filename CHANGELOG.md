@@ -5,6 +5,8 @@
 - Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
 - USER button: read it as active high, as wired on the board. It was inverted: any short press asked **FACTORY RESET?**,
   and a second press while the question showed confirmed it. The three-second recovery AP hold never worked.
+- Recovery AP: hold USER three seconds again to leave it and rejoin Wi-Fi. The OLED says so. It still ends by itself
+  after 15 minutes without a page request.
 
 ## 1.2.2 (2026-12-19)
 

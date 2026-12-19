@@ -262,8 +262,14 @@ impl Screen {
             } else {
                 "Setup Wi-Fi"
             };
+            // A configured relay can leave the recovery AP; a virgin board stays until it has a network.
+            let leave = if !d.restricted && d.with(|r| !r.state.settings.profiles.is_empty()) {
+                "\n\nHold USER 3s\nto leave"
+            } else {
+                ""
+            };
             match s.ap.get() {
-                Some((name, pass)) if recovery => format!("{heading}\n{name}\n{pass}\nhttp://10.42.42.1"),
+                Some((name, pass)) if recovery => format!("{heading}\n{name}\n{pass}\nhttp://10.42.42.1{leave}"),
                 _ => heading.into(),
             }
         } else if let Some(code) = d.with(|r| r.enrolling(seconds())) {
