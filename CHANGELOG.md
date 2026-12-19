@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Displays' power state from the reordered `Hello`: the visit line reads `battery 3.98 V charging`, the display list
+  in the API carries `power` and the Displays tab shows it. Needs displays from the same change.
+- The web page shows only what the current access can use: without a token just the overview cards, with a
+  content token or open content also the Content tab, and everything else only to an administrator. Locking away the
+  open tab returns to Overview.
+- *Fetch again* drops the held display firmware package before downloading, as a URL change already did, so PSRAM
+  never holds two packages. Transfers in progress are cut at their next chunk.
+- The console line for each display visit shows the battery voltage the display reported, as on the web page:
+  `…, -60/-65 dBm good, battery 3.98 V: checked in, …`.
+- A display turned away from firmware shows `firmware waits for another display` in its console visit line. A
+  display resuming a transfer after a dropped link shows `resumed firmware … at … bytes`, with progress and rate for
+  its part.
+- Display firmware goes to one display at a time. Two transfers side by side crashed the BLE controller in ROM
+  (`BLE assert rwble.c 513`, then the interrupt watchdog). Another display asking meanwhile is told nothing is on
+  offer and asks again at its next check-in; a transfer stalled for 30 s loses its turn and is refused (`Busy`) if
+  it resumes beside a newer one.
+- A time zone setting (`time_zone`, a POSIX TZ rule, with common cities offered on the settings page). Displays
+  that announce local time get its current UTC offset in `Welcome`, daylight saving included. The relay evaluates
+  the rule itself and refuses a malformed one.
+- The OLED font moved to `hopaganda_render::bitmap`, shared with the displays' status line.
 - The relay starts without a computer on its USB port, as from a charger. ESP-IDF's USB console fails every write
   while no host reads it, and Rust's `println!` panics on a failed write, so the first log line restarted the relay
   in a loop. The console macros and the `log` output now ignore write failures.

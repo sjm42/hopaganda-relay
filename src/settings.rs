@@ -64,6 +64,11 @@ pub struct Settings {
     /// only while on, so the record stays readable by relay firmware from before this field.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub display_firmware_force: bool,
+    /// The local time zone as a POSIX TZ string, such as `EET-2EEST,M3.5.0/3,M10.5.0/4`. Displays receive its
+    /// current UTC offset at check-in, for their status line and daily refresh. Empty for UTC. Stored only when set,
+    /// so the record stays readable by relay firmware from before this field.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub time_zone: String,
 }
 
 impl Default for Settings {
@@ -82,6 +87,7 @@ impl Default for Settings {
             display_firmware_url: String::new(),
             display_firmware_offer: false,
             display_firmware_force: false,
+            time_zone: String::new(),
         }
     }
 }
@@ -167,6 +173,7 @@ impl Settings {
                 .iter()
                 .any(|t| !t.is_empty() && (!(16..=128).contains(&t.len()) || !t.bytes().all(|b| b.is_ascii_graphic())))
             || (!self.content_token.is_empty() && self.content_token == self.admin_token)
+            || (!self.time_zone.is_empty() && crate::timezone::Zone::parse(&self.time_zone).is_none())
         {
             return Err(Error::Settings);
         }

@@ -72,8 +72,9 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    did not initialize, use the private native USB console. Join the AP and open `http://10.42.42.1/`.
    The AP stays up until provisioned.
 3. Save an admin token before enabling an infrastructure connection. Unlock, force-reload the page
-   in the same tab, and confirm the token still works. Use Lock and verify the settings require
-   unlocking again. Verify Identify and Test screen,
+   in the same tab, and confirm the token still works. Use Lock and verify the page then shows only the overview
+   cards, plus Content while content is open or a content token is entered; Displays, Settings, Maintenance, events,
+   Identify, Test screen and the welcome text appear only for an administrator. Verify Identify and Test screen,
    including the corners, checkerboard offset and active-low LED. Configure a welcome message and a default.
    Test `Hi`, `Å`, a repeated submission, an explicit blank and removal. Check the LED flash on a new default, a
    short USER press waking the OLED, the idle timeout and a power cycle. A repeated submission must keep its revision

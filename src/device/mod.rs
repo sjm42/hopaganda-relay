@@ -2,7 +2,6 @@
 //! ESP32-S3 services. Each task owns its driver, with short, serialized access to relay state.
 mod ble;
 mod board;
-mod font;
 mod http;
 mod mqtt;
 mod ota;

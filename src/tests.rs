@@ -508,16 +508,17 @@ mod display_link {
             display,
             model: "E1002",
             firmware,
+            build,
             width: 800,
             height: 480,
             format: 3,
             features: Features(Features::BATTERY | Features::BUTTONS),
+            start: Start::Button,
+            battery_mv: Some(3900),
+            power: Some(link::Power::Charging),
+            relay_rssi_dbm: Some(-64),
             stored: None,
             applied: None,
-            battery_mv: Some(3900),
-            start: Start::Button,
-            relay_rssi_dbm: Some(-64),
-            build,
         }))
         .unwrap()
     }
@@ -541,10 +542,15 @@ mod display_link {
             relay: ID,
             status,
             utc_ms: Some(5_000_000),
+            utc_offset_min: None,
         }
     }
 
     fn enroll(r: &mut Relay<Memory>, peer: Address) {
+        enroll_display(r, peer, DISPLAY);
+    }
+
+    fn enroll_display(r: &mut Relay<Memory>, peer: Address, display: DeviceId) {
         assert_eq!(
             call(r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false).status,
             202
@@ -553,7 +559,7 @@ mod display_link {
         assert!(r.ble_peer_allowed(peer, 43));
         r.ble_paired(peer, true, 44);
         assert_eq!(
-            exchange(r, peer, &hello(DISPLAY, "0.1.0"), 45),
+            exchange(r, peer, &hello(display, "0.1.0"), 45),
             (welcome(Status::Enrolled), LinkOutcome::Continue)
         );
     }
@@ -584,6 +590,7 @@ mod display_link {
         assert_eq!(list["displays"][0]["id"], "0a1b2c3d4e5f");
         assert_eq!(list["displays"][0]["address"], "0a:1b:2c:3d:4e:61");
         assert_eq!(list["displays"][0]["seen"]["battery_mv"], 3900);
+        assert_eq!(list["displays"][0]["seen"]["power"], "charging");
         assert_eq!(list["displays"][0]["seen"]["start"], "button");
         assert_eq!(list["displays"][0]["seen"]["rssi_dbm"], -60);
         assert_eq!(list["displays"][0]["seen"]["relay_rssi_dbm"], -64);
@@ -598,6 +605,35 @@ mod display_link {
         );
         // A firmware change refreshes the stored capabilities.
         assert_ne!(rebooted.store.displays, r.store.displays);
+    }
+
+    #[test]
+    fn local_time_displays_get_the_relay_offset() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let local = |r: &mut Relay<Memory>, uptime| {
+            let request = hello(DISPLAY, "1.0.0");
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+                unreachable!()
+            };
+            greeting.features = Features(greeting.features.0 | Features::LOCAL_TIME);
+            let request = link::encode_request(&LinkRequest::Hello(greeting)).unwrap();
+            match exchange(r, PEER, &request, uptime).0 {
+                LinkResponse::Welcome { utc_offset_min, .. } => utc_offset_min,
+                other => panic!("{other:?}"),
+            }
+        };
+        // Without a time zone the relay is on UTC. Displays without the feature never get an offset.
+        assert_eq!(local(&mut r, 50), Some(0));
+        assert_eq!(config(&mut r, json!({"time_zone":"IST-5:30"})).status, 200);
+        assert_eq!(local(&mut r, 51), Some(330));
+        assert_eq!(
+            exchange(&mut r, PEER, &hello(DISPLAY, "1.0.0"), 52).0,
+            welcome(Status::Known)
+        );
+        // A malformed zone is refused and the saved one kept.
+        assert_eq!(config(&mut r, json!({"time_zone":"Europe/Helsinki"})).status, 422);
+        assert_eq!(local(&mut r, 53), Some(330));
     }
 
     #[test]
@@ -879,11 +915,20 @@ mod display_link {
         assert_ne!(call(&mut r, "PUT", "settings", bad, ADMIN, false).status, 200);
     }
 
-    #[test]
-    fn forced_display_firmware_goes_by_build() {
+    /// A 0.2.1 package for a 70,000-byte image whose application descriptor carries build 32 × 5a. Pseudo-random
+    /// bytes after the descriptor keep the package many chunks long.
+    fn package_0_2_1() -> Vec<u8> {
         use hopaganda_proto::firmware::{BLOCK_BYTES, encode_header};
-        // A 70,000-byte image whose application descriptor carries build 32 × 5a.
-        let mut image = vec![0u8; 70_000];
+        let mut state = 0x2545_f491u32;
+        let mut image: Vec<u8> = (0..70_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        image[..208].fill(0);
         image[0] = 0xe9;
         image[32..36].copy_from_slice(&0xabcd_5432u32.to_le_bytes());
         image[176..208].fill(0x5a);
@@ -894,6 +939,95 @@ mod display_link {
         let lengths: Vec<u32> = blocks.iter().map(|b| b.len() as u32).collect();
         let mut package = encode_header("E1002", "hopaganda-display", "0.2.1", 70_000, &[9; 32], &lengths).unwrap();
         package.extend(blocks.concat());
+        package
+    }
+
+    #[test]
+    fn one_display_downloads_firmware_at_a_time() {
+        const SECOND: DeviceId = DeviceId([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x60]);
+        const SECOND_PEER: Address = Address {
+            bytes: [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x62],
+            random: false,
+        };
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        enroll_display(&mut r, SECOND_PEER, SECOND);
+        let url = "http://192.0.2.1/firmware-disp.hgfw";
+        let body = format!(r#"{{"display_firmware_url":"{url}","display_firmware_offer":true}}"#);
+        assert_eq!(
+            call(&mut r, "PUT", "settings", body.as_bytes(), ADMIN, false).status,
+            200
+        );
+        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 60)
+            .unwrap();
+        let ask = |r: &mut Relay<Memory>, peer, request: LinkRequest<'_>, uptime| {
+            exchange(r, peer, &link::encode_request(&request).unwrap(), uptime).0
+        };
+        let fetch = |offset| LinkRequest::FirmwareFetch {
+            digest: [7; 32],
+            offset,
+        };
+        for (peer, display) in [(PEER, DISPLAY), (SECOND_PEER, SECOND)] {
+            assert_eq!(
+                exchange(&mut r, peer, &built(display, "0.2.0", None), 100).0,
+                welcome(Status::Known)
+            );
+        }
+        // The first display takes the slot; the second is told nothing is on offer and asks again later.
+        assert!(matches!(
+            ask(&mut r, PEER, LinkRequest::Firmware, 100),
+            LinkResponse::Firmware(_)
+        ));
+        let waits = link::encode_request(&LinkRequest::Firmware).unwrap();
+        assert_eq!(
+            exchange(&mut r, SECOND_PEER, &waits, 101),
+            (LinkResponse::Current, LinkOutcome::FirmwareWaits)
+        );
+        assert!(matches!(ask(&mut r, PEER, fetch(0), 110), LinkResponse::Chunk { .. }));
+        assert_eq!(
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 139),
+            LinkResponse::Current
+        );
+        // 30 s after its last fetch the first transfer has stalled: the second display gets its turn, and the first
+        // cannot resume beside it.
+        assert!(matches!(
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 140),
+            LinkResponse::Firmware(_)
+        ));
+        assert_eq!(ask(&mut r, PEER, fetch(480), 141), LinkResponse::Rejected(Reject::Busy));
+        // Fetch again drops the held package at once: the transfer is cut, nothing is offered until the new one is in.
+        assert_eq!(
+            call(&mut r, "POST", "displays/firmware/fetch", b"", ADMIN, false).status,
+            202
+        );
+        assert_eq!(r.display_firmware_held(), None);
+        assert_eq!(
+            ask(&mut r, SECOND_PEER, fetch(480), 141),
+            LinkResponse::Rejected(Reject::Stale)
+        );
+        assert_eq!(ask(&mut r, PEER, LinkRequest::Firmware, 141), LinkResponse::Current);
+        assert_eq!(r.display_firmware_wanted().as_deref(), Some(url));
+        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 141)
+            .unwrap();
+        assert!(matches!(
+            ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 141),
+            LinkResponse::Firmware(_)
+        ));
+        // The last chunk frees the slot at once.
+        let mut offset = 0;
+        while let LinkResponse::Chunk { data, .. } = ask(&mut r, SECOND_PEER, fetch(offset), 142) {
+            offset += data.len() as u32;
+        }
+        assert!(offset > 0);
+        assert!(matches!(
+            ask(&mut r, PEER, LinkRequest::Firmware, 143),
+            LinkResponse::Firmware(_)
+        ));
+    }
+
+    #[test]
+    fn forced_display_firmware_goes_by_build() {
+        let package = package_0_2_1();
         let mut r = admin();
         enroll(&mut r, PEER);
         let url = "http://192.0.2.1/firmware-disp.hgfw";

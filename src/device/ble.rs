@@ -51,6 +51,16 @@ struct Links {
     visits: BTreeMap<u16, Visit>,
 }
 
+/// A display's power state in console words.
+fn power_text(power: link::Power) -> &'static str {
+    match power {
+        link::Power::Battery => "on battery",
+        link::Power::Charging => "charging",
+        link::Power::Charged => "charged",
+        link::Power::External => "external power, not charging",
+    }
+}
+
 /// One display's visit, summarised on the console when the link closes.
 struct Visit {
     began: u64,
@@ -58,6 +68,10 @@ struct Visit {
     rssi: Option<i8>,
     /// The relay as the display hears it, from its greeting.
     heard: Option<i8>,
+    /// Battery voltage the display reported in its greeting.
+    battery_mv: Option<u16>,
+    /// Power source and charging state the display reported in its greeting.
+    power: Option<link::Power>,
     display: Option<String>,
     start: Option<&'static str>,
     events: Vec<String>,
@@ -72,6 +86,8 @@ struct Firmware {
     total: u32,
     /// Furthest byte sent.
     sent: u32,
+    /// Where this visit's part began: past zero when the display resumes a transfer its last link dropped.
+    from: u32,
     chunks: u32,
     began: u64,
     /// Last progress line, in tenths of the package.
@@ -80,7 +96,7 @@ struct Firmware {
 
 impl Firmware {
     fn rate(&self) -> f32 {
-        self.sent as f32 / (millis() - self.began).max(1) as f32
+        self.sent.saturating_sub(self.from) as f32 / (millis() - self.began).max(1) as f32
     }
 }
 
@@ -91,6 +107,8 @@ impl Visit {
             peer,
             rssi: None,
             heard: None,
+            battery_mv: None,
+            power: None,
             display: None,
             start: None,
             events: Vec::new(),
@@ -99,8 +117,9 @@ impl Visit {
         }
     }
 
-    /// Record what one exchange meant. Both sides were already validated; anything undecodable is skipped.
-    fn note(&mut self, request: &[u8], response: &[u8]) {
+    /// Record what one exchange meant. Both sides were already validated; anything undecodable is skipped. `held`
+    /// names the relay's firmware package, for a transfer resumed without an offer in this visit.
+    fn note(&mut self, request: &[u8], response: &[u8], held: impl FnOnce() -> Option<(String, u32)>) {
         let (Ok(request), Ok(response)) = (link::decode_request(request), link::decode_response(response)) else {
             return;
         };
@@ -113,6 +132,8 @@ impl Visit {
                     .unwrap_or_default();
                 self.display = Some(format!("{} {} {}{build}", hello.display, hello.model, hello.firmware));
                 self.heard = hello.relay_rssi_dbm;
+                self.battery_mv = hello.battery_mv;
+                self.power = hello.power;
                 self.start = Some(match hello.start {
                     link::Start::PowerUp => "power-up",
                     link::Start::Reset => "reset",
@@ -152,12 +173,30 @@ impl Visit {
                     version: offer.version.into(),
                     total: offer.bytes,
                     sent: 0,
+                    from: 0,
                     chunks: 0,
                     began: millis(),
                     reported: 0,
                 });
             }
             (Q::FirmwareFetch { offset, .. }, A::Chunk { data, .. }) => {
+                if self.firmware.is_none()
+                    && let Some((version, total)) = held()
+                {
+                    self.events.push(format!(
+                        "resumed firmware {version} at {offset} of {total} bytes ({}%)",
+                        u64::from(offset) * 100 / u64::from(total.max(1))
+                    ));
+                    self.firmware = Some(Firmware {
+                        version,
+                        total,
+                        sent: offset,
+                        from: offset,
+                        chunks: 0,
+                        began: millis(),
+                        reported: (u64::from(offset) * 10 / u64::from(total.max(1))) as u32,
+                    });
+                }
                 let Some(firmware) = self.firmware.as_mut() else {
                     return;
                 };
@@ -185,7 +224,8 @@ impl Visit {
                 }
             }
             (Q::FirmwareFetch { .. }, A::Rejected(link::Reject::Stale)) => {
-                self.events.push("firmware transfer stale: package changed".into());
+                self.events
+                    .push("firmware transfer stale: package replaced or refetched".into());
             }
             (Q::Fetch { .. }, A::Rejected(link::Reject::Stale)) => {
                 self.fetch = None;
@@ -213,7 +253,7 @@ impl Visit {
                 format!(
                     "sent firmware {}: {} bytes in {} chunks, {:.1} s, {:.1} kB/s",
                     f.version,
-                    f.sent,
+                    f.sent - f.from.min(f.sent),
                     f.chunks,
                     (millis() - f.began) as f32 / 1000.0,
                     f.rate()
@@ -237,6 +277,12 @@ impl Visit {
             (Some(dbm), None) | (None, Some(dbm)) => format!(", {dbm} dBm {}", signal(dbm)),
             (None, None) => String::new(),
         };
+        let power = self.power.map(|p| format!(" {}", power_text(p))).unwrap_or_default();
+        let battery = match self.battery_mv {
+            Some(mv) => format!(", battery {:.2} V{power}", f32::from(mv) / 1000.0),
+            None if self.power.is_some() => format!(",{power}"),
+            None => String::new(),
+        };
         let events = if self.events.is_empty() {
             "connected only".into()
         } else {
@@ -252,7 +298,7 @@ impl Visit {
             },
         };
         format!(
-            "Display {who}{start}{signal}: {events}. {:.1} s, {closed}",
+            "Display {who}{start}{signal}{battery}: {events}. {:.1} s, {closed}",
             (millis() - self.began) as f32 / 1000.0
         )
     }
@@ -373,11 +419,17 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
         let peer = address(desc.id_address());
         let rssi = desc.get_rssi().ok();
         let request = args.recv_data().to_vec();
-        let (response, outcome) = d.with(|r| r.ble_exchange(peer, secure(desc), rssi, &request, seconds(), utc_ms()));
+        let (response, outcome, held) = d.with(|r| {
+            let (response, outcome) = r.ble_exchange(peer, secure(desc), rssi, &request, seconds(), utc_ms());
+            (response, outcome, r.display_firmware_held())
+        });
         with_links(|l| {
             if let Some(visit) = l.visits.get_mut(&handle) {
                 visit.rssi = rssi.or(visit.rssi);
-                visit.note(&request, &response);
+                visit.note(&request, &response, || held);
+                if outcome == LinkOutcome::FirmwareWaits {
+                    visit.events.push("firmware waits for another display".into());
+                }
             }
             l.responses.insert(handle, response);
             if let LinkOutcome::ForgetOnDisconnect(peer) = outcome {

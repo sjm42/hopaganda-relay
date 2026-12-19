@@ -27,10 +27,10 @@
 
     <nav class="tabs" aria-label="Relay sections">
       <button type="button" data-tab="overview" aria-current="true">Overview</button>
-      <button type="button" data-tab="content">Content</button>
-      <button type="button" data-tab="displays">Displays</button>
-      <button type="button" data-tab="settings">Settings</button>
-      <button type="button" data-tab="tools">Maintenance</button>
+      <button type="button" data-tab="content" data-access="content" hidden>Content</button>
+      <button type="button" data-tab="displays" data-access="admin" hidden>Displays</button>
+      <button type="button" data-tab="settings" data-access="admin" hidden>Settings</button>
+      <button type="button" data-tab="tools" data-access="admin" hidden>Maintenance</button>
     </nav>
 
     <main>
@@ -41,7 +41,7 @@
         <h1>Relay overview</h1>
         <div class="grid" id="cards"></div>
 
-        <article class="panel">
+        <article class="panel" data-access="admin" hidden>
           <h2>Local display</h2>
           <p>The OLED shows the relay's status, and the code while a display enrolls.</p>
           <div class="row">
@@ -50,9 +50,9 @@
           </div>
         </article>
 
-        <article class="panel">
+        <article class="panel" data-access="admin" hidden>
           <h2>Recent events</h2>
-          <pre id="events">Unlock to view recent activity.</pre>
+          <pre id="events"></pre>
         </article>
       </section>
 
@@ -142,7 +142,7 @@
           <canvas id="frame" width="800" height="480" hidden></canvas>
         </article>
 
-        <article class="panel">
+        <article class="panel" data-access="admin" hidden>
           <h2>Welcome fallback</h2>
           <p class="hint">Leave empty to show relay identification.</p>
           <label>
@@ -217,6 +217,34 @@
                 NTP server
                 <input id="ntp" placeholder="Default pool">
                 <small>Leave blank to use the public NTP pool. For offline use, enter a local server.</small>
+              </label>
+              <label>
+                Time zone
+                <input id="time_zone" list="zones" placeholder="UTC" maxlength="64" spellcheck="false">
+                <datalist id="zones">
+                  <option value="UTC0" label="UTC"></option>
+                  <option value="GMT0BST,M3.5.0/1,M10.5.0" label="Europe/London"></option>
+                  <option value="WET0WEST,M3.5.0/1,M10.5.0" label="Europe/Lisbon"></option>
+                  <option value="CET-1CEST,M3.5.0,M10.5.0/3" label="Europe/Paris, Berlin, Stockholm"></option>
+                  <option value="EET-2EEST,M3.5.0/3,M10.5.0/4" label="Europe/Helsinki, Tallinn, Athens"></option>
+                  <option value="&lt;+03&gt;-3" label="Europe/Istanbul"></option>
+                  <option value="MSK-3" label="Europe/Moscow"></option>
+                  <option value="&lt;+04&gt;-4" label="Asia/Dubai"></option>
+                  <option value="IST-5:30" label="Asia/Kolkata"></option>
+                  <option value="&lt;+08&gt;-8" label="Asia/Singapore"></option>
+                  <option value="CST-8" label="Asia/Shanghai"></option>
+                  <option value="JST-9" label="Asia/Tokyo"></option>
+                  <option value="AEST-10AEDT,M10.1.0,M4.1.0/3" label="Australia/Sydney"></option>
+                  <option value="NZST-12NZDT,M9.5.0,M4.1.0/3" label="Pacific/Auckland"></option>
+                  <option value="&lt;-03&gt;3" label="America/Sao_Paulo"></option>
+                  <option value="EST5EDT,M3.2.0,M11.1.0" label="America/New_York"></option>
+                  <option value="CST6CDT,M3.2.0,M11.1.0" label="America/Chicago"></option>
+                  <option value="MST7MDT,M3.2.0,M11.1.0" label="America/Denver"></option>
+                  <option value="PST8PDT,M3.2.0,M11.1.0" label="America/Los_Angeles"></option>
+                  <option value="AKST9AKDT,M3.2.0,M11.1.0" label="America/Anchorage"></option>
+                  <option value="HST10" label="Pacific/Honolulu"></option>
+                </datalist>
+                <small>A POSIX TZ rule; pick a city to fill it in. Displays show local times by it. Blank is UTC.</small>
               </label>
               <label>
                 OLED timeout in seconds

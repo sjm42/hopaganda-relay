@@ -50,6 +50,7 @@ where permitted. Use `private_key` for dummy development round trips only.
   "profiles": [{"ssid":"Example-Lab","password":"fictional-passphrase"}],
   "hostname": "example-relay",
   "ntp": "192.0.2.2",
+  "time_zone": "EET-2EEST,M3.5.0/3,M10.5.0/4",
   "content_enabled": true,
   "oled_timeout": 120,
   "welcome": "Welcome",
@@ -66,6 +67,9 @@ Only explicit `allow_plaintext: true` permits `mqtt://`. The broker worker resta
 Wi-Fi profile, hostname and time changes restart the device.
 An empty `ntp` uses the built-in public SNTP default once the relay has a station address.
 Set `ntp` to a local server for offline installations. A manually configured server takes precedence.
+`time_zone` is a POSIX TZ rule, up to 64 characters; a malformed one is refused. Displays that announce local time
+receive its current UTC offset at each check-in, for their status line and daily refresh. Empty means UTC. A change
+takes effect at the next check-in, without a restart.
 
 ## A first visit
 
@@ -169,7 +173,9 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
 - **Firmware.** `display_firmware_url` names an `HGFW` package from `./make_ota_image` in the display repository
   (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it into PSRAM once its network is up, again
   after each start, when the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten
-  minutes. It checks the header and project before keeping it. With `display_firmware_offer` true it offers the
+  minutes. It checks the header and project before keeping it. A URL change or a refetch drops the held package
+  first, so only one is ever in memory: transfers in progress are cut at their next chunk, and nothing is offered
+  until the new package is held. The relay does not poll the URL. With `display_firmware_offer` true it offers the
   package to displays of the package's model that run an older version; the display checks the same. With
   `display_firmware_force` also true (development, stored only while true) it offers the package to every display of
   the model that reports another build, whatever the versions. A build is the image's ELF SHA-256: the relay reads the
@@ -181,6 +187,8 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
 - **Signal.** `seen.rssi_dbm` is the display as the relay receives it; `seen.relay_rssi_dbm` is the relay as the display
   received it on the same link, reported in its greeting. Each is null when unknown. The console prints both with a
   plain reading of the weaker one after every visit.
+- **Power.** `seen.battery_mv` is the display's battery at rest and `seen.power` its charger's report: `battery`,
+  `charging`, `charged` or `external` (external power without charging), null when unknown.
 
 Example list:
 
@@ -188,7 +196,7 @@ Example list:
 {"enrollment":null,"locked":false,"limit":64,"rendered":{"revision":3,"bytes":5210,"fingerprint":"5e1a0c9b72d4"},
  "displays":[{"id":"0a1b2c3d4e5f","address":"0a:1b:2c:3d:4e:61","model":"E1002","firmware":"1.0.0","width":800,
  "height":480,"format":3,"battery":false,"buttons":true,"enrolled_at":1765000000,"removing":false,
- "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"start":"timer",
+ "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"power":null,"start":"timer",
  "stored":3,"applied":2,"transferred":3,"stored_current":true,"applied_current":false,
  "build":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"},
  "update":{"version":"1.0.1","done":655200,"total":1321363,"installed":false,"seconds":95,"ago_s":0,"running":"1.0.0",

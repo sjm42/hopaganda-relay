@@ -10,6 +10,7 @@ mod displays;
 #[cfg(target_os = "espidf")]
 pub use device::run;
 mod settings;
+mod timezone;
 
 use hopaganda_proto::{
     self as wire, Content, DeviceId, Message, Operation, Report, ReportResult, Target,

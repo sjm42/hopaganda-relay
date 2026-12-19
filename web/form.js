@@ -28,6 +28,8 @@ const profileFields = {
 const savedSecrets = new Set(["username", "password", "ca", "identity", "content_token", "admin_token"]);
 
 let token = loadToken();
+/** What the relay's last status said the presented token grants. */
+let access = { admin: false, content: false };
 let active = "overview";
 let first = true;
 let noticeTimer;
@@ -135,7 +137,7 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
-  const config = readFields(["hostname", "ntp", "oled_timeout", "content_enabled", "admin_token", "content_token"]);
+  const config = readFields(["hostname", "ntp", "time_zone", "oled_timeout", "content_enabled", "admin_token", "content_token"]);
   config.profiles = [0, 1, 2]
     .map((index) => readFields(Object.keys(profileFields), String(index)))
     .filter((profile) => profile.ssid);
@@ -345,7 +347,8 @@ async function loadContent() {
     templates[content.template.template_id]?.fill(content.template.values);
   }
   showTemplate();
-  el("welcome").value = await api("settings").then((settings) => settings.welcome).catch(() => "");
+  // The welcome text is a relay setting: only administrators read or change it.
+  el("welcome").value = access.admin ? await api("settings").then((settings) => settings.welcome).catch(() => "") : "";
   await measure();
 }
 
@@ -375,6 +378,14 @@ function ago(seconds) {
   if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
   return `${Math.round(seconds / 3600)} h ago`;
 }
+
+/** A display's power state, as the display list names it. */
+const POWER = {
+  battery: "on battery",
+  charging: "charging",
+  charged: "charged",
+  external: "external power, not charging",
+};
 
 /** Delivery of the relay's content to one display, as far as its check-ins have told. */
 function frameState(seen) {
@@ -432,7 +443,8 @@ function displayPanel(display) {
   title.textContent = `${display.id} · ${display.model}`;
   const seen = display.seen
     ? [`Checked in ${ago(display.seen.ago_s)} (${display.seen.start})`, signal(display.seen),
-      display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`]
+      [display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`,
+        POWER[display.seen.power]].filter(Boolean).join(", ")]
     : ["Not seen since the relay started"];
   const firmware = `firmware ${versionBuild(display.firmware, display.seen?.build)}`;
   facts.textContent = [`${display.width}×${display.height}`, firmware, ...seen].filter(Boolean).join(" · ");
@@ -563,6 +575,16 @@ function showSession(status) {
   el("token").hidden = unlocked;
   el("unlock").hidden = unlocked;
   el("lock").hidden = !unlocked;
+  // Content routes take either token while content editing is on; an administrator always reaches them.
+  access = { admin: Boolean(status.admin), content: Boolean(status.admin || status.editor) };
+  showAccess();
+}
+
+/** Show only the tabs and panels the current access can use. A tab that was just locked away returns to Overview. */
+function showAccess() {
+  for (const node of document.querySelectorAll("[data-access]")) node.hidden = !access[node.dataset.access];
+  const tab = document.querySelector(`[data-tab="${active}"]`);
+  if (tab?.hidden) show("overview").catch(() => {});
 }
 
 async function refresh() {

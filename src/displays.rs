@@ -9,7 +9,7 @@ use hopaganda_proto::{
         Response as LinkResponse,
     },
 };
-use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Rotation, Warning};
+use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Warning};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -72,6 +72,7 @@ struct Seen {
     /// The running image's ELF SHA-256, from displays that report it.
     build: Option<[u8; 32]>,
     battery_mv: Option<u16>,
+    power: Option<link::Power>,
     start: &'static str,
     stored: Option<FrameState>,
     applied: Option<FrameState>,
@@ -153,7 +154,7 @@ fn warning(warning: &Warning) -> String {
 /// Render default content for an E1002 in its native landscape orientation. Pure CPU work: run it without locks.
 /// Fails with a message for the page.
 pub fn render(input: &RenderInput, revision: u64) -> std::result::Result<Rendering, String> {
-    let profile = Profile::e1002(Rotation::Deg0);
+    let profile = Profile::e1002();
     let rendered = Document::with_operation(input, |document| {
         let document = document.unwrap_or(Document::Blank);
         hopaganda_render::render(&document, &profile, &Branding::built_in())
@@ -192,6 +193,16 @@ pub struct Package {
 /// The first four bytes of a build in hex: what consoles and pages show, as the ESP-IDF boot log prints it.
 pub fn short_build(build: &[u8; 32]) -> String {
     build[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A display's power state as the API names it.
+pub(crate) fn power_name(power: link::Power) -> &'static str {
+    match power {
+        link::Power::Battery => "battery",
+        link::Power::Charging => "charging",
+        link::Power::Charged => "charged",
+        link::Power::External => "external",
+    }
 }
 
 fn full_hex(bytes: &[u8]) -> String {
@@ -242,7 +253,15 @@ pub(crate) struct Displays {
     /// The page asked to fetch the package again although the URL is unchanged.
     refetch: bool,
     updates: BTreeMap<String, Update>,
+    /// The one display allowed a firmware transfer now, and the uptime of its last offer or fetch.
+    firmware_slot: Option<(String, u64)>,
+    /// The exchange being answered turned a display's firmware question away because another display holds the slot.
+    firmware_waited: bool,
 }
+
+/// A firmware transfer holds the slot this long after its last offer or fetch. Two at once crashed the BLE
+/// controller in ROM (`rwble.c` 513): each runs at the fastest connection interval beside the relay's Wi-Fi.
+const FIRMWARE_SLOT_S: u64 = 30;
 
 /// What the BLE layer should do after answering an exchange.
 #[derive(Debug, PartialEq, Eq)]
@@ -250,6 +269,8 @@ pub enum LinkOutcome {
     Continue,
     /// Delete this bond when the connection closes.
     ForgetOnDisconnect(Address),
+    /// Firmware is on offer for this display, but another display holds the transfer slot.
+    FirmwareWaits,
 }
 
 fn start_name(start: link::Start) -> &'static str {
@@ -429,7 +450,15 @@ impl<S: Store> Relay<S> {
                 let (response, outcome) = self.hello(address, rssi_dbm, hello, uptime, utc_ms);
                 (reply(response), outcome)
             }
-            Ok(other) => (self.transfer(address, other, uptime), LinkOutcome::Continue),
+            Ok(other) => {
+                let response = self.transfer(address, other, uptime);
+                let outcome = if std::mem::take(&mut self.displays.firmware_waited) {
+                    LinkOutcome::FirmwareWaits
+                } else {
+                    LinkOutcome::Continue
+                };
+                (response, outcome)
+            }
             Err(hopaganda_proto::Error::UnsupportedVersion) => (
                 reply(LinkResponse::Rejected(Reject::Unsupported)),
                 LinkOutcome::Continue,
@@ -594,17 +623,25 @@ impl<S: Store> Relay<S> {
                 self.event(uptime, "Display stored a frame");
                 reply(LinkResponse::Ack)
             }
-            LinkRequest::Firmware => match self.firmware_for(&association, &seen) {
-                Some((package, force)) => reply(LinkResponse::Firmware(FirmwareOffer {
-                    version: &package.version,
-                    bytes: package.bytes.len() as u32,
-                    digest: package.digest,
-                    // Displays that report no build cannot read the offer that carries one.
-                    build: package.build.filter(|_| seen.build.is_some()),
-                    force,
-                })),
-                None => reply(LinkResponse::Current),
-            },
+            LinkRequest::Firmware => {
+                if self.firmware_for(&association, &seen).is_some() && self.firmware_busy(&id, uptime) {
+                    // The display asks again at its next check-in.
+                    self.event(uptime, "Display firmware waits for another display's transfer");
+                    self.displays.firmware_waited = true;
+                    return reply(LinkResponse::Current);
+                }
+                match self.firmware_for(&association, &seen) {
+                    Some((package, force)) => reply(LinkResponse::Firmware(FirmwareOffer {
+                        version: &package.version,
+                        bytes: package.bytes.len() as u32,
+                        digest: package.digest,
+                        // Displays that report no build cannot read the offer that carries one.
+                        build: package.build.filter(|_| seen.build.is_some()),
+                        force,
+                    })),
+                    None => reply(LinkResponse::Current),
+                }
+            }
             LinkRequest::FirmwareFetch { digest, offset } => {
                 let Some((package, _)) = self
                     .firmware_for(&association, &seen)
@@ -618,6 +655,14 @@ impl<S: Store> Relay<S> {
                     return reply(LinkResponse::Rejected(Reject::Malformed));
                 }
                 let end = bytes.len().min(start + MAX_CHUNK_BYTES);
+                // A transfer that stalled past its slot while another display took it waits its turn.
+                if self.firmware_busy(&id, uptime) {
+                    return reply(LinkResponse::Rejected(Reject::Busy));
+                }
+                // The last chunk frees the slot; a transfer left unfinished frees it by timing out.
+                if end == bytes.len() {
+                    self.displays.firmware_slot = None;
+                }
                 let update = self.displays.updates.entry(id).or_insert_with(|| Update {
                     version: version.clone(),
                     build,
@@ -654,6 +699,18 @@ impl<S: Store> Relay<S> {
         }
     }
 
+    /// Whether another display holds the firmware transfer slot. Otherwise `id` takes it.
+    fn firmware_busy(&mut self, id: &str, uptime: u64) -> bool {
+        if let Some((holder, last)) = &self.displays.firmware_slot
+            && holder != id
+            && uptime.saturating_sub(*last) < FIRMWARE_SLOT_S
+        {
+            return true;
+        }
+        self.displays.firmware_slot = Some((id.to_string(), uptime));
+        false
+    }
+
     /// The package this display may take, and whether the offer is forced. Offering is switched on, the model matches
     /// and the package is newer than what the display runs. With force on, a display that reports its build also gets
     /// any package of another build. The display applies the same rules before it takes anything.
@@ -673,6 +730,12 @@ impl<S: Store> Relay<S> {
         // The same build is never offered, forced or not.
         let other = package.build.is_none() || package.build != seen.build;
         (newer && other).then_some((package, false))
+    }
+
+    /// Version and length of the held display firmware package, for console lines about a transfer.
+    pub fn display_firmware_held(&self) -> Option<(String, u32)> {
+        let package = self.displays.package.as_ref()?;
+        Some((package.version.clone(), package.bytes.len() as u32))
     }
 
     /// The page asked to fetch the package again: no retry delay applies.
@@ -743,9 +806,16 @@ impl<S: Store> Relay<S> {
 
     /// A new URL drops the held package and fetches at once; an empty one only drops it.
     pub(crate) fn display_firmware_url_changed(&mut self) {
+        self.drop_display_firmware();
+        self.displays.refetch = !self.state.settings.display_firmware_url.is_empty();
+    }
+
+    /// Forget the held package before fetching another, so PSRAM never holds two. Transfers of it are refused as
+    /// stale at their next chunk and free the slot for the new package.
+    fn drop_display_firmware(&mut self) {
         self.displays.package = None;
         self.displays.package_error = None;
-        self.displays.refetch = !self.state.settings.display_firmware_url.is_empty();
+        self.displays.firmware_slot = None;
     }
 
     pub fn display_firmware_failed(&mut self, message: String, uptime: u64) {
@@ -763,8 +833,18 @@ impl<S: Store> Relay<S> {
         utc_ms: Option<u64>,
     ) -> (LinkResponse<'static>, LinkOutcome) {
         let relay = self.id;
-        // Displays without network time take the relay's clock from the greeting answer.
-        let welcome = |status| LinkResponse::Welcome { relay, status, utc_ms };
+        // Displays without network time take the relay's clock from the greeting answer, and those that show local
+        // times its UTC offset. Without a time zone the relay is on UTC.
+        let utc_offset_min = utc_ms.filter(|_| hello.features.has(Features::LOCAL_TIME)).map(|ms| {
+            crate::timezone::Zone::parse(&self.state.settings.time_zone)
+                .map_or(0, |zone| zone.offset_min(i64::try_from(ms / 1000).unwrap_or(0)))
+        });
+        let welcome = |status| LinkResponse::Welcome {
+            relay,
+            status,
+            utc_ms,
+            utc_offset_min,
+        };
         let utc = utc_ms.map(|ms| ms / 1000);
         let id = hello.display.to_string();
         let paired_now = self.enrolling(uptime).is_some()
@@ -860,6 +940,7 @@ impl<S: Store> Relay<S> {
                 relay_rssi_dbm: hello.relay_rssi_dbm,
                 build: hello.build,
                 battery_mv: hello.battery_mv,
+                power: hello.power,
                 start: start_name(hello.start),
                 stored: hello.stored,
                 applied: hello.applied,
@@ -888,7 +969,7 @@ impl<S: Store> Relay<S> {
                         "ago_s":uptime.saturating_sub(s.uptime_s), "utc":s.utc, "rssi_dbm":s.rssi_dbm,
                         "build":s.build.as_ref().map(|b| full_hex(b)),
                         "relay_rssi_dbm":s.relay_rssi_dbm,
-                        "battery_mv":s.battery_mv, "start":s.start, "stored":revision(s.stored),
+                        "battery_mv":s.battery_mv, "power":s.power.map(power_name), "start":s.start, "stored":revision(s.stored),
                         "applied":revision(s.applied), "transferred":s.transferred,
                         "stored_current":holds(s.stored), "applied_current":holds(s.applied)
                     })),
@@ -944,8 +1025,8 @@ impl<S: Store> Relay<S> {
                 if self.state.settings.display_firmware_url.is_empty() {
                     return Err(Error::Settings);
                 }
+                self.drop_display_firmware();
                 self.displays.refetch = true;
-                self.displays.package_error = None;
                 Ok((202, json!({"ok":true})))
             }
             ("DELETE", "enroll") => {

@@ -308,7 +308,7 @@ fn draw(bus: &mut I2cDriver<'_>, text: &str, checker: bool) -> BusResult {
                 if ch == '\n' {
                     break;
                 }
-                line[x..x + 5].copy_from_slice(&font::glyph(ch));
+                line[x..x + 5].copy_from_slice(&hopaganda_render::bitmap::glyph(ch));
                 if x == 121 && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
