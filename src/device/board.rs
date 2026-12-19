@@ -132,7 +132,9 @@ impl Board {
     pub fn tick(&mut self, d: &Device, action: Option<Action>) -> bool {
         let now = millis();
         let screen = &mut self.state;
-        if screen.button(self.user.is_low(), now, d) {
+        // USER is active high: R92 pulls GPIO46 down and the switch connects it to 3V3 through R110 (schematic V1.0,
+        // sheet 9). BOOT on GPIO0 is the opposite.
+        if screen.button(self.user.is_high(), now, d) {
             return true;
         }
         if let Some(action) = action {

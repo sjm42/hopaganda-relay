@@ -105,6 +105,9 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    OLED and the page, MQTT connected under that ID, and each display checking in at its next wake without
    enrolling again. A factory reset of the replacement must bring back its own ID.
 
+   For a stolen relay, revoke the original managed device and commission a new identity with fresh credentials.
+   Pair the displays again. Use identity takeover for failed hardware that is still in custody.
+
    On a disposable unit, hold USER ten seconds, release, then press and release again within eight seconds to
    confirm reset. Waiting cancels. Rejoin the setup AP, set a temporary admin token and restore the original
    archive on that same board. Test interruptions during writes and reset. Unknown storage schemas enter
@@ -127,6 +130,10 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    A trial blocks mutations until validation. Neither the checksum nor the image hash authenticates the publisher.
 
 ## Build evidence
+
+The TLS 1.3-enabled ESP-IDF v6.1.1 release build produced a 3,190,736-byte image for the 6,291,456-byte OTA
+slot (50.72%). The generated SDK configuration enables TLS 1.2 and 1.3. TLS 1.3 negotiation with the
+MQTT broker and the HTTPS endpoint still needs a board check.
 
 The Rust release build used `esp-idf-sys` 0.39.0, `esp-idf-svc` 0.54.2, `embuild` 0.33.7,
 ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.54.2 and Axum 0.8.9.

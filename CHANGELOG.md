@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
+- USER button: read it as active high, as wired on the board. It was inverted: any short press asked **FACTORY RESET?**,
+  and a second press while the question showed confirmed it. The three-second recovery AP hold never worked.
+
 ## 1.2.2 (2026-12-19)
 
 - Guest Wi-Fi: the heading, label and scan instruction fields are no longer tinted or aligned as their colour and

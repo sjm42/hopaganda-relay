@@ -11,7 +11,7 @@ Target one USB-powered Seeed Wio-LR2021 Dev Kit without the Media HAT. The [boar
 | PCA9535 | `0x21`, interrupt GPIO3 | Start with safe output levels before enabling output directions. Preserve unrelated bits on every change. |
 | OLED | `0x3D`, 128 × 64 mono | P03 power, P05 reset on expander. Verify polarity, delays and column offset on hardware. |
 | User LED | Expander P06 | Active low. Share expander ownership with OLED controls. |
-| USER / BOOT | GPIO46 / GPIO0 | Strapping pins. Detect user actions after boot. Keep download mode accessible. |
+| USER / BOOT | GPIO46 / GPIO0 | Strapping pins. Detect user actions after boot. Keep download mode accessible. USER is active high: 10 kΩ pull-down (R92), switch to 3V3 through 1 kΩ (R110). BOOT is active low with a 10 kΩ pull-up (R59). Seeed schematic V1.0, sheets 7 and 9. |
 | LR2021 | Expander P13 reset, IRQ GPIO45 | Leave inactive in Wi-Fi firmware. No radio dependency or transmit path. |
 | Unused rails | P01 camera, P02 audio, P04 Grove | Keep disabled unless explicitly needed. |
 

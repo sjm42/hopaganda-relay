@@ -48,6 +48,16 @@ partition layout and reconnect behavior.
 
 Keep up to three prioritized profiles with independent Personal or Enterprise credentials and DHCP or fixed IPv4 address, prefix, gateway and DNS. Support a configurable hostname, default `hg-relay-` plus the last six hex digits of the device ID. Try preferred profiles with bounded association waits. Fall back on failure. Stay on a working backup until disconnect or reboot. Retry indefinitely while preserving button and local state handling.
 
+The current profile loop reacts to failure to join or obtain an IP address and to station disconnect. A healthy
+Wi-Fi link with an unreachable Politburo or broker does not by itself advance to the next profile. Infrastructure
+profiles are independent of guest Wi-Fi content.
+
+Keep that failover policy for managed operation. Retry HTTPS and MQTT independently. Treat an optional ping to
+the current gateway as diagnostic evidence only. A router may suppress Echo Replies, and some profiles have no
+IPv4 gateway. If a local Wi-Fi fault is reproducible and reassociation is ineffective, try a bounded Wi-Fi-only
+restart from the Wi-Fi task. Leave whole-relay restart to supervision of a stuck or failed service.
+[ICMP Echo handling](https://www.rfc-editor.org/rfc/rfc1812.html#section-4.3.3.6)
+
 Aim for automatic IPv6 alongside IPv4, including SLAAC, address selection, DNS, HTTP and MQTT. Test each family and IPv4 fallback. Check [ESP-IDF dual-stack resolver options](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-guides/lwip.html) and Rust wrappers before promising IPv6-only deployments. Do not gate every service on obtaining an IPv4 gateway. Recovery AP uses IPv4.
 
 Keep link, addresses, time sync, broker state and management reachability distinct. Start SNTP in the background once the
@@ -56,10 +66,49 @@ server replaces that default, including on offline networks with a local server.
 future work. Use UTC internally and monotonic time for live timeouts, buttons, reconnects and uptime. Never reboot
 solely because time is unavailable. See [trust and bootstrapping](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 
+### Managed TLS and PSRAM implementation spec
+
+1. Use ESP-IDF's mbedTLS through esp-tls for both managed connections: the existing ESP-MQTT client for MQTTS and
+   `esp_http_client` for device HTTPS. `CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y` is set alongside TLS 1.2. With no version
+   preference esp-tls offers both and negotiates TLS 1.3 with a TLS 1.3 server; ESP-MQTT 1.2.0 has no version setting.
+   Neither side logs the negotiated version; check it with a handshake capture on the server. Prove an MQTT connect,
+   subscribe and publish against the broker first, then a verified HTTPS request. A pure Rust TLS client is later
+   research and does not gate the pilot.
+2. Start SNTP when the station has a usable address. Record the first successful SDK sync of this boot and
+   require a plausible current UTC clock before opening managed MQTTS or HTTPS. Retry a failed SNTP startup
+   while connected. Keep local administration, cached policy, BLE and existing plaintext development paths
+   available while waiting. Surface a distinct waiting-for-time state and resume the pending operations when
+   time arrives. Verify proof of certificate key possession, the hostname and the validity dates during the
+   candidate handshake. Capture the first device HTTPS certificate in an mbedTLS verification callback through
+   the ESP-IDF bindings, show its full fingerprint and stage it as the pin. Require the exact staged certificate
+   on retries and after approval.
+   Verify MQTT with its separately provisioned trust. Test the actual broker certificate and chain against
+   the selected verifier. The existing standalone firmware download path can keep its own trust configuration.
+3. Put mbedTLS allocations in PSRAM with `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC` and shrink idle buffers with
+   `CONFIG_MBEDTLS_DYNAMIC_BUFFER`, then verify where the buffers land. Budget about 33 KiB per live connection
+   for the two record buffers, plus certificate parsing, TCP buffers and task stack. Keep network task stacks
+   in internal RAM.
+4. Expose clock readiness, current and low-water free internal heap and PSRAM, the largest free internal
+   block, and stack margin for the measured network tasks. Compare idle and peak load on the same board.
+   Test a cold boot with NTP blocked and restored, expired and wrong-host certificates, a changed HTTPS pin,
+   TLS 1.3 negotiation and repeated reconnects while a BLE firmware transfer and a bounded HTTPS transfer are
+   active. Two concurrent BLE firmware transfers have already crashed the BLE controller under Wi-Fi coexistence,
+   so treat a controller assert as a failure. Record
+   handshake outcomes, resets, allocation failures and OTA image size. Before the site pilot, verify that Wi-Fi and BLE keep
+   making progress and free internal memory recovers between repeated reconnects.
+
+The trial must verify both endpoints on the board before the pilot. Use the intended 20-year self-signed HTTPS
+leaf and the broker's actual trust configuration. If verification or memory headroom falls short, report the
+failure with the measurements.
+[ESP-TLS](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/protocols/esp_tls.html) · [ESP-IDF external RAM policy](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/external-ram.html#provide-external-ram-via-malloc)
+
 ## Setup, controls and status
 
 - A virgin board without profiles starts a protected setup AP indefinitely. Show `Hopaganda-` plus ID suffix, generated password and `10.42.42.1` on the OLED. A development build can seed local network defaults. Without OLED, provide an operator-accessible local provisioning fallback, such as a USB-only setup prompt. Never broadcast an open fallback AP.
-- A configured network outage does not start an AP. A deliberate recovery request enables a protected one-shot AP, timing out after 15 idle minutes. In managed mode allow network and time edits only. Corrupt configuration enters restricted recovery without silently overwriting records or bypassing managed restrictions.
+- A configured network outage does not start an AP. A deliberate recovery request enables a protected one-shot AP,
+  timing out after 15 idle minutes. In managed mode this enables emergency connectivity repair and local archive
+  restore. Authoring and managed settings remain central. Corrupt configuration enters restricted recovery without
+  silently overwriting records or bypassing managed restrictions.
 - Debounce USER. A short press wakes the OLED. Hold roughly 3 s and release for recovery. At 10 s arm reset instead. Release and press again to confirm, otherwise time out. Do not execute the shorter action while still held.
 - Status shows firmware, short ID, address, RSSI, broker state and display count as space permits. The OLED never shows content: the Content tab's frame preview does that. Return to status and sleep the panel after roughly two idle minutes unless configured always on. Button wakes it.
 - Suggested LED patterns are off at idle, brief pulse for content, slow blink connecting, double blink for setup, fast blink for reset pending. Identification shows the name and blinks for about 30 s.
@@ -89,8 +138,17 @@ Enable [ESP-IDF rollback](https://docs.espressif.com/projects/esp-idf/en/v6.1/es
 ## External signs and managed delivery
 
 The standalone relay persists display associations and serves one compressed default frame from RAM. It tracks
-individual stored and applied states from BLE visits. The managed pilot reuses that default rendering path and local
-pairing. Store the last central directive and temporary admin fallback separately. Give BLE its own local frame
-revision, and report a central revision as applied only from a matching BLE report for a frame with that central
-origin. When Politburo confirms the current default on a fresh round trip, reselect it and clear the fallback.
+individual stored and applied states from BLE visits. The managed pilot reuses that rendering path and physical
+pairing, with Politburo approving which signs receive content. Persist and serve the most recent usable central
+directive through a reboot or outage. Give BLE its own local frame revision, and report a central revision as applied
+only from a matching BLE report for a frame with that central origin. Enroll and upload full archives automatically
+over HTTPS. Relay backup restore remains a local admin operation. After restoration, reconcile with central state.
 [Shared check-in contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/rendering.md) · [Politburo implementation plan](https://github.com/sjm42/hopaganda-politburo/blob/master/docs/implementation-plan.md)
+
+The managed relay accepts an independent settings revision over MQTT, including its infrastructure Wi-Fi profiles
+and admin token hash. Stage a new profile set: keep the last working set and revert if the broker is unreachable
+within a bounded time. Report a local emergency repair as a network override. Displays inherit the relay's
+WPA-Personal profiles. Approved associations and display names arrive on `relay/R/displays`. On every MQTT connect
+republish all retained status records. Negotiate managed policy on BLE,
+enforce centrally owned fields and report the policy and settings fingerprint each sign confirmed. Use that
+confirmed policy for fleet status deadlines.
