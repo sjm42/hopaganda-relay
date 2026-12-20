@@ -1,46 +1,76 @@
 // SPDX-License-Identifier: MIT
-//! Sends the full backup to Politburo when the portable core says one is due: one upload at a time, on a thread that
-//! lives only for the request.
+//! Requests a managed relay makes on its own to Politburo's device listener, when the portable core says one is
+//! due: display pairings first, then the full backup. One at a time, on a thread that lives only for the request.
 use super::*;
+use crate::upload::Listener;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// In internal RAM: recording the acknowledgement writes to flash from this thread.
+/// In internal RAM: recording an answer can write to flash from this thread.
 const STACK: usize = 12288;
 
-/// Start an upload if one is due and none is running.
+enum Job {
+    Pairing(crate::upload::Pairing),
+    Backup(crate::upload::Upload),
+}
+
+/// Start a request if one is due and none is running.
 pub(super) fn check(d: &Arc<Device>) {
     // Certificates are checked against the clock.
     if RUNNING.load(Relaxed) || !d.status.connected.load(Relaxed) || utc().is_none() {
         return;
     }
-    let Some(upload) = d.with(|r| r.backup_due(seconds())) else {
+    let now = seconds();
+    let Some(job) = d.with(|r| {
+        r.pairing_due(now)
+            .map(Job::Pairing)
+            .or_else(|| r.backup_due(now).map(Job::Backup))
+    }) else {
         return;
     };
     RUNNING.store(true, Relaxed);
     let task = d.clone();
     let spawned = thread::Builder::new()
-        .name("backup".into())
+        .name("politburo".into())
         .stack_size(STACK)
         .spawn(move || {
-            let digest = upload.content_digest();
-            let outcome = https::call(&https::Call {
-                host: &upload.host,
-                port: upload.port,
-                method: "PUT",
-                path: "/device/v1/backup",
-                pin: Some(upload.pin),
-                secret: Some(&upload.token),
-                body: Some(&upload.bytes),
-                digest: Some(&digest),
-            });
-            let text = task.with(|r| r.backup_answer(&upload, outcome, seconds()));
+            let text = match &job {
+                Job::Pairing(p) => {
+                    let outcome = send(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
+                    let text = task.with(|r| r.pairing_answer(p, outcome, seconds()));
+                    let who = &p.request;
+                    let label = if who.name.is_empty() {
+                        who.display.to_string()
+                    } else {
+                        format!("{} ({})", who.name, who.display)
+                    };
+                    format!("Pairing: display {label} {text}")
+                }
+                Job::Backup(b) => {
+                    let digest = b.content_digest();
+                    let outcome = send(&b.to, "PUT", "/device/v1/backup", &b.bytes, Some(&digest));
+                    format!("Backup: {}", task.with(|r| r.backup_answer(b, outcome, seconds())))
+                }
+            };
             let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-            println!("Backup: {text}; stack {unused} of {STACK} unused");
+            println!("{text}; stack {unused} of {STACK} unused");
             RUNNING.store(false, Relaxed);
         });
     if spawned.is_err() {
-        eprintln!("Backup: no memory for the upload thread");
+        eprintln!("Politburo: no memory for the request thread");
         RUNNING.store(false, Relaxed);
     }
+}
+
+fn send(to: &Listener, method: &str, path: &str, body: &[u8], digest: Option<&str>) -> crate::managed::Outcome {
+    https::call(&https::Call {
+        host: &to.host,
+        port: to.port,
+        method,
+        path,
+        pin: Some(to.pin),
+        secret: Some(&to.token),
+        body: Some(body),
+        digest,
+    })
 }

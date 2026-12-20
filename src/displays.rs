@@ -1060,6 +1060,39 @@ impl<S: Store> Relay<S> {
         (!name.is_empty()).then(|| name.clone())
     }
 
+    /// Bound displays Politburo has not approved, as pairing requests. Displays being removed are left out.
+    pub(crate) fn pending_pairings(&self) -> Vec<hopaganda_proto::managed::PairingRequest> {
+        if !self.managed() {
+            return Vec::new();
+        }
+        self.displays
+            .list
+            .iter()
+            .filter(|d| !d.removing && self.approved_display(&d.id).is_none())
+            .filter_map(|d| {
+                Some(hopaganda_proto::managed::PairingRequest {
+                    display: d.id.parse().ok()?,
+                    model: d.model.clone(),
+                    firmware: d.firmware.clone(),
+                    build: None,
+                    name: d.name.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Politburo rejected a pairing: remove it at the display's next check-in, as the BLE Remove does.
+    pub(crate) fn reject_pairing(&mut self, id: &str, uptime: u64) -> Result<()> {
+        let Some(index) = self.displays.list.iter().position(|d| d.id == id && !d.removing) else {
+            return Ok(());
+        };
+        let mut list = self.displays.list.clone();
+        list[index].removing = true;
+        self.commit_displays(list)?;
+        self.event(uptime, "Display rejected in Politburo: removing it");
+        Ok(())
+    }
+
     /// Whether a display gets content and settings: every bound display while standalone, only centrally approved
     /// ones while managed.
     pub(crate) fn display_approved(&self, id: &str) -> bool {

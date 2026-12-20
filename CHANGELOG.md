@@ -13,6 +13,8 @@
 - Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
+- Managed relays submit displays awaiting approval to Politburo, again after each broker reconnect, and remove a
+  rejected one at its next check-in.
 - Managed relays send their full backup to Politburo after changes, settled for a minute, skipping an archive
   Politburo already holds. The Overview's Politburo data (`GET /managed`) shows whether it holds the current one.
 - Central settings use the shared protocol checks: the time-zone grammar, defaults completion and the BLE record

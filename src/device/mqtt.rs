@@ -344,7 +344,10 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 let managed = if b.managed { " (managed)" } else { "" };
                 println!("MQTT: connected to {} as {id}{managed}", b.uri);
                 if b.managed {
-                    d.with(|r| r.wifi_works(seconds()));
+                    d.with(|r| {
+                        r.wifi_works(seconds());
+                        r.resubmit_pairings();
+                    });
                 }
             }
             if b.managed {

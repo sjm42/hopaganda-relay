@@ -196,6 +196,12 @@ a restart: the acknowledged digest is kept in flash apart from the record. Failu
 jitter, longer when Politburo sends `Retry-After`. An archive Politburo refuses as invalid, too large or not this
 relay's is not sent again until it changes. The console logs each result, never the archive or the token.
 
+**Display pairings.** A managed relay submits each bound display Politburo has not approved to
+`POST /device/v1/displays/pending`, with its model, firmware and local name, before any backup upload. It submits a
+display again when that changes and every pending one after reconnecting to the broker. Approval arrives with the
+display list; a rejection marks the pairing for removal at the display's next check-in, as the Displays page's Remove
+does. Failures back off as backup uploads do.
+
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 
 ## Diagnostics

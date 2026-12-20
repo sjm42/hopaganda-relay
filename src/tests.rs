@@ -770,6 +770,64 @@ mod display_link {
     }
 
     #[test]
+    fn managed_relays_submit_displays_awaiting_approval() {
+        use crate::managed::Outcome;
+        let managed = || {
+            let mut r = admin();
+            enroll(&mut r, PEER);
+            let url = super::enrollment::URL.as_bytes();
+            assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+            super::enrollment::enroll(&mut r);
+            r
+        };
+        let answer = |status: u16, body: &str| Outcome::Answer {
+            cert: [7; 32],
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_s: None,
+        };
+        let mut r = managed();
+        let job = r.pairing_due(60).unwrap();
+        assert_eq!((job.request.display, job.to.port), (DISPLAY, 8443));
+        assert_eq!(job.request.model, listed(&mut r)["model"].as_str().unwrap());
+        let sent: hopaganda_proto::managed::PairingRequest = hopaganda_proto::managed::decode(&job.body).unwrap();
+        assert_eq!(sent, job.request);
+        // Failures back off; an answer holds until the broker reconnects.
+        let failed = Outcome::Unreachable {
+            cert: None,
+            reason: "timeout".into(),
+        };
+        assert_eq!(r.pairing_answer(&job, failed, 60), "timeout; trying again in 5 s");
+        assert!(r.pairing_due(64).is_none());
+        let job = r.pairing_due(65).unwrap();
+        let pending = r.pairing_answer(&job, answer(200, r#"{"state":"pending"}"#), 65);
+        assert_eq!(pending, "awaiting approval in Politburo");
+        assert!(r.pairing_due(66).is_none());
+        r.resubmit_pairings();
+        assert!(r.pairing_due(67).is_some());
+        // Approval comes with the display list; an approved display is not submitted.
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/{ID}/displays");
+        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 68, None)
+            .unwrap();
+        r.resubmit_pairings();
+        assert!(r.pairing_due(69).is_none());
+
+        // A rejection removes the pairing at the display's next check-in.
+        let mut r = managed();
+        let job = r.pairing_due(60).unwrap();
+        let rejected = r.pairing_answer(&job, answer(200, r#"{"state":"rejected"}"#), 60);
+        assert_eq!(rejected, "rejected in Politburo; removing it at its next check-in");
+        assert_eq!(listed(&mut r)["removing"], true);
+        r.resubmit_pairings();
+        assert!(r.pairing_due(61).is_none());
+        // Standalone relays submit nothing.
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        assert!(r.pairing_due(60).is_none());
+    }
+
+    #[test]
     fn managed_relays_serve_central_content_to_approved_displays_only() {
         use hopaganda_proto::managed::{Refusal, Refused};
         let mut r = admin();
@@ -2015,7 +2073,7 @@ mod enrollment {
         assert!(r.backup_due(60).is_none() && r.backup_due(119).is_none());
         let up = r.backup_due(120).unwrap();
         assert_eq!(
-            (up.host.as_str(), up.port, up.pin, up.token.as_str()),
+            (up.to.host.as_str(), up.to.port, up.to.pin, up.to.token.as_str()),
             ("device.example.net", 8443, CERT, TOKEN)
         );
         assert_eq!(up.digest, r.store.digest(&up.bytes).unwrap());
