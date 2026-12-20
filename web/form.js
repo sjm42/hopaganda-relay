@@ -707,6 +707,7 @@ async function refresh() {
 
   const metrics = {
     Network: status.maintenance ? "Setup AP" : system.wifi ? "Connected" : "Reconnecting",
+    Mode: status.mode ? status.mode[0].toUpperCase() + status.mode.slice(1) : "Standalone",
     Address: system.ip,
     MQTT: system.mqtt ? "Online" : "Offline",
     "Last revision": status.revision,
@@ -736,9 +737,54 @@ async function refresh() {
     if (status.maintenance && !status.admin_required) await show("settings");
   }
   if (status.admin) {
+    await loadManaged(status);
     const events = await api("events");
     el("events").textContent = events.reverse().map(([uptime, text]) => `${uptime}s  ${text}`).join("\n");
   }
+}
+
+const ENROLL_STEPS = {
+  requesting: "Contacting Politburo",
+  pending: "Waiting for approval. Compare this code with the one Politburo shows before approving.",
+  approved: "Approved. Collecting the credentials.",
+  testing: "Approved. Testing the broker connection.",
+  confirming: "Approved. Confirming with Politburo.",
+};
+
+/** The relay's standing with Politburo, its enrollment and the matching controls. */
+async function loadManaged(status) {
+  const managed = await api("managed");
+  const attempt = managed.enrollment;
+  const running = attempt && attempt.step !== "failed";
+  const state = {
+    standalone: "Standalone: managed locally.",
+    pending: "Enrolling with Politburo.",
+    managed: `Managed by Politburo at ${managed.url}.`,
+    revoked: "Revoked by Politburo. Local control stays locked until you decommission or enroll again.",
+    decommissioned: "Decommissioned: managed locally. Remove the relay in Politburo if it is still listed.",
+  };
+  el("managedState").textContent = state[managed.mode] || managed.mode;
+  el("managedCode").hidden = !running;
+  el("managedCode").textContent = running ? attempt.code : "";
+  const detail = [];
+  if (running) {
+    detail.push(ENROLL_STEPS[attempt.step] || attempt.step);
+    if (attempt.trouble) detail.push(`No answer yet, retrying: ${attempt.trouble}`);
+  } else if (attempt) {
+    detail.push(`The last enrollment ended: ${attempt.reason}.`);
+  }
+  const fingerprint = attempt?.fingerprint || managed.fingerprint;
+  if (fingerprint) detail.push(`Device certificate SHA-256 ${fingerprint}`);
+  if (running && attempt.expires_ms) {
+    detail.push(`Expires at ${new Date(attempt.expires_ms).toLocaleTimeString()}`);
+  }
+  el("managedDetail").textContent = detail.join(" · ");
+  const local = ["standalone", "decommissioned", "revoked"].includes(managed.mode);
+  el("managedEnroll").hidden = !local;
+  if (local && !el("managedUrl").value && attempt?.url) el("managedUrl").value = attempt.url;
+  el("managedCancel").hidden = !running;
+  el("managedDecommission").hidden = !["managed", "revoked"].includes(managed.mode);
+  el("managedConfirm").placeholder = `Type ${status.device} to confirm`;
 }
 
 async function downloadBackup() {
@@ -845,6 +891,21 @@ function bindControls() {
     await api("displays/firmware/fetch", "POST");
     notify("Fetching the package again");
     await loadDisplays();
+  });
+  el("managedEnroll").onsubmit = handle(async () => {
+    await api("managed/enroll", "POST", { url: el("managedUrl").value.trim() });
+    notify("Enrollment started");
+    await refresh();
+  });
+  el("managedCancel").onclick = handle(async () => {
+    await api("managed/cancel", "POST");
+    await refresh();
+  });
+  el("managedDecommission").onsubmit = handle(async () => {
+    await api("managed/decommission", "POST", { confirm: el("managedConfirm").value.trim() });
+    el("managedConfirm").value = "";
+    notify("Decommissioned");
+    await refresh();
   });
   el("backup").onclick = handle(downloadBackup);
   el("restore").onclick = handle(restoreBackup);

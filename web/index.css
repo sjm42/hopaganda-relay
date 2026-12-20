@@ -280,6 +280,12 @@ small {
   display: block;
 }
 
+.enroll-code {
+  font: bold 32px monospace;
+  letter-spacing: 4px;
+  margin: 4px 0;
+}
+
 .device-id {
   font: bold 12px monospace;
   letter-spacing: 1px;

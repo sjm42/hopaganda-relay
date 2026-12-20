@@ -1863,6 +1863,11 @@ mod enrollment {
         assert_eq!(r.mode(), Mode::Decommissioned);
         assert!(r.managed_broker().is_none());
         assert!(!String::from_utf8_lossy(&r.store.bytes).contains(TOKEN));
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(
+            (&page["mode"], &page["fingerprint"]),
+            (&json!("decommissioned"), &Value::Null)
+        );
         assert_eq!(call(&mut r, "PUT", "content", B, ADMIN, false).status, 200);
     }
 
@@ -1906,6 +1911,34 @@ mod enrollment {
             (Some(-61), Some(48_100), 0)
         );
         assert_eq!(status.firmware, crate::VERSION);
+    }
+
+    #[test]
+    fn the_oled_shows_the_code_and_progress() {
+        let fits = |s: &str| s.lines().count() <= 8 && s.lines().all(|l| l.chars().count() <= 20);
+        let mut r = started();
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        let code = page["enrollment"]["code"].as_str().unwrap().to_string();
+        let screen = r.enrollment_screen("334455", 42).unwrap();
+        assert!(fits(&screen) && screen.contains(&format!("Code {code}")), "{screen}");
+        r.enrollment_next(42).unwrap();
+        r.enrollment_outcome(answer(202, r#"{"state":"pending"}"#), 43);
+        let screen = r.enrollment_screen("334455", 43).unwrap();
+        assert!(
+            fits(&screen) && screen.contains(&code) && screen.contains("approve"),
+            "{screen}"
+        );
+
+        r.enrollment_next(43).unwrap();
+        r.enrollment_outcome(answer(403, r#"{"error":"enrollment_closed"}"#), 48);
+        let screen = r.enrollment_screen("334455", 48).unwrap();
+        assert!(fits(&screen) && !screen.contains(&code), "{screen}");
+        assert!(screen.contains("enrollment is closed\nin Politburo"), "{screen}");
+        assert!(r.enrollment_screen("334455", 348).is_none());
+
+        let mut r = started();
+        enroll(&mut r);
+        assert!(r.enrollment_screen("334455", 400).is_none());
     }
 
     #[test]

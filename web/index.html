@@ -43,11 +43,33 @@
 
         <article class="panel" data-access="admin" hidden>
           <h2>Local display</h2>
-          <p>The OLED shows the relay's status, and the code while a display enrolls.</p>
+          <p>The OLED shows the relay's status, and the code while a display or the relay enrolls.</p>
           <div class="row">
             <button type="button" data-job="identify">Identify relay</button>
             <button type="button" data-job="self-test">Test screen</button>
           </div>
+        </article>
+
+        <article class="panel" data-access="admin" hidden>
+          <h2>Politburo</h2>
+          <p id="managedState"></p>
+          <p id="managedCode" class="enroll-code" hidden></p>
+          <p id="managedDetail" class="hint"></p>
+          <form class="row" id="managedEnroll" autocomplete="off" hidden>
+            <input id="managedUrl" type="url" placeholder="https://politburo.example.net:8444" required
+              aria-label="Politburo device address">
+            <button type="submit" class="primary">Enroll</button>
+          </form>
+          <button type="button" id="managedCancel" hidden>Cancel enrollment</button>
+          <form id="managedDecommission" autocomplete="off" hidden>
+            <p><small>Decommissioning returns the relay to local control. It deletes the broker credentials and the
+              pinned Politburo certificate, and keeps its content, displays and pairings. It does not tell Politburo:
+              revoke or remove the relay there.</small></p>
+            <div class="row">
+              <input id="managedConfirm" placeholder="Type the relay ID" aria-label="Relay ID to confirm" required>
+              <button type="submit">Decommission</button>
+            </div>
+          </form>
         </article>
 
         <article class="panel" data-access="admin" hidden>

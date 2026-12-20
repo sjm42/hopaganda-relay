@@ -27,8 +27,10 @@ pub(crate) struct Managed {
     pub(crate) mode: Stored,
     /// Politburo's device listener: `https://host:port`.
     pub(crate) url: String,
-    /// SHA-256 of the device listener's certificate (DER), pinned at enrollment.
-    pub(crate) pin: Fingerprint,
+    /// SHA-256 of the device listener's certificate (DER), pinned at enrollment. Removed when the relay is
+    /// decommissioned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pin: Option<Fingerprint>,
     /// The device token and broker access. Removed when the relay is decommissioned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credentials: Option<Credentials>,
@@ -71,6 +73,8 @@ pub struct Attempt {
     pin: Option<[u8; 32]>,
     step: Step,
     started_s: u64,
+    /// When the attempt ended, for showing why only for a while.
+    ended_s: u64,
     /// When the pending request or the collected credentials expire, from Politburo: Unix milliseconds.
     expires_ms: Option<u64>,
     failures: u32,
@@ -237,6 +241,7 @@ impl<S: Store> Relay<S> {
             pin: None,
             step: Step::Requesting,
             started_s: uptime,
+            ended_s: 0,
             expires_ms: None,
             failures: 0,
             trouble: None,
@@ -325,6 +330,7 @@ impl<S: Store> Relay<S> {
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.step = Step::Failed(reason.into());
             attempt.trouble = None;
+            attempt.ended_s = uptime;
         }
         self.event(uptime, "Enrollment ended");
     }
@@ -445,7 +451,7 @@ impl<S: Store> Relay<S> {
         next.managed = Some(Managed {
             mode: Stored::Managed,
             url: attempt.url.clone(),
-            pin: Fingerprint(pin),
+            pin: Some(Fingerprint(pin)),
             credentials: Some(credentials),
         });
         match self.commit(next) {
@@ -465,6 +471,7 @@ impl<S: Store> Relay<S> {
         let mut next = self.state.clone();
         if let Some(managed) = next.managed.as_mut() {
             managed.mode = Stored::Decommissioned;
+            managed.pin = None;
             managed.credentials = None;
         }
         self.commit(next)?;
@@ -490,7 +497,7 @@ impl<S: Store> Relay<S> {
         json!({
             "mode":self.mode(),
             "url":stored.map(|m| &m.url),
-            "fingerprint":stored.map(|m| hex(&m.pin.0)),
+            "fingerprint":stored.and_then(|m| m.pin.as_ref()).map(|p| hex(&p.0)),
             "enrollment":attempt,
         })
     }
@@ -583,5 +590,52 @@ impl<S: Store> Relay<S> {
             psram_free: Some(memory[2]),
         })
         .map_err(|_| Error::Malformed)
+    }
+}
+
+/// Split `text` into lines of at most `width` characters at spaces.
+fn wrap(text: &str, width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.chars().take(width).collect()),
+        }
+    }
+    lines.join("\n")
+}
+
+impl<S: Store> Relay<S> {
+    /// The OLED screen for an enrollment with Politburo, if there is one: the code to compare with Politburo's page
+    /// while the despot decides, then the progress, or why it ended. At most 8 lines of 20 characters. An ended
+    /// attempt shows for five minutes.
+    pub fn enrollment_screen(&self, suffix: &str, uptime: u64) -> Option<String> {
+        let a = self.attempt.as_ref()?;
+        let heading = "Politburo enrollment";
+        let screen = match &a.step {
+            Step::Requesting => {
+                let state = if a.trouble.is_some() {
+                    "No answer yet;\nretrying"
+                } else {
+                    "Contacting\nPolitburo"
+                };
+                format!("{heading}\nCode {}\n\n{state}\n\nHopaganda-{suffix}", a.code)
+            }
+            Step::Pending => {
+                format!(
+                    "{heading}\nCode {}\n\nCompare the code\nand approve it in\nPolitburo\nHopaganda-{suffix}",
+                    a.code
+                )
+            }
+            Step::Approved => format!("{heading}\n\nApproved\nCollecting the\ncredentials"),
+            Step::Testing(_) => format!("{heading}\n\nApproved\nTesting the broker"),
+            Step::Confirming(_) => format!("{heading}\n\nApproved\nConfirming"),
+            Step::Failed(_) if uptime.saturating_sub(a.ended_s) >= 300 => return None,
+            Step::Failed(reason) => format!("Enrollment ended\n\n{}", wrap(reason, 20)),
+        };
+        Some(screen)
     }
 }

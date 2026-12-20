@@ -85,7 +85,9 @@ fn run(d: &Arc<Device>) {
         if reported.as_deref() != Some(step.as_str()) {
             match &next.task {
                 Task::Request { .. } => println!("Enrollment: asking https://{}:{}", next.host, next.port),
-                Task::Poll => println!("Enrollment: waiting for the despot; the code is on the relay's page"),
+                Task::Poll => {
+                    println!("Enrollment: waiting for the despot; the code is on the OLED and the relay's page")
+                }
                 Task::Collect => println!("Enrollment: approved; collecting the credentials"),
                 Task::Test(_) => println!("Enrollment: testing the broker with the new credentials"),
                 Task::Confirm => println!("Enrollment: confirming"),

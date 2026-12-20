@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Managed mode, first part: enrollment with Politburo over device HTTPS (pinned certificate, code shown on the OLED
+  and the Overview page's Politburo panel), the managed broker session with the enrolled credentials and status
+  record, local locks while managed and decommissioning. Central content, settings and display lists are received
+  but not yet applied. The OLED status screen marks a managed relay with `* MANAGED *`.
 - Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
 - mbedTLS allocates in PSRAM, keeping internal RAM for Wi-Fi, BLE and task stacks.
 - Certificate validity dates are checked (`CONFIG_MBEDTLS_HAVE_TIME_DATE`). ESP-IDF ignored them before, so an

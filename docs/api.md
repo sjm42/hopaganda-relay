@@ -89,7 +89,7 @@ takes effect at the next check-in, without a restart.
 
 ## A first visit
 
-1. **Overview** shows network and broker state, uptime, version, recent events and last acceptance. Poll lightweight status about every five seconds only while visible.
+1. **Overview** shows network and broker state, mode, uptime, version, recent events and last acceptance. Poll lightweight status about every five seconds only while visible. Its **Politburo** panel enrolls the relay, shows the enrollment code, step and device certificate fingerprint, cancels an attempt and decommissions.
 2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. Acknowledge persistence immediately after success.
 3. **Displays** lists bound displays with their last check-in and opens the enrollment window. Later show desired, transferred and applied revisions, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
 4. **Settings** includes Wi-Fi priority, IP, hostname, time, optional MQTT, authentication, local input enablement, OLED timeout, welcome and development OTA. Reconnect or reboot after network changes. Restart MQTT within its service. Apply content and display settings live where practical.
@@ -126,6 +126,10 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | POST `/ota` | Start authorized URL-based update |
 | POST `/backup`, POST `/restore` | Download a full backup or restore it to the original relay. |
 | POST `/restore/replacement` | Take over the identity, displays and configuration of the relay in the archive. |
+| GET `/managed` | Mode, Politburo device URL and pinned fingerprint, and the enrollment attempt: URL, code, step, reason, retry trouble, expiry |
+| POST `/managed/enroll` | Start enrolling with `{"url":"https://host:port"}`; 409 while managed and not revoked |
+| POST `/managed/cancel` | End a running enrollment attempt |
+| POST `/managed/decommission` | Leave managed mode with `{"confirm":"<relay ID>"}`; 422 on a mismatch |
 
 A default exists independently of external displays. `PUT /api/v1/content` and MQTT `set/json` take any template
 of the [wire specification](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md) with its
@@ -156,7 +160,16 @@ Validate, serialize within limits and persist before successful submission. Do n
 {"ok":false,"error":"NotFound"}
 ```
 
-In standalone mode the relay owns revisions. REST, editor and optional [MQTT](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md) converge through the same manager. Expose optional browser login and token authentication. The content API can be disabled. Managed mode disables local content writes and local management changes outside network recovery. Public status remains available. Do not expose state-changing GETs.
+In standalone mode the relay owns revisions. REST, editor and optional [MQTT](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md) converge through the same manager. Expose optional browser login and token authentication. The content API can be disabled. Managed mode disables local content writes and local management changes outside network recovery.
+
+**Enrollment with Politburo.** Admin routes `managed…` start, follow and end it; the attempt lives in RAM and a restart
+drops it. The relay asks the device URL, captures the listener's certificate on first contact and requires it on every
+later request, polls while the despot decides and then collects its broker credentials, tests them and confirms. The
+six-digit code shows on the OLED, which wakes and stays on while the attempt runs, and on the Overview page; compare
+it with Politburo's before approving. The console logs the steps and the certificate fingerprint, never the code or
+secrets. When an attempt ends the OLED shows why, awake, for five minutes. A managed relay's OLED status screen shows
+`* MANAGED *` (or `* REVOKED *`). Decommissioning deletes the broker credentials and the pin and keeps the content,
+displays and pairings; it does not tell Politburo. Public status remains available. Do not expose state-changing GETs.
 
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 

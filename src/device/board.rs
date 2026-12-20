@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use crate::managed::Mode;
 use esp_idf_svc::hal::gpio::Input;
 use sys::EspError;
 
@@ -251,6 +252,12 @@ impl Screen {
     fn show(&mut self, bus: &mut I2cDriver<'_>, d: &Device, now: u64, timeout: u32) -> BusResult {
         let s = &d.status;
         let recovery = s.recovery.load(Relaxed);
+        let suffix = &d.id[6..];
+        // An enrollment wakes the screen: its code is for whoever stands at the relay.
+        let (enrollment, enrolling) = d.with(|r| (r.enrollment_screen(suffix, seconds()), r.enrolling(seconds())));
+        if enrollment.is_some() || enrolling.is_some() {
+            self.awake = now;
+        }
         let sleep = timeout > 0
             && now - self.awake >= u64::from(timeout) * 1000
             && !recovery
@@ -262,7 +269,6 @@ impl Screen {
         if sleep {
             return Ok(());
         }
-        let suffix = &d.id[6..];
         let status = if self.confirm > now {
             "FACTORY RESET?\nPress USER again\nor wait to cancel".into()
         } else if d.restricted || recovery && self.identify <= now {
@@ -281,16 +287,21 @@ impl Screen {
                 Some((name, pass)) if recovery => format!("{heading}\n{name}\n{pass}\nhttp://10.42.42.1{leave}"),
                 _ => heading.into(),
             }
-        } else if let Some(code) = d.with(|r| r.enrolling(seconds())) {
-            // Keep the screen awake while a display can enroll.
-            self.awake = now;
+        } else if let Some(screen) = enrollment {
+            screen
+        } else if let Some(code) = enrolling {
             format!("Enroll a display\nCode {code:06}\n\nPress green on\nthe display\n\nHopaganda-{suffix}")
         } else if self.identify > now {
             format!("Identify\nHopaganda-{suffix}\n{}", d.ip())
         } else {
-            let count = d.with(|r| r.display_count());
+            let (count, mode) = d.with(|r| (r.display_count(), r.mode()));
+            let mode = match mode {
+                Mode::Managed => "\n\n* MANAGED *",
+                Mode::Revoked => "\n\n* REVOKED *",
+                _ => "",
+            };
             format!(
-                "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{}{}",
+                "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{}{}{mode}",
                 d.ip(),
                 s.rssi.load(Relaxed),
                 if s.online.load(Relaxed) { "online" } else { "offline" },
