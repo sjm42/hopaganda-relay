@@ -20,6 +20,8 @@ pub enum Action {
     Restart,
     Broker,
     Ota(OtaRequest),
+    /// An enrollment with Politburo started: drive it.
+    Enroll,
     /// Development: TLS handshakes and requests against an HTTPS endpoint, measuring memory.
     TlsProbe(TlsProbe),
     /// Render unsaved content for the page; the device layer answers the request when it is done.
@@ -145,7 +147,7 @@ impl Error {
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::NotFound | Self::Target => 404,
-            Self::Integrity | Self::Version => 409,
+            Self::Integrity | Self::Version | Self::Managed => 409,
             Self::TooLarge => 413,
             Self::Settings | Self::Unsupported => 422,
             Self::Storage => 500,
@@ -206,10 +208,29 @@ impl<S: Store> Relay<S> {
                 action: Action::None,
             });
         }
+        if let Some(rest) = path
+            .strip_prefix("managed")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            let rest = rest.trim_start_matches('/');
+            let value = self.managed_route(r.method, rest, r.body, r.uptime)?;
+            let action = match (r.method, rest) {
+                ("POST", "enroll") => Action::Enroll,
+                // Standalone MQTT settings apply again.
+                ("POST", "decommission") => Action::Broker,
+                _ => Action::None,
+            };
+            return Ok(Response {
+                status: 200,
+                body: serde_json::to_vec(&value)?,
+                action,
+            });
+        }
         let value = match route {
             ("GET", "status") | ("GET", "diagnostics") => json!({
                 "firmware":VERSION,"device":self.id.to_string(),"wire":wire::VERSION,"uptime_s":r.uptime,
                 "time_known":r.utc.is_some(),"utc":r.utc,"revision":self.state.revision,"displays":self.display_count(),
+                "mode":self.mode(),
                 "limit":wire::MAX_RECORD_BYTES,
                 "admin_required":s.admin_token.is_set(),"maintenance":r.maintenance_ap,"system":r.metrics,
                 // What the presented token grants, so the page can show real access and drop a rejected token.
@@ -220,6 +241,17 @@ impl<S: Store> Relay<S> {
             ("PUT", "settings") => {
                 guard_json(r.body, true)?;
                 let updated = s.patch(r.body, || self.store.salt())?;
+                // Politburo owns a managed relay's settings. The one local change is emergency Wi-Fi repair from the
+                // recovery AP.
+                if self.managed()
+                    && !(r.maintenance_ap
+                        && Settings {
+                            profiles: s.profiles.clone(),
+                            ..updated.clone()
+                        } == *s)
+                {
+                    return Err(Error::Managed);
+                }
                 let restart = s.profiles != updated.profiles || s.hostname != updated.hostname || s.ntp != updated.ntp;
                 let broker = s.mqtt != updated.mqtt;
                 let package_url = s.display_firmware_url != updated.display_firmware_url;
@@ -282,6 +314,9 @@ impl<S: Store> Relay<S> {
                 json!({"bytes":size,"radio_target":wire::RADIO_TARGET_BYTES})
             }
             ("PUT", "content") | ("DELETE", "content") | ("POST", "content/blank") => {
+                if self.managed() {
+                    return Err(Error::Managed);
+                }
                 let directive = match route {
                     ("PUT", _) => editor(r.body)?,
                     ("DELETE", _) => Operation::RemoveOverride,

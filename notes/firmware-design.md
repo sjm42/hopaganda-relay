@@ -182,3 +182,28 @@ arrive on `relay/R/displays`. On every MQTT connect
 republish all retained status records. Negotiate managed policy on BLE,
 enforce centrally owned fields and report the policy and settings fingerprint each sign confirmed. Use that
 confirmed policy for fleet status deadlines.
+
+### Managed mode: build order
+
+Phase 2 of the [Politburo plan](https://github.com/sjm42/hopaganda-politburo/blob/master/docs/implementation-plan.md),
+against the [enrollment](https://github.com/sjm42/hopaganda-proto/blob/master/docs/enrollment.md) and
+[device HTTPS](https://github.com/sjm42/hopaganda-proto/blob/master/docs/device-api.md) contracts. Each step is
+usable and tested before the next.
+
+1. **Core state and enrollment** (`src/managed.rs`, host-tested). The managed record in the relay record (mode,
+   device URL, pinned fingerprint, credentials), the pending attempt in RAM (code, session secret, candidate pin,
+   collected credentials), the steps of an attempt, the admin routes to start, follow, cancel and decommission, and
+   the locks on local content, settings and standalone MQTT input.
+2. **Device HTTPS client and enrollment driver** (device layer). Requests with the pinned certificate from the TLS
+   trial, bearer secrets, the contract's timeouts, error codes, backoff and `Retry-After`; then request, poll,
+   collect, a test MQTT connection with the new credentials, confirm and commit.
+3. **Managed MQTT.** Client ID and username are the relay ID; availability, `relay/R/status` with the mode,
+   subscriptions to `config` and `displays`, republish on every connect, refused credentials as an outage.
+4. **Intake.** `relay/R/config` into the managed settings (with staged Wi-Fi and revert), `relay/R/displays` into
+   approvals and names, central content into BLE offers with its own local revision.
+5. **The rest of the device routes.** Pending display pairings, automatic backup upload, firmware from Politburo
+   (relay image and display package by digest), the revision check, revocation and restore.
+6. **Displays.** The BLE managed flag, with lanes A and D.
+
+A relay record with the managed field is not readable by firmware from before managed mode: a rollback there starts
+restricted rather than unmanaged.

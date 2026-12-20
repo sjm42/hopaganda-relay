@@ -2,7 +2,9 @@
 //! ESP32-S3 services. Each task owns its driver, with short, serialized access to relay state.
 mod ble;
 mod board;
+mod enroll;
 mod http;
+mod https;
 mod mqtt;
 mod ota;
 mod package;
@@ -196,6 +198,7 @@ impl Device {
             Action::Restart => self.reboot.store(true, Relaxed),
             Action::Ota(update) => return ota::start(self.clone(), update),
             Action::TlsProbe(probe) => return tls::start(self.clone(), probe),
+            Action::Enroll => return enroll::start(self.clone()),
             job => return self.commands.try_send(job).is_ok(),
         }
         true

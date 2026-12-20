@@ -173,6 +173,22 @@ fn host(s: &str) -> bool {
 }
 
 impl Profile {
+    /// The same profile as Politburo's records name its fields.
+    pub(crate) fn managed(&self) -> hopaganda_proto::managed::WifiProfile {
+        hopaganda_proto::managed::WifiProfile {
+            ssid: self.ssid.clone(),
+            password: self.password.clone(),
+            username: self.username.clone(),
+            identity: self.identity.clone(),
+            server_domain: self.server_domain.clone(),
+            ca: self.ca.clone(),
+            address: self.address.clone(),
+            mask: self.mask.clone(),
+            gateway: self.gateway.clone(),
+            dns: self.dns.clone(),
+        }
+    }
+
     fn valid(&self) -> bool {
         let auth = if self.username.is_empty() {
             (8..=63).contains(&self.password.len()) && self.identity.is_empty() && self.server_domain.is_empty()

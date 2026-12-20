@@ -10,6 +10,7 @@ mod device;
 mod displays;
 #[cfg(target_os = "espidf")]
 pub use device::run;
+pub mod managed;
 mod settings;
 mod timezone;
 
@@ -45,6 +46,8 @@ pub enum Error {
     NotFound,
     Busy,
     Unsupported,
+    /// Politburo owns this: refused while the relay is managed.
+    Managed,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -97,6 +100,9 @@ struct Snapshot {
     issued_at: Option<u64>,
     directive: Directive,
     sources: BTreeMap<String, [u8; 32]>,
+    /// Absent until the relay is first enrolled, so standalone records stay readable by older firmware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<managed::Managed>,
 }
 
 #[derive(Serialize)]
@@ -180,6 +186,8 @@ pub struct Relay<S> {
     /// The default changed; the board flashes the LED once and clears this.
     pub content_changed: bool,
     pub report_pending: bool,
+    /// An enrollment with Politburo in progress or just ended. In RAM only.
+    attempt: Option<managed::Attempt>,
 }
 
 impl<S: Store> Relay<S> {
@@ -194,6 +202,7 @@ impl<S: Store> Relay<S> {
             issued_at: None,
             directive: Operation::RemoveOverride,
             sources: BTreeMap::new(),
+            managed: None,
         };
         let mut relay = Self {
             store,
@@ -204,6 +213,7 @@ impl<S: Store> Relay<S> {
             tokens: Vec::new(),
             content_changed: false,
             report_pending: false,
+            attempt: None,
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;
@@ -357,6 +367,9 @@ impl<S: Store> Relay<S> {
         }
         if payload.len() > 16384 {
             return Err(Error::TooLarge);
+        }
+        if self.managed() {
+            return Err(Error::Managed);
         }
         let topics = Self::topics(self.id, &self.state.settings);
         let directive = if topic == topics[0] {

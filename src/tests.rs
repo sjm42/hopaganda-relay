@@ -1738,3 +1738,232 @@ fn tls_probe_requests() {
         assert!(TlsProbe::parse(bad.as_bytes()).is_err(), "{bad}");
     }
 }
+
+mod enrollment {
+    use super::*;
+    use crate::managed::{Mode, Outcome, Task};
+    use hopaganda_proto::managed::{EnrollmentRequest, decode};
+
+    const URL: &str = r#"{"url":"https://device.example.net:8443"}"#;
+    const CERT: [u8; 32] = [7; 32];
+    const TOKEN: &str = "vsXM09rh6O_2_QQLEhkgJy41PENKUVhfZm10e4KJkJc";
+
+    fn answer(status: u16, body: &str) -> Outcome {
+        Outcome::Answer {
+            cert: CERT,
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_s: None,
+        }
+    }
+
+    fn credentials(relay: &str) -> String {
+        json!({"relay":relay,"device_token":TOKEN,"mqtt":{"uri":"mqtts://mqtt.example.net:8883","client_id":relay,
+            "username":relay,"password":"-gEIDxYdJCsyOUBHTlVcY2pxeH-GjZSboqmwt77FzNM","root":"hopaganda/v1",
+            "ca":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"}})
+        .to_string()
+    }
+
+    fn started() -> Relay<Memory> {
+        let mut r = boot(None);
+        setup(&mut r);
+        let started = call(&mut r, "POST", "managed/enroll", URL.as_bytes(), ADMIN, false);
+        assert_eq!(started.status, 200);
+        assert_eq!(started.action, Action::Enroll);
+        r
+    }
+
+    /// Run the attempt to `Managed`, checking each request on the way.
+    fn enroll(r: &mut Relay<Memory>) {
+        let next = r.enrollment_next(42).unwrap();
+        let Task::Request { body } = &next.task else {
+            panic!("expected the enrollment request")
+        };
+        assert_eq!(
+            (next.host.as_str(), next.port, next.pin, next.secret.as_deref()),
+            ("device.example.net", 8443, None, None)
+        );
+        let request: EnrollmentRequest = decode(body).unwrap();
+        assert_eq!(request.relay, ID);
+        assert_eq!(request.capabilities, ["managed-v1"]);
+        assert_eq!(request.import.wifi[0].ssid, "fictional");
+        assert!(request.import.admin_token.is_some());
+        let page: Value = serde_json::from_slice(&call(r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(page["enrollment"]["code"].as_str(), Some(request.code.as_str()));
+        assert_eq!(page["mode"], "pending");
+
+        r.enrollment_outcome(answer(202, r#"{"state":"pending","expires_ms":1797725700000}"#), 43);
+        let next = r.enrollment_next(43).unwrap();
+        assert_eq!((next.task, next.wait_s, next.pin), (Task::Poll, 5, Some(CERT)));
+        assert_eq!(next.secret.as_deref(), Some(request.session.as_str()));
+
+        r.enrollment_outcome(answer(200, r#"{"state":"approved"}"#), 48);
+        assert_eq!(r.enrollment_next(48).unwrap().task, Task::Collect);
+        r.enrollment_outcome(answer(200, &credentials("001122334455")), 49);
+        let Task::Test(mqtt) = r.enrollment_next(49).unwrap().task else {
+            panic!("expected the broker test")
+        };
+        assert_eq!(mqtt.client_id, "001122334455");
+        r.enrollment_outcome(Outcome::Broker(Ok(())), 50);
+        let next = r.enrollment_next(50).unwrap();
+        assert_eq!((next.task, next.secret.as_deref()), (Task::Confirm, Some(TOKEN)));
+        r.enrollment_outcome(answer(204, ""), 51);
+        assert!(r.enrollment_next(51).is_none());
+        assert_eq!(r.mode(), Mode::Managed);
+    }
+
+    #[test]
+    fn enrolls_locks_and_decommissions() {
+        let mut r = started();
+        assert_eq!(r.mode(), Mode::Pending);
+        // Local authority stays while pending.
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        enroll(&mut r);
+        assert_eq!(
+            r.managed_broker().map(|m| m.uri.as_str()),
+            Some("mqtts://mqtt.example.net:8883")
+        );
+
+        // The record carries it through a restart.
+        let mut r = Relay::open(ID, Memory::default(), Some(&r.store.bytes)).unwrap();
+        assert_eq!(r.mode(), Mode::Managed);
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(page["fingerprint"], "07".repeat(32));
+        assert_eq!(page["url"], "https://device.example.net:8443");
+        let status: Value = serde_json::from_slice(&call(&mut r, "GET", "status", b"", "", false).body).unwrap();
+        assert_eq!(status["mode"], "managed");
+
+        // Politburo owns content, settings and the standalone topics.
+        assert_eq!(call(&mut r, "PUT", "content", B, ADMIN, false).status, 409);
+        assert_eq!(call(&mut r, "POST", "content/blank", b"", ADMIN, false).status, 409);
+        assert_eq!(config(&mut r, json!({"hostname":"lobby"})).status, 409);
+        assert_eq!(r.mqtt(TOPIC, b"x", false, 60, None), Err(Error::Managed));
+        assert_eq!(
+            call(&mut r, "POST", "managed/enroll", URL.as_bytes(), ADMIN, false).status,
+            409
+        );
+        // Emergency Wi-Fi repair from the recovery AP is allowed, and nothing else there.
+        let repair = br#"{"profiles":[{"ssid":"repaired","password":"wifi-secret-2"}]}"#;
+        assert_eq!(call(&mut r, "PUT", "settings", repair, ADMIN, false).status, 409);
+        assert_eq!(call(&mut r, "PUT", "settings", repair, ADMIN, true).status, 200);
+        assert_eq!(
+            call(&mut r, "PUT", "settings", br#"{"hostname":"lobby"}"#, ADMIN, true).status,
+            409
+        );
+
+        // Decommissioning needs the relay ID typed, keeps content and drops the credentials.
+        let wrong = br#"{"confirm":"0a1b2c3d4e5f"}"#;
+        assert_eq!(
+            call(&mut r, "POST", "managed/decommission", wrong, ADMIN, false).status,
+            422
+        );
+        let confirm = br#"{"confirm":"001122334455"}"#;
+        let done = call(&mut r, "POST", "managed/decommission", confirm, ADMIN, false);
+        assert_eq!((done.status, done.action), (200, Action::Broker));
+        assert_eq!(r.mode(), Mode::Decommissioned);
+        assert!(r.managed_broker().is_none());
+        assert!(!String::from_utf8_lossy(&r.store.bytes).contains(TOKEN));
+        assert_eq!(call(&mut r, "PUT", "content", B, ADMIN, false).status, 200);
+    }
+
+    #[test]
+    fn a_changed_certificate_or_refusal_ends_the_attempt() {
+        let mut r = started();
+        r.enrollment_next(42).unwrap();
+        r.enrollment_outcome(answer(202, r#"{"state":"pending"}"#), 43);
+        r.enrollment_next(43).unwrap();
+        let other = Outcome::Answer {
+            cert: [8; 32],
+            status: 200,
+            body: br#"{"state":"approved"}"#.to_vec(),
+            retry_after_s: None,
+        };
+        r.enrollment_outcome(other, 48);
+        assert!(r.enrollment_next(48).is_none());
+        assert_eq!(r.mode(), Mode::Standalone);
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(page["enrollment"]["reason"], "the device certificate changed");
+
+        for (status, body, reason) in [
+            (
+                403,
+                r#"{"error":"enrollment_closed"}"#,
+                "enrollment is closed in Politburo",
+            ),
+            (409, r#"{"error":"already_active"}"#, "this relay is already enrolled"),
+            (202, r#"{"state":"rejected"}"#, "rejected by the despot"),
+        ] {
+            let mut r = started();
+            r.enrollment_next(42).unwrap();
+            r.enrollment_outcome(answer(status, body), 43);
+            assert!(r.enrollment_next(43).is_none());
+            let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+            assert_eq!(page["enrollment"]["reason"], reason);
+        }
+
+        // Credentials for another relay are refused.
+        let mut r = started();
+        r.enrollment_next(42).unwrap();
+        r.enrollment_outcome(answer(200, r#"{"state":"approved"}"#), 43);
+        r.enrollment_next(43).unwrap();
+        r.enrollment_outcome(answer(200, &credentials("0a1b2c3d4e5f")), 44);
+        assert!(r.enrollment_next(44).is_none());
+        assert_eq!(r.mode(), Mode::Standalone);
+    }
+
+    #[test]
+    fn outages_retry_with_backoff_until_expiry() {
+        let mut r = started();
+        r.enrollment_next(42).unwrap();
+        let busy = Outcome::Answer {
+            cert: CERT,
+            status: 503,
+            body: br#"{"error":"unavailable"}"#.to_vec(),
+            retry_after_s: Some(30),
+        };
+        assert_eq!(r.enrollment_outcome(busy, 43), Some(30));
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let next = r.enrollment_next(44).unwrap();
+            assert!(matches!(next.task, Task::Request { .. }));
+            waits.push(next.wait_s);
+            r.enrollment_outcome(
+                Outcome::Unreachable {
+                    cert: None,
+                    reason: "timeout".into(),
+                },
+                44,
+            );
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+        // Cancelled from the page.
+        call(&mut r, "POST", "managed/cancel", b"", ADMIN, false);
+        assert!(r.enrollment_next(45).is_none());
+
+        let mut r = started();
+        r.enrollment_next(42).unwrap();
+        assert!(r.enrollment_next(42 + 30 * 60 + 1).is_none());
+        assert_eq!(r.mode(), Mode::Standalone);
+
+        // Only an HTTPS device URL with its port.
+        let mut r = boot(None);
+        setup(&mut r);
+        for url in [
+            "http://device.example.net:8443",
+            "https://device.example.net",
+            "https://:8443",
+            "https://a b:1",
+        ] {
+            let body = json!({ "url": url }).to_string();
+            assert_eq!(
+                call(&mut r, "POST", "managed/enroll", body.as_bytes(), ADMIN, false).status,
+                422,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            call(&mut r, "POST", "managed/enroll", URL.as_bytes(), EDIT, false).status,
+            403
+        );
+    }
+}

@@ -390,6 +390,23 @@ impl<S: Store> Relay<S> {
         self.displays.list.len()
     }
 
+    /// The bound displays, offered to Politburo for import at enrollment. Displays being removed are left out.
+    pub(crate) fn display_imports(&self) -> Vec<hopaganda_proto::managed::DisplayImport> {
+        self.displays
+            .list
+            .iter()
+            .filter(|a| !a.removing)
+            .filter_map(|a| {
+                Some(hopaganda_proto::managed::DisplayImport {
+                    display: a.id.parse().ok()?,
+                    name: a.name.clone(),
+                    model: a.model.clone(),
+                    firmware: a.firmware.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// The passkey of an open enrollment window. Closes an expired window.
     pub fn enrolling(&mut self, uptime: u64) -> Option<u32> {
         if self.displays.enrollment.as_ref().is_some_and(|e| uptime >= e.until) {
