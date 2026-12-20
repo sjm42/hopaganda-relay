@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Requests a managed relay makes on its own to Politburo's device listener, when the portable core says one is
-//! due: display pairings first, then the full backup. One at a time, on a thread that lives only for the request.
+//! due: the revision check first, then display pairings, then the full backup. One at a time, on a thread that lives
+//! only for the request.
 use super::*;
 use crate::upload::Listener;
 
@@ -10,6 +11,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 const STACK: usize = 12288;
 
 enum Job {
+    Revisions(crate::upload::Revisions),
     Pairing(crate::upload::Pairing),
     Backup(crate::upload::Upload),
 }
@@ -22,8 +24,9 @@ pub(super) fn check(d: &Arc<Device>) {
     }
     let now = seconds();
     let Some(job) = d.with(|r| {
-        r.pairing_due(now)
-            .map(Job::Pairing)
+        r.revision_check_due(now)
+            .map(Job::Revisions)
+            .or_else(|| r.pairing_due(now).map(Job::Pairing))
             .or_else(|| r.backup_due(now).map(Job::Backup))
     }) else {
         return;
@@ -35,6 +38,10 @@ pub(super) fn check(d: &Arc<Device>) {
         .stack_size(STACK)
         .spawn(move || {
             let text = match &job {
+                Job::Revisions(c) => {
+                    let outcome = send(&c.to, "POST", "/device/v1/revisions", &c.body, None);
+                    format!("Revisions: {}", task.with(|r| r.revision_answer(outcome, seconds())))
+                }
                 Job::Pairing(p) => {
                     let outcome = send(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
                     let text = task.with(|r| r.pairing_answer(p, outcome, seconds()));

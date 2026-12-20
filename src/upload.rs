@@ -6,7 +6,9 @@ use crate::{
     Relay, Store,
     managed::{self, Mode, Outcome},
 };
-use hopaganda_proto::managed::{Decision, ErrorCode, ErrorReply, PairingReply, PairingRequest};
+use hopaganda_proto::managed::{
+    Decision, ErrorCode, ErrorReply, PairingReply, PairingRequest, RevisionCheck, RevisionReply, Standing,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -32,6 +34,19 @@ pub struct Uploads {
     paired: BTreeMap<String, PairingRequest>,
     pairing_failures: u32,
     pairing_retry_at: u64,
+    /// Politburo's answer to this run's revision check; checked once per run, hourly while fenced.
+    standing: Option<Standing>,
+    revision_failures: u32,
+    revision_at: u64,
+}
+
+/// How often a fenced relay asks again.
+pub const FENCED_RECHECK_S: u64 = 3600;
+
+/// One revision check, to run off the relay lock.
+pub struct Revisions {
+    pub to: Listener,
+    pub body: Vec<u8>,
 }
 
 /// Where and as whom to reach Politburo's device listener.
@@ -167,6 +182,73 @@ impl<S: Store> Relay<S> {
         let wait = self.backoff(self.uploads.pairing_failures, retry_after_s);
         self.uploads.pairing_retry_at = uptime + wait;
         format!("{reason}; trying again in {wait} s")
+    }
+
+    /// The revision check to run now: once per run while managed, which covers enrollment and a restore (it restarts
+    /// the relay), then hourly while Politburo fences the relay.
+    pub fn revision_check_due(&mut self, uptime: u64) -> Option<Revisions> {
+        if self.uploads.standing == Some(Standing::Current) || uptime < self.uploads.revision_at {
+            return None;
+        }
+        let to = self.listener()?;
+        let m = self.state.managed.as_ref()?;
+        let check = RevisionCheck {
+            content: m.content,
+            settings: m.settings.map(|s| s.revision),
+            displays: m.displays.map(|s| s.revision),
+        };
+        let body = hopaganda_proto::managed::encode(&check).ok()?;
+        Some(Revisions { to, body })
+    }
+
+    /// Record Politburo's answer to the revision check and say what happened, for the console.
+    pub fn revision_answer(&mut self, outcome: Outcome, uptime: u64) -> String {
+        let (reason, retry_after_s) = match outcome {
+            Outcome::Answer { status: 200, body, .. } => {
+                match hopaganda_proto::managed::decode::<RevisionReply>(&body) {
+                    Ok(reply) => {
+                        self.uploads.revision_failures = 0;
+                        let was = self.uploads.standing.replace(reply.state);
+                        return match reply.state {
+                            Standing::Current => "current with Politburo".into(),
+                            Standing::Fenced => {
+                                self.uploads.revision_at = uptime + FENCED_RECHECK_S;
+                                if was != Some(Standing::Fenced) {
+                                    self.event(uptime, "Politburo fenced this relay");
+                                }
+                                "fenced by Politburo: this relay holds newer revisions than Politburo issued; serving \
+                                 its cached state and asking again in an hour"
+                                    .into()
+                            }
+                        };
+                    }
+                    Err(_) => ("unreadable answer".into(), None),
+                }
+            }
+            Outcome::Answer {
+                status,
+                body,
+                retry_after_s,
+                ..
+            } => {
+                let code = hopaganda_proto::managed::decode::<ErrorReply>(&body)
+                    .ok()
+                    .map(|e| e.error);
+                let name = code.map_or_else(|| "no error code".into(), code_name);
+                (format!("Politburo answered {status} ({name})"), retry_after_s)
+            }
+            Outcome::Unreachable { reason, .. } => (reason, None),
+            Outcome::Broker(_) => ("unexpected answer".into(), None),
+        };
+        self.uploads.revision_failures = self.uploads.revision_failures.saturating_add(1);
+        let wait = self.backoff(self.uploads.revision_failures, retry_after_s);
+        self.uploads.revision_at = uptime + wait;
+        format!("{reason}; trying again in {wait} s")
+    }
+
+    /// Politburo's standing for this relay, once checked in this run.
+    pub(crate) fn standing(&self) -> Option<Standing> {
+        self.uploads.standing
     }
 
     /// The broker session is up again: submit every pending display once more.

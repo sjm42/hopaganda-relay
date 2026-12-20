@@ -207,6 +207,11 @@ a restart: the acknowledged digest is kept in flash apart from the record. Failu
 jitter, longer when Politburo sends `Retry-After`. An archive Politburo refuses as invalid, too large or not this
 relay's is not sent again until it changes. The console logs each result, never the archive or the token.
 
+**Revision check.** Once per run while managed, so after enrollment and after a restore, which restarts the relay,
+the relay sends the central revisions it has accepted to `POST /device/v1/revisions` before any other request.
+Politburo answers `current`, or `fenced` when the relay holds revisions it never issued: the relay then keeps
+serving its cached state, records the event and asks again hourly. `GET /managed` shows the answer as `standing`.
+
 **Display pairings.** A managed relay submits each bound display Politburo has not approved to
 `POST /device/v1/displays/pending`, with its model, firmware and local name, before any backup upload. It submits a
 display again when that changes and every pending one after reconnecting to the broker. Approval arrives with the

@@ -572,6 +572,7 @@ impl<S: Store> Relay<S> {
             "fingerprint":stored.and_then(|m| m.pin.as_ref()).map(|p| hex(&p.0)),
             "enrollment":attempt,
             "backup":self.backup_json(),
+            "standing":self.standing(),
         })
     }
 

@@ -2292,6 +2292,34 @@ mod enrollment {
     }
 
     #[test]
+    fn managed_relays_check_their_revisions_once_or_hourly_while_fenced() {
+        use hopaganda_proto::managed::RevisionCheck;
+        let mut r = started();
+        assert!(r.revision_check_due(0).is_none(), "not before enrollment");
+        enroll(&mut r);
+        let check = r.revision_check_due(60).unwrap();
+        assert_eq!(check.to.pin, CERT);
+        let sent: RevisionCheck = decode(&check.body).unwrap();
+        assert_eq!((sent.content, sent.settings, sent.displays), (None, None, None));
+        let failed = Outcome::Unreachable {
+            cert: None,
+            reason: "timeout".into(),
+        };
+        assert_eq!(r.revision_answer(failed, 60), "timeout; trying again in 5 s");
+        assert!(r.revision_check_due(64).is_none());
+        assert!(r.revision_check_due(65).is_some());
+        let fenced = r.revision_answer(answer(200, r#"{"state":"fenced","server_ms":1797724900000}"#), 65);
+        assert!(fenced.starts_with("fenced by Politburo"), "{fenced}");
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(page["standing"], "fenced");
+        assert!(r.revision_check_due(65 + 3599).is_none());
+        assert!(r.revision_check_due(65 + 3600).is_some());
+        let current = r.revision_answer(answer(200, r#"{"state":"current","server_ms":1797724900000}"#), 3665);
+        assert_eq!(current, "current with Politburo");
+        assert!(r.revision_check_due(100_000).is_none(), "once per run when current");
+    }
+
+    #[test]
     fn relay_images_from_politburo_install_once_and_report_rollbacks() {
         use hopaganda_proto::managed::{PackageState, RelayStatus};
         let mut r = started();

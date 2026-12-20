@@ -115,7 +115,8 @@ struct Status {
 }
 
 struct Device {
-    relay: Mutex<Relay<Nvs>>,
+    /// Boxed: the relay is a few KiB, and building the device must not hold copies of it on the main stack.
+    relay: Mutex<Box<Relay<Nvs>>>,
     id: String,
     restricted: bool,
     slot: String,
@@ -285,13 +286,14 @@ pub fn run() -> anyhow::Result<()> {
     let loaded = maintenance
         .as_mut()
         .ok_or(Error::Storage)
-        .and_then(|nvs| storage::load(id, nvs));
+        .and_then(|nvs| storage::load(id, nvs))
+        .map(Box::new);
     let restricted = loaded.is_err();
     if let Err(error) = &loaded {
         eprintln!("Relay record unavailable ({error:?}); running restricted with defaults");
     }
     let relay = loaded
-        .or_else(|_| storage::restricted(id))
+        .or_else(|_| storage::restricted(id).map(Box::new))
         .map_err(|_| anyhow::anyhow!("Cannot initialize recovery"))?;
     let (commands, rx) = sync_channel(4);
     let device = Arc::new(Device {

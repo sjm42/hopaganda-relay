@@ -13,6 +13,9 @@
 - Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
+- Managed relays check their accepted central revisions with Politburo once per run, hourly while fenced.
+- The main task stack is 32 KiB, and the relay record is boxed instead of copied on it at start: the previous 24 KiB
+  had 132 bytes to spare, and a larger record overflowed it.
 - Managed relays install the relay image Politburo's settings name, by digest, restart into it when no display is
   connected, and report it pending, running, rolled back or invalid.
 - Managed relays fetch the display package Politburo's settings name, by digest over the device listener, verify
