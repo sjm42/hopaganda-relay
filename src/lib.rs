@@ -8,6 +8,7 @@ mod backup;
 #[cfg(target_os = "espidf")]
 mod device;
 mod displays;
+mod intake;
 #[cfg(target_os = "espidf")]
 pub use device::run;
 pub mod managed;
@@ -144,7 +145,7 @@ fn editor(bytes: &[u8]) -> Result<Directive> {
 }
 
 // Keep parsing depth well below the task stack limit.
-fn guard_json(bytes: &[u8], arrays: bool) -> Result<()> {
+pub(crate) fn guard_json(bytes: &[u8], arrays: bool) -> Result<()> {
     let (mut quote, mut escape, mut depth) = (false, false, 0i32);
     for &b in bytes {
         if escape {
@@ -188,6 +189,8 @@ pub struct Relay<S> {
     pub report_pending: bool,
     /// An enrollment with Politburo in progress or just ended. In RAM only.
     attempt: Option<managed::Attempt>,
+    /// Refusals and pending reports of the managed intake. In RAM only.
+    pub intake: intake::Intake,
 }
 
 impl<S: Store> Relay<S> {
@@ -214,6 +217,7 @@ impl<S: Store> Relay<S> {
             content_changed: false,
             report_pending: false,
             attempt: None,
+            intake: intake::Intake::default(),
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;

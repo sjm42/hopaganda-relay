@@ -629,7 +629,9 @@ impl<S: Store> Relay<S> {
             // Sync, Fetch and Stored follow a Hello on the same connection.
             return reply(LinkResponse::Rejected(Reject::Malformed));
         };
-        let offer = self.current_rendering().map(|r| FrameOffer {
+        // A display awaiting central approval looks freshly paired: nothing to fetch.
+        let approved = self.display_approved(&id);
+        let offer = self.current_rendering().filter(|_| approved).map(|r| FrameOffer {
             revision: r.revision,
             fingerprint: r.fingerprint,
             format: r.format,
@@ -1041,11 +1043,40 @@ impl<S: Store> Relay<S> {
         }
     }
 
+    /// The display's entry in the accepted central list while the relay is managed.
+    fn approved_display(&self, id: &str) -> Option<&hopaganda_proto::managed::ApprovedDisplay> {
+        let m = self.state.managed.as_ref().filter(|_| self.managed())?;
+        m.approved.iter().find(|a| a.display.to_string() == id)
+    }
+
+    /// Whether a display gets content and settings: every bound display while standalone, only centrally approved
+    /// ones while managed.
+    pub(crate) fn display_approved(&self, id: &str) -> bool {
+        !self.managed() || self.approved_display(id).is_some()
+    }
+
+    /// Give bound displays their central names, so the page shows them. Best effort: settings records take the
+    /// names from the central list in any case.
+    pub(crate) fn name_displays(&mut self) {
+        let mut list = self.displays.list.clone();
+        for display in &mut list {
+            if let Some(name) = self.approved_display(&display.id).map(|a| a.name.clone()) {
+                display.name = name;
+            }
+        }
+        if list != self.displays.list {
+            let _ = self.commit_displays(list);
+        }
+    }
+
     /// The settings record for one display, encoded, and its fingerprint: the display defaults with the display's
     /// name as hostname.
     fn settings_for(&self, display: &Association) -> Option<(Vec<u8>, [u8; 32])> {
         let mut record = self.state.settings.display.clone();
-        record.hostname = (!display.name.is_empty()).then(|| display.name.clone());
+        let name = self
+            .approved_display(&display.id)
+            .map_or(display.name.as_str(), |a| a.name.as_str());
+        record.hostname = (!name.is_empty()).then(|| name.into());
         let bytes = record.encode().ok()?;
         let fingerprint = display_settings::fingerprint(&bytes);
         Some((bytes, fingerprint))
@@ -1053,7 +1084,7 @@ impl<S: Store> Relay<S> {
 
     /// What `Welcome` says about settings: for displays that take them, the record to hold and the reset request.
     fn settings_offer(&self, display: &Association) -> Option<SettingsOffer> {
-        if !Features(display.features).has(Features::SETTINGS) {
+        if !Features(display.features).has(Features::SETTINGS) || !self.display_approved(&display.id) {
             return None;
         }
         let (_, fingerprint) = self.settings_for(display)?;
@@ -1160,7 +1191,7 @@ impl<S: Store> Relay<S> {
                     "address":d.address.to_string(), "model":d.model, "firmware":d.firmware,
                     "width":d.width, "height":d.height, "format":d.format,
                     "battery":features.has(Features::BATTERY), "buttons":features.has(Features::BUTTONS),
-                    "enrolled_at":d.enrolled_at, "removing":d.removing,
+                    "enrolled_at":d.enrolled_at, "removing":d.removing, "approved":self.display_approved(&d.id),
                     "seen":self.displays.seen.get(&d.id).map(|s| json!({
                         "ago_s":uptime.saturating_sub(s.uptime_s), "utc":s.utc, "rssi_dbm":s.rssi_dbm,
                         "build":s.build.as_ref().map(|b| full_hex(b)),

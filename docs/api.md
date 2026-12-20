@@ -169,7 +169,14 @@ six-digit code shows on the OLED, which wakes and stays on while the attempt run
 it with Politburo's before approving. The console logs the steps and the certificate fingerprint, never the code or
 secrets. When an attempt ends the OLED shows why, awake, for five minutes. A managed relay's OLED status screen shows
 `* MANAGED *` (or `* REVOKED *`). Decommissioning deletes the broker credentials and the pin and keeps the content,
-displays and pairings; it does not tell Politburo. Public status remains available. Do not expose state-changing GETs.
+displays and pairings; it does not tell Politburo.
+
+**Managed intake.** Central content (`relay/R/set`) is decided by central revision: higher replaces, lower is a stale
+retained copy, the same revision with other content is refused. An accepted one gets the next local revision, so
+displays fetch it like any new default, and is acknowledged on `relay/R/reported`. The display list
+(`relay/R/displays`) approves displays and names them; only approved displays are offered content and settings, the
+rest keep their pixels and show "awaiting approval" on the Displays page. Its acceptance, and the latest refusal
+with its reason, go to `relay/R/config/reported` with the joined SSID. Settings from `relay/R/config` come next. Public status remains available. Do not expose state-changing GETs.
 
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 

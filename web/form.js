@@ -490,7 +490,9 @@ function displayPanel(display) {
   if (display.seen?.build) facts.title = `Build (ELF SHA-256) ${display.seen.build}`;
   const delivery = document.createElement("p");
   delivery.className = "hint";
-  delivery.textContent = frameState(display.seen);
+  delivery.textContent = display.approved === false
+    ? "Awaiting approval in Politburo: no content or settings until then."
+    : frameState(display.seen);
   row.className = "row";
   if (display.removing) {
     const note = document.createElement("small");

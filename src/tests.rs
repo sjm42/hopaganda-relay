@@ -720,6 +720,174 @@ mod display_link {
         }
     }
 
+    /// Central content for the relay at `revision`.
+    fn central(revision: u64, text: &str) -> Vec<u8> {
+        hopaganda_proto::encode(&hopaganda_proto::Message::Content(Content {
+            target: Target::Relay(ID),
+            revision,
+            issued_at: Some(revision / 1000),
+            operation: Operation::PlainText(text.to_owned().into()),
+        }))
+        .unwrap()
+    }
+
+    fn approved(relay: DeviceId, revision: u64, name: &str) -> Vec<u8> {
+        format!(
+            r#"{{"v":1,"relay":"{relay}","revision":{revision},"issued_ms":{revision},"displays":[{{"display":"{DISPLAY}","name":"{name}"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    fn reported(r: &mut Relay<Memory>) -> hopaganda_proto::managed::ConfigReported {
+        hopaganda_proto::managed::decode(
+            &r.config_reported(Some(1_797_724_900_000), Some("Example".into()))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn managed_relays_serve_central_content_to_approved_displays_only() {
+        use hopaganda_proto::managed::{Refusal, Refused};
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
+        assert_eq!(
+            call(
+                &mut r,
+                "POST",
+                "managed/enroll",
+                super::enrollment::URL.as_bytes(),
+                ADMIN,
+                false
+            )
+            .status,
+            200
+        );
+        super::enrollment::enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = |suffix: &str| format!("{root}/relay/{ID}/{suffix}");
+
+        // Not approved yet: the display keeps what it has and gets no offer.
+        render_now(&mut r);
+        exchange(&mut r, PEER, &hello(DISPLAY, "0.2.0"), 55);
+        assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
+        assert_eq!(r.managed_acceptance(), None);
+
+        // Central content replaces the local default under a new local revision.
+        let local = r.state.revision;
+        r.managed_input(
+            &root,
+            &topic("set"),
+            &central(1_797_724_800_000, "Central"),
+            60,
+            Some(1_797_724_801),
+        )
+        .unwrap();
+        assert_eq!(r.state.revision, local + 1);
+        assert!(r.report_pending && r.content_changed);
+        let Message::Report(report) = hopaganda_proto::decode(&r.managed_acceptance().unwrap()).unwrap() else {
+            panic!("not a report")
+        };
+        assert_eq!(
+            (report.revision, report.result),
+            (1_797_724_800_000, ReportResult::Accepted)
+        );
+        // A retained replay, a stale copy and a conflict leave it alone.
+        r.managed_input(&root, &topic("set"), &central(1_797_724_800_000, "Central"), 61, None)
+            .unwrap();
+        r.managed_input(&root, &topic("set"), &central(1_797_724_700_000, "Old"), 61, None)
+            .unwrap();
+        assert!(
+            r.managed_input(&root, &topic("set"), &central(1_797_724_800_000, "Other"), 61, None)
+                .is_err()
+        );
+        assert_eq!(r.state.revision, local + 1);
+
+        // Approval: the display list names the display, which then gets the central content.
+        assert_eq!(reported(&mut r).displays, Default::default());
+        r.managed_input(
+            &root,
+            &topic("displays"),
+            &approved(ID, 1_797_724_860_000, "lobby"),
+            62,
+            Some(1_797_724_862),
+        )
+        .unwrap();
+        assert!(r.intake.report_pending);
+        assert_eq!(listed(&mut r)["name"], "lobby");
+        render_now(&mut r);
+        assert!(matches!(request(&mut r, LinkRequest::Sync), LinkResponse::Offer(_)));
+        let report = reported(&mut r);
+        assert_eq!(
+            (report.displays.revision, report.observed_ms, report.ssid.as_deref()),
+            (Some(1_797_724_860_000), Some(1_797_724_862_000), Some("Example"))
+        );
+
+        // Refusals: a conflict at the same revision, another relay, an invalid record. Each stands until a later
+        // revision is accepted.
+        let conflict = r.managed_input(
+            &root,
+            &topic("displays"),
+            &approved(ID, 1_797_724_860_000, "hall"),
+            63,
+            None,
+        );
+        assert!(conflict.is_err());
+        let refused = |reason, revision| Some(Refused { revision, reason });
+        assert_eq!(
+            reported(&mut r).displays.refused,
+            refused(Refusal::RevisionConflict, 1_797_724_860_000)
+        );
+        let other = DeviceId([1, 2, 3, 4, 5, 6]);
+        assert!(
+            r.managed_input(
+                &root,
+                &topic("displays"),
+                &approved(other, 1_797_724_870_000, "x"),
+                64,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reported(&mut r).displays.refused,
+            refused(Refusal::WrongTarget, 1_797_724_870_000)
+        );
+        let invalid = approved(ID, 1_797_724_880_000, "not a hostname!");
+        assert!(r.managed_input(&root, &topic("displays"), &invalid, 65, None).is_err());
+        assert_eq!(
+            reported(&mut r).displays.refused,
+            refused(Refusal::Invalid, 1_797_724_880_000)
+        );
+        r.managed_input(
+            &root,
+            &topic("displays"),
+            &approved(ID, 1_797_724_890_000, "hall"),
+            66,
+            None,
+        )
+        .unwrap();
+        let report = reported(&mut r);
+        assert_eq!(
+            (report.displays.revision, report.displays.refused),
+            (Some(1_797_724_890_000), None)
+        );
+
+        // All of it survives a restart; an empty list withdraws the approval.
+        let displays = r.store.displays.clone();
+        let mut r = boot(Some(&r.store.bytes));
+        r.load_displays(Some(&displays));
+        assert_eq!(r.state.managed.as_ref().unwrap().content, Some(1_797_724_800_000));
+        let none =
+            format!(r#"{{"v":1,"relay":"{ID}","revision":1797724900000,"issued_ms":1797724900000,"displays":[]}}"#);
+        r.managed_input(&root, &topic("displays"), none.as_bytes(), 70, None)
+            .unwrap();
+        render_now(&mut r);
+        exchange(&mut r, PEER, &hello(DISPLAY, "0.2.0"), 71);
+        assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
+    }
+
     fn listed(r: &mut Relay<Memory>) -> Value {
         let list: Value = serde_json::from_slice(&call(r, "GET", "displays", &[], ADMIN, false).body).unwrap();
         list["displays"][0].clone()
@@ -1744,7 +1912,7 @@ mod enrollment {
     use crate::managed::{Mode, Outcome, Task};
     use hopaganda_proto::managed::{EnrollmentRequest, decode};
 
-    const URL: &str = r#"{"url":"https://device.example.net:8443"}"#;
+    pub(super) const URL: &str = r#"{"url":"https://device.example.net:8443"}"#;
     const CERT: [u8; 32] = [7; 32];
     const TOKEN: &str = "vsXM09rh6O_2_QQLEhkgJy41PENKUVhfZm10e4KJkJc";
 
@@ -1774,7 +1942,7 @@ mod enrollment {
     }
 
     /// Run the attempt to `Managed`, checking each request on the way.
-    fn enroll(r: &mut Relay<Memory>) {
+    pub(super) fn enroll(r: &mut Relay<Memory>) {
         let next = r.enrollment_next(42).unwrap();
         let Task::Request { body } = &next.task else {
             panic!("expected the enrollment request")
@@ -1875,7 +2043,7 @@ mod enrollment {
     fn managed_session_topics_and_status() {
         let mut r = started();
         assert_eq!(
-            r.managed_input("hopaganda/v1", "hopaganda/v1/relay/001122334455/config", 1),
+            r.managed_input("hopaganda/v1", "hopaganda/v1/relay/001122334455/config", b"{}", 1, None),
             Err(Error::Target)
         );
         enroll(&mut r);
@@ -1885,15 +2053,15 @@ mod enrollment {
             ["set", "config", "displays"].map(|s| format!("hopaganda/v1/relay/001122334455/{s}"))
         );
         assert!(
-            r.managed_input(&root, "hopaganda/v1/relay/001122334455/config", 52)
+            r.managed_input(&root, "hopaganda/v1/relay/001122334455/config", b"", 52, None)
                 .is_ok()
         );
         assert_eq!(
-            r.managed_input(&root, "hopaganda/v1/relay/001122334455/set/json", 52),
+            r.managed_input(&root, "hopaganda/v1/relay/001122334455/set/json", b"x", 52, None),
             Err(Error::Target)
         );
         assert_eq!(
-            r.managed_input(&root, "hopaganda/v1/relay/0a1b2c3d4e5f/config", 52),
+            r.managed_input(&root, "hopaganda/v1/relay/0a1b2c3d4e5f/config", b"x", 52, None),
             Err(Error::Target)
         );
 

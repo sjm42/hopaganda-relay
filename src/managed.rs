@@ -6,8 +6,8 @@
 //! comes next, so the whole sequence runs in host tests.
 use crate::{Error, Relay, Result, Store, settings::Token};
 use hopaganda_proto::managed::{
-    self, CAPABILITY, Credentials, Decision, EnrollmentReply, EnrollmentRequest, ErrorCode, ErrorReply, Fingerprint,
-    Import, MqttAccess, PENDING_EXPIRY_S, Secret,
+    self, ApprovedDisplay, CAPABILITY, Credentials, Decision, EnrollmentReply, EnrollmentRequest, ErrorCode,
+    ErrorReply, Fingerprint, Import, MqttAccess, PENDING_EXPIRY_S, Secret,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +34,28 @@ pub(crate) struct Managed {
     /// The device token and broker access. Removed when the relay is decommissioned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credentials: Option<Credentials>,
+    /// The central content revision the relay serves, from `relay/R/set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) content: Option<u64>,
+    /// The accepted settings revision, from `relay/R/config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) settings: Option<Stream>,
+    /// The accepted display list revision, from `relay/R/displays`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) displays: Option<Stream>,
+    /// The approved displays and their names, from the accepted display list. Only these receive content and
+    /// settings while the relay is managed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) approved: Vec<ApprovedDisplay>,
+}
+
+/// An accepted revision of a settings or display list stream and the SHA-256 of its exact bytes, to tell a retained
+/// replay from a conflicting record at the same revision.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Stream {
+    pub(crate) revision: u64,
+    pub(crate) digest: Fingerprint,
 }
 
 /// The managed modes that persist. Managed offline is Managed without a broker session; Pending lives in RAM.
@@ -453,6 +475,10 @@ impl<S: Store> Relay<S> {
             url: attempt.url.clone(),
             pin: Some(Fingerprint(pin)),
             credentials: Some(credentials),
+            content: None,
+            settings: None,
+            displays: None,
+            approved: Vec::new(),
         });
         match self.commit(next) {
             Ok(()) => {
@@ -549,19 +575,6 @@ impl<S: Store> Relay<S> {
         ["set", "config", "displays"].map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))
     }
 
-    /// A publication on a managed relay's topics. Intake of content, settings and the display list is the next
-    /// step; until then each publication is checked for its topic, recorded and otherwise ignored.
-    pub fn managed_input(&mut self, root: &str, topic: &str, uptime: u64) -> Result<()> {
-        if !self.managed() {
-            return Err(Error::Target);
-        }
-        if !self.managed_topics(root).iter().any(|t| t == topic) {
-            return Err(Error::Target);
-        }
-        self.event(uptime, "Central input received; intake not implemented yet");
-        Ok(())
-    }
-
     /// `relay/R/status` for a managed relay with a broker session. `memory` is free internal RAM, its low-water mark
     /// and free PSRAM.
     pub fn managed_status(
@@ -581,7 +594,7 @@ impl<S: Store> Relay<S> {
             build: None,
             uptime_s: uptime,
             rssi_dbm,
-            content_revision: None,
+            content_revision: self.state.managed.as_ref().and_then(|m| m.content),
             displays: self.display_count() as u32,
             display_firmware: None,
             relay_firmware: None,

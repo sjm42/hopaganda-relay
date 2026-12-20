@@ -209,6 +209,16 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
     }
 }
 
+/// The SSID of the network the station is joined to.
+fn joined_ssid() -> Option<String> {
+    let mut info = sys::wifi_ap_record_t::default();
+    if unsafe { sys::esp_wifi_sta_get_ap_info(&mut info) } != sys::ESP_OK {
+        return None;
+    }
+    let end = info.ssid.iter().position(|&b| b == 0).unwrap_or(info.ssid.len());
+    String::from_utf8(info.ssid[..end].to_vec()).ok()
+}
+
 /// One client session, from connecting until it ends. Returns why it ended.
 fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<String> {
     let prefix = format!("{}/relay/{}", b.root, d.id);
@@ -287,7 +297,8 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
             }
             d.with(|r| {
                 let accepted = if b.managed {
-                    r.managed_input(&b.root, &message.topic, seconds()).is_ok()
+                    r.managed_input(&b.root, &message.topic, &message.data, seconds(), utc())
+                        .is_ok()
                 } else {
                     r.mqtt(&message.topic, &message.data, message.retained, seconds(), utc())
                         .is_ok()
@@ -319,7 +330,31 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 println!("MQTT: connected to {} as {id}{managed}", b.uri);
             }
             if b.managed {
-                // Politburo's ACL allows the managed records only: no standalone status or telemetry.
+                // Politburo's ACL allows the managed records only: no standalone status or telemetry. On connect the
+                // relay republishes every retained record it owns: the broker keeps them in RAM only.
+                if let Some(report) = d.with(|r| {
+                    if !force && !r.report_pending {
+                        return None;
+                    }
+                    r.report_pending = false;
+                    // Fresh acceptance changes the content revision in the status record too.
+                    Some(r.managed_acceptance())
+                }) {
+                    if let Some(report) = report {
+                        client.enqueue(&format!("{prefix}/reported"), QoS::AtLeastOnce, true, &report)?;
+                    }
+                    heartbeat = now;
+                }
+                if let Some(report) = d.with(|r| {
+                    if !force && !r.intake.report_pending {
+                        return None;
+                    }
+                    r.intake.report_pending = false;
+                    r.config_reported(utc_ms(), joined_ssid()).ok()
+                }) {
+                    client.enqueue(&format!("{prefix}/config/reported"), QoS::AtLeastOnce, true, &report)?;
+                }
+                force = false;
                 if now >= heartbeat {
                     let memory = unsafe {
                         [
