@@ -800,6 +800,7 @@ impl<S: Store> Relay<S> {
     }
 
     /// Keep a fetched package after checking its header against its length. Returns a description for the console.
+    /// RAM-only: the package fetch calls this from a thread whose stack is in PSRAM, which must never write flash.
     pub fn install_display_firmware(
         &mut self,
         url: String,
@@ -867,6 +868,7 @@ impl<S: Store> Relay<S> {
         self.displays.firmware_slot = None;
     }
 
+    /// RAM-only, like [`Self::install_display_firmware`].
     pub fn display_firmware_failed(&mut self, message: String, uptime: u64) {
         self.displays.refetch = false;
         self.displays.package_error = Some(message);

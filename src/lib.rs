@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::collections::{BTreeMap, VecDeque};
 
-pub use api::{Action, Request, Response, ota_allowed};
+pub use api::{Action, OtaRequest, Request, Response, TlsProbe, ota_allowed};
 pub use displays::{Address, ENROLL_WINDOW_S, LinkOutcome, MAX_DISPLAYS, RenderInput, Rendering, render};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

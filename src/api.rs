@@ -19,9 +19,109 @@ pub enum Action {
     SelfTest,
     Restart,
     Broker,
-    Ota(String),
+    Ota(OtaRequest),
+    /// Development: TLS handshakes and requests against an HTTPS endpoint, measuring memory.
+    TlsProbe(TlsProbe),
     /// Render unsaved content for the page; the device layer answers the request when it is done.
     Preview(Box<crate::RenderInput>),
+}
+
+/// A development TLS probe: `count` HTTPS GET requests to `host:port` `path`, verifying the server certificate by its
+/// SHA-256 `pin`, or capturing it when no pin is given.
+#[derive(PartialEq, Debug, Clone)]
+pub struct TlsProbe {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub pin: Option<[u8; 32]>,
+    pub count: u32,
+}
+
+/// A URL-based relay update. Over HTTPS the server certificate must match `pin` (SHA-256 of its DER) or, without a
+/// pin, chain to the firmware's CA bundle.
+#[derive(PartialEq, Debug, Clone)]
+pub struct OtaRequest {
+    pub url: String,
+    pub pin: Option<[u8; 32]>,
+}
+
+impl OtaRequest {
+    /// Parse `{"url":"http(s)://…","pin":"<64 hex>"}`; a pin only with HTTPS.
+    pub fn parse(body: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            url: String,
+            #[serde(default)]
+            pin: Option<String>,
+        }
+        let b: Body = serde_json::from_slice(body)?;
+        let https = b.url.starts_with("https://");
+        let pin = parse_pin(b.pin)?;
+        if !(https || b.url.starts_with("http://"))
+            || (pin.is_some() && !https)
+            || b.url.len() > 512
+            || !b.url.bytes().all(|b| b.is_ascii_graphic())
+            || b.url.contains('@')
+        {
+            return Err(Error::Settings);
+        }
+        Ok(OtaRequest { url: b.url, pin })
+    }
+}
+
+/// A certificate pin: the SHA-256 of the server certificate's DER, 64 hex digits.
+fn parse_pin(text: Option<String>) -> Result<Option<[u8; 32]>> {
+    text.map(|text| {
+        crate::backup::unhex(&text)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or(Error::Settings)
+    })
+    .transpose()
+}
+
+impl TlsProbe {
+    /// Parse `{"url":"https://host[:port][/path]","pin":"<64 hex>","count":n}`; count 1 to 100, default 1.
+    pub fn parse(body: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            url: String,
+            #[serde(default)]
+            pin: Option<String>,
+            #[serde(default)]
+            count: Option<u32>,
+        }
+        let b: Body = serde_json::from_slice(body)?;
+        let rest = b.url.strip_prefix("https://").ok_or(Error::Settings)?;
+        let (authority, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| Error::Settings)?),
+            None => (authority, 443),
+        };
+        let pin = parse_pin(b.pin)?;
+        let count = b.count.unwrap_or(1);
+        if host.is_empty()
+            || host.len() > 253
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+            || port == 0
+            || path.len() > 256
+            || !path.bytes().all(|c| c.is_ascii_graphic())
+            || !(1..=100).contains(&count)
+        {
+            return Err(Error::Settings);
+        }
+        Ok(TlsProbe {
+            host: host.into(),
+            port,
+            path: path.into(),
+            pin,
+            count,
+        })
+    }
 }
 
 pub struct Response {
@@ -221,20 +321,15 @@ impl<S: Store> Relay<S> {
                 if !authenticated {
                     return Err(Error::Forbidden);
                 }
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Update {
-                    url: String,
+                action = Action::Ota(OtaRequest::parse(r.body)?);
+                status = 202;
+                json!({"queued":true})
+            }
+            ("POST", "tls-probe") => {
+                if !authenticated {
+                    return Err(Error::Forbidden);
                 }
-                let update: Update = serde_json::from_slice(r.body)?;
-                if !update.url.starts_with("http://")
-                    || update.url.len() > 512
-                    || !update.url.bytes().all(|b| b.is_ascii_graphic())
-                    || update.url.contains('@')
-                {
-                    return Err(Error::Settings);
-                }
-                action = Action::Ota(update.url);
+                action = Action::TlsProbe(TlsProbe::parse(r.body)?);
                 status = 202;
                 json!({"queued":true})
             }

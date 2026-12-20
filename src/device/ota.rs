@@ -6,22 +6,28 @@ use esp_idf_svc::{
     ota::EspFirmwareInfoLoad,
 };
 
-pub(super) fn start(d: Arc<Device>, url: String) -> bool {
+/// The OTA thread's stack, in internal RAM: a task that writes flash cannot have its stack in PSRAM. An update used
+/// 3.1 KiB of it over HTTP and 4.4 KiB over HTTPS, handshake included.
+const STACK: usize = 12288;
+
+pub(super) fn start(d: Arc<Device>, update: OtaRequest) -> bool {
     if d.status.pending.load(Relaxed) || d.status.ota.swap(1, Relaxed) == 1 {
         return false;
     }
     let task = d.clone();
     if thread::Builder::new()
         .name("ota".into())
-        .stack_size(24576)
+        .stack_size(STACK)
         .spawn(move || {
-            println!("OTA: fetching {url}");
-            match download(&url) {
+            println!("OTA: fetching {}", update.url);
+            let result = download(&update);
+            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+            match result {
                 Ok(()) => {
-                    println!("OTA: image verified and activated; restarting into it");
+                    println!("OTA: image verified and activated, stack {unused} of {STACK} unused; restarting into it");
                     esp_idf_svc::hal::reset::restart()
                 }
-                Err(e) => eprintln!("OTA: update rejected or interrupted: {e:#}"),
+                Err(e) => eprintln!("OTA: update rejected or interrupted: {e:#}; stack {unused} of {STACK} unused"),
             }
             task.status.ota.store(-1, Relaxed);
         })
@@ -36,13 +42,42 @@ pub(super) fn start(d: Arc<Device>, url: String) -> bool {
 /// Flash block erased in one operation when a write covers it whole and aligned.
 const ERASE_BLOCK: usize = 64 * 1024;
 
-fn download(url: &str) -> anyhow::Result<()> {
+fn download(update: &OtaRequest) -> anyhow::Result<()> {
+    let https = update.url.starts_with("https://");
+    // Certificate dates need the clock.
+    anyhow::ensure!(!https || utc().is_some(), "Waiting for the time before an HTTPS update");
     let mut http = EspHttpConnection::new(&Configuration {
         timeout: Some(Duration::from_secs(10)),
         follow_redirects_policy: FollowRedirectsPolicy::FollowNone,
+        crt_bundle_attach: match (https, update.pin) {
+            (false, _) => None,
+            (true, Some(_)) => Some(tls::attach),
+            (true, None) => Some(sys::esp_crt_bundle_attach),
+        },
         ..Default::default()
     })?;
-    http.initiate_request(Method::Get, url, &[])?;
+    // The handshake runs inside initiate_request.
+    let handshake = update.pin.map(|pin| tls::Handshake::begin(Some(pin)));
+    let requested = http.initiate_request(Method::Get, &update.url, &[]);
+    if let Some(handshake) = handshake {
+        let (seen, flags) = handshake.seen();
+        drop(handshake);
+        let Some(seen) = seen else {
+            // No certificate came: the connection failed before it, or the server sent none.
+            requested?;
+            anyhow::bail!("no server certificate");
+        };
+        let cert = crate::backup::hex(&seen);
+        anyhow::ensure!(
+            Some(seen) == update.pin,
+            "server certificate {cert} is not the pinned one"
+        );
+        // Flags other than the missing trust (cleared by the pin) fail the handshake: name or dates.
+        requested.map_err(|e| anyhow::anyhow!("{e}; pinned certificate {cert}, flags 0x{flags:x}"))?;
+        println!("OTA: server certificate matches the pin");
+    } else {
+        requested?;
+    }
     http.initiate_response()?;
     anyhow::ensure!(http.status() == 200, "Update unavailable");
     let length = http.header("Content-Length").map(str::parse::<usize>).transpose()?;

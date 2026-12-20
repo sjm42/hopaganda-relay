@@ -14,6 +14,7 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
         .stack_size(24576)
         .spawn(move || {
             let mut backoff = 1;
+            let mut waiting_for_time = false;
             loop {
                 if d.broker_changed.swap(false, Relaxed) {
                     backoff = 1;
@@ -26,9 +27,31 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                     continue;
                 }
                 let broker = d.with(|r| r.state.settings.mqtt.clone());
-                let _ = session(&d, &broker, &mut backoff);
-                d.status.online.store(false, Relaxed);
+                // Every certificate looks not yet valid until NTP sets the clock: no TLS attempts before that, and
+                // the first one follows at once.
+                if broker.uri.starts_with("mqtts://") && utc().is_none() {
+                    if !waiting_for_time {
+                        println!("MQTT: waiting for the time before connecting over TLS");
+                        waiting_for_time = true;
+                    }
+                    backoff = 1;
+                    wait(400);
+                    continue;
+                }
+                waiting_for_time = false;
+                let outcome = session(&d, &broker, &mut backoff);
+                let was_online = d.status.online.swap(false, Relaxed);
                 let delay = backoff * 750 + unsafe { sys::esp_random() } % (backoff * 250 + 1);
+                let reason = outcome.unwrap_or_else(|e| format!("{e:#}"));
+                let what = if was_online { "disconnected" } else { "not connected" };
+                if d.broker_changed.load(Relaxed) {
+                    println!("MQTT: {what} ({reason}); connecting again");
+                } else {
+                    println!(
+                        "MQTT: {what} ({reason}); next attempt in {:.1} s",
+                        delay as f32 / 1000.0
+                    );
+                }
                 for _ in (0..delay).step_by(250) {
                     if d.broker_changed.load(Relaxed) {
                         break;
@@ -47,19 +70,43 @@ struct Connection {
     subscriptions: AtomicU32,
 }
 
+/// A complete received publication, handed from the ESP-MQTT task to the broker thread.
+struct Inbound {
+    topic: String,
+    data: Vec<u8>,
+    retained: bool,
+}
+
+/// Publications waiting for the broker thread. A full queue drops the newest; retained state returns on reconnect.
+const INBOUND: usize = 16;
+
 struct Receiver {
     device: Arc<Device>,
     state: Arc<Connection>,
+    inbound: SyncSender<Inbound>,
     topic: String,
     data: Vec<u8>,
     total: usize,
     retained: bool,
 }
 
+/// Record the calling task's unused stack in `low` when it is the lowest seen; 0 means not yet measured. Each counter
+/// has a single writing task.
+fn stack_low_water(low: &AtomicU32) {
+    let free = unsafe { sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) };
+    let seen = low.load(Relaxed);
+    if seen == 0 || free < seen {
+        low.store(free, Relaxed);
+    }
+}
+
 // EspMqttEvent omits RETAIN and the SUBACK return code. Read those fields on
 // the client task, where ESP-MQTT serializes callbacks and owns the packet.
+// The client task's stack is in PSRAM (CONFIG_MQTT_TASK_STACK_ON_EXTERNAL_MEMORY), so this handler must not touch
+// flash: no NVS, OTA or relay lock. It only reassembles publications and queues them for the broker thread.
 unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: i32, data: *mut c_void) {
     let rx = unsafe { &mut *context.cast::<Receiver>() };
+    stack_low_water(&rx.device.status.mqtt_stack);
     match id {
         sys::esp_mqtt_event_id_t_MQTT_EVENT_CONNECTED => {
             rx.state.connected.store(true, Release);
@@ -108,17 +155,19 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
         .extend_from_slice(unsafe { std::slice::from_raw_parts(event.data.cast::<u8>(), event.data_len as usize) });
     if rx.data.len() == rx.total {
         rx.total = 0;
-        if !rx.device.broker_changed.load(Relaxed) && !rx.device.status.pending.load(Relaxed) {
-            rx.device.with(|r| {
-                if r.mqtt(&rx.topic, &rx.data, rx.retained, seconds(), utc()).is_err() {
-                    r.event(seconds(), "MQTT input rejected");
-                }
-            });
+        let message = Inbound {
+            topic: std::mem::take(&mut rx.topic),
+            data: std::mem::take(&mut rx.data),
+            retained: rx.retained,
+        };
+        if rx.inbound.try_send(message).is_err() {
+            println!("MQTT: input queue full, publication dropped");
         }
     }
 }
 
-fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<()> {
+/// One client session, from connecting until it ends. Returns why it ended.
+fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<String> {
     let prefix = format!("{}/relay/{}", b.root, d.id);
     let id = format!("hopaganda-{}", d.id);
     let availability = format!("{prefix}/availability");
@@ -158,10 +207,12 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<()>
         ..Default::default()
     };
     let state = Arc::new(Connection::default());
+    let (inbound, queue) = sync_channel::<Inbound>(INBOUND);
     // Declare the context first so the client stops and joins its task before it drops.
     let mut rx = Box::new(Receiver {
         state: state.clone(),
         device: d.clone(),
+        inbound,
         topic: String::new(),
         data: Vec::new(),
         total: 0,
@@ -185,6 +236,19 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<()>
     let mut force = true;
     let (mut heartbeat, mut telemetry) = (0, 0);
     while !state.failed.load(Acquire) && d.status.connected.load(Relaxed) && !d.broker_changed.load(Relaxed) {
+        while let Ok(message) = queue.try_recv() {
+            if d.broker_changed.load(Relaxed) || d.status.pending.load(Relaxed) {
+                continue;
+            }
+            d.with(|r| {
+                if r.mqtt(&message.topic, &message.data, message.retained, seconds(), utc())
+                    .is_err()
+                {
+                    r.event(seconds(), "MQTT input rejected");
+                }
+            });
+        }
+        stack_low_water(&d.status.broker_stack);
         let now = seconds();
         if state.connected.load(Acquire) && !subscribed {
             for suffix in ["set", "set/json", "set/text"] {
@@ -197,6 +261,7 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<()>
                 client.enqueue(&availability, QoS::AtLeastOnce, true, b"online")?;
                 d.status.online.store(true, Relaxed);
                 *backoff = 1;
+                println!("MQTT: connected to {} as {id}", b.uri);
             }
             if let Some(report) = d.with(|r| {
                 if !force && !r.report_pending {
@@ -237,5 +302,18 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<()>
     if d.status.online.load(Relaxed) {
         let _ = client.publish(&availability, QoS::AtLeastOnce, true, b"offline");
     }
-    Ok(())
+    Ok(if d.broker_changed.load(Relaxed) {
+        "broker settings changed"
+    } else if !d.status.connected.load(Relaxed) {
+        "Wi-Fi down"
+    } else if state.failed.load(Acquire) {
+        if d.status.online.load(Relaxed) {
+            "connection lost"
+        } else {
+            "connection failed"
+        }
+    } else {
+        "no session within 25 s"
+    }
+    .into())
 }

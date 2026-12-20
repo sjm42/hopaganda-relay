@@ -10,8 +10,14 @@ bootloader="$release/build/bootloader.bin"
 [[ -f $bootloader ]] || bootloader="$release/bootloader.bin"
 # RELAY_ERASE_NVS=1 also clears the default NVS: BLE bonds and the reset marker, never relay settings or content.
 # Needed once after the partition layout moved otadata and phy out of the enlarged nvs region.
+# On a relay restored as a replacement, the nvs erase also drops the adopted identity: it then starts as its own
+# hardware, refuses the relay record as another device's and needs the backup restored again.
 erase=otadata
-[[ ${RELAY_ERASE_NVS:-0} == 1 ]] && erase=otadata,nvs
+if [[ ${RELAY_ERASE_NVS:-0} == 1 ]]; then
+    erase=otadata,nvs
+    echo "RELAY_ERASE_NVS=1: erasing the default NVS on $ESPFLASH_PORT:" \
+        "BLE bonds, reset marker and any replacement identity" >&2
+fi
 exec espflash flash --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
     --bootloader "$bootloader" --partition-table partitions.csv --target-app-partition ota_0 \
     --erase-parts "$erase" "$release/hopaganda-relay" "$@"

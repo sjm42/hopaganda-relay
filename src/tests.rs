@@ -416,7 +416,7 @@ fn privileges_and_local_control() {
     assert_eq!(call(&mut r, "GET", "status", &[], "", false).status, 200);
     assert_eq!(call(&mut r, "GET", "content", &[], "", false).status, 401);
     assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 201);
-    for path in ["ota", "self-test", "identify"] {
+    for path in ["ota", "self-test", "identify", "tls-probe"] {
         assert_eq!(call(&mut r, "POST", path, &[], EDIT, true).status, 403);
     }
     let mut unconfigured = boot(None);
@@ -1653,4 +1653,88 @@ fn plain_tokens_from_older_records_work_until_settings_are_saved() {
     assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 200);
     // The two tokens may not be the same, even with one of them already hashed.
     assert_eq!(config(&mut r, json!({"content_token":ADMIN})).status, 422);
+}
+
+#[test]
+fn ota_requests() {
+    let mut r = boot(None);
+    setup(&mut r);
+    let pin = "ab".repeat(32);
+    let body = format!(r#"{{"url":"https://192.0.2.1:8443/relay.bin","pin":"{pin}"}}"#);
+    assert_eq!(call(&mut r, "POST", "ota", body.as_bytes(), EDIT, false).status, 403);
+    let queued = call(&mut r, "POST", "ota", body.as_bytes(), ADMIN, false);
+    assert_eq!(queued.status, 202);
+    assert_eq!(
+        queued.action,
+        Action::Ota(OtaRequest {
+            url: "https://192.0.2.1:8443/relay.bin".into(),
+            pin: Some([0xab; 32]),
+        })
+    );
+    for good in [
+        r#"{"url":"http://192.0.2.1/relay.bin"}"#,
+        r#"{"url":"https://updates.example.net/relay.bin"}"#,
+    ] {
+        assert_eq!(
+            OtaRequest::parse(good.as_bytes()).ok().map(|u| u.pin),
+            Some(None),
+            "{good}"
+        );
+    }
+    for bad in [
+        format!(r#"{{"url":"http://192.0.2.1/relay.bin","pin":"{pin}"}}"#),
+        r#"{"url":"ftp://192.0.2.1/relay.bin"}"#.into(),
+        r#"{"url":"https://user@192.0.2.1/relay.bin"}"#.into(),
+        r#"{"url":"https://192.0.2.1/a b"}"#.into(),
+        r#"{"url":"https://192.0.2.1/","pin":"abcd"}"#.into(),
+        r#"{"url":"https://192.0.2.1/","extra":1}"#.into(),
+    ] {
+        assert!(OtaRequest::parse(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn tls_probe_requests() {
+    let mut r = boot(None);
+    setup(&mut r);
+    let body = br#"{"url":"https://192.0.2.10:8443/health","count":3}"#;
+    assert_eq!(call(&mut r, "POST", "tls-probe", body, EDIT, false).status, 403);
+    let queued = call(&mut r, "POST", "tls-probe", body, ADMIN, false);
+    assert_eq!(queued.status, 202);
+    assert_eq!(
+        queued.action,
+        Action::TlsProbe(TlsProbe {
+            host: "192.0.2.10".into(),
+            port: 8443,
+            path: "/health".into(),
+            pin: None,
+            count: 3,
+        })
+    );
+    let pinned =
+        TlsProbe::parse(format!(r#"{{"url":"https://device.example.net","pin":"{}"}}"#, "ab".repeat(32)).as_bytes());
+    assert_eq!(
+        pinned.ok(),
+        Some(TlsProbe {
+            host: "device.example.net".into(),
+            port: 443,
+            path: "/".into(),
+            pin: Some([0xab; 32]),
+            count: 1,
+        })
+    );
+    for bad in [
+        r#"{"url":"http://192.0.2.1/"}"#,
+        r#"{"url":"https://user@192.0.2.1/"}"#,
+        r#"{"url":"https://192.0.2.1:0/"}"#,
+        r#"{"url":"https://192.0.2.1:99999/"}"#,
+        r#"{"url":"https://:443/"}"#,
+        r#"{"url":"https://192.0.2.1/a b"}"#,
+        r#"{"url":"https://192.0.2.1/","pin":"abcd"}"#,
+        r#"{"url":"https://192.0.2.1/","count":0}"#,
+        r#"{"url":"https://192.0.2.1/","count":101}"#,
+        r#"{"url":"https://192.0.2.1/","extra":1}"#,
+    ] {
+        assert!(TlsProbe::parse(bad.as_bytes()).is_err(), "{bad}");
+    }
 }

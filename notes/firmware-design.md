@@ -86,8 +86,8 @@ solely because time is unavailable. See [trust and bootstrapping](https://github
    the selected verifier. The existing standalone firmware download path can keep its own trust configuration.
 3. Put mbedTLS allocations in PSRAM with `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC` and shrink idle buffers with
    `CONFIG_MBEDTLS_DYNAMIC_BUFFER`, then verify where the buffers land. Budget about 33 KiB per live connection
-   for the two record buffers, plus certificate parsing, TCP buffers and task stack. Keep network task stacks
-   in internal RAM.
+   for the two record buffers, plus certificate parsing, TCP buffers and task stack. A task that writes flash
+   needs its stack in internal RAM; others may use PSRAM (see the trial results below).
 4. Expose clock readiness, current and low-water free internal heap and PSRAM, the largest free internal
    block, and stack margin for the measured network tasks. Compare idle and peak load on the same board.
    Test a cold boot with NTP blocked and restored, expired and wrong-host certificates, a changed HTTPS pin,
@@ -100,6 +100,31 @@ solely because time is unavailable. See [trust and bootstrapping](https://github
 The trial must verify both endpoints on the board before the pilot. Use the intended 20-year self-signed HTTPS
 leaf and the broker's actual trust configuration. If verification or memory headroom falls short, report the
 failure with the measurements.
+
+### TLS trial results (2026-12-20)
+
+On the Wio-LR2021 (ESP-IDF 6.1.1, mbedTLS 4.1.1) against an RMQTT 0.24 broker with a private CA and an HTTPS
+endpoint with a 20-year self-signed leaf:
+
+- MQTTS and HTTPS negotiated TLS 1.3 (`TLS1-3-AES-256-GCM-SHA384`, confirmed by a server-side capture); TLS 1.2
+  stays enabled. A pinned HTTPS handshake took about 760–840 ms and at most about 4 KiB of internal RAM; a probe
+  thread used about 5.3 KiB of stack, handshake included.
+- The pin, first-use capture, a changed pin, a wrong-host certificate and an expired certificate behave as specified.
+  Expiry needs `CONFIG_MBEDTLS_HAVE_TIME_DATE`: ESP-IDF leaves it off and then ignores validity dates.
+- 60 pinned requests during a BLE display firmware transfer all succeeded with MQTT connected and no controller
+  assert. Five broker outages of 5–90 s each ended in a reconnect; internal RAM returned to the same level.
+- A cold boot without NTP: no MQTTS or HTTPS attempt until the clock is set, then MQTT connects at once.
+- Internal RAM, not TLS, was the limit. A fast download (relay OTA, display package) with 32 Wi-Fi receive buffers
+  took free internal RAM to 16 bytes (`wifi:m f null`), task creation failed, and once a Tokio mutex allocation
+  panicked. Moving Wi-Fi and lwIP buffers to PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`) was worse: it raised
+  the block-ack window and left less internal RAM. What worked: at most 16 dynamic receive buffers, the ESP-MQTT task
+  stack (28 KiB) and buffers in PSRAM with incoming publications queued to the broker thread, a 12 KiB OTA stack
+  (3.1 KiB used over HTTP, 4.4 KiB over HTTPS) and the package fetch on a PSRAM stack. With MQTT connected, an
+  HTTP OTA then left at least 11.5 KiB of internal RAM free and an HTTPS OTA 27.7 KiB; idle with MQTT, about 60 KiB.
+- A pinned HTTPS relay OTA took 40 s for 3.2 MB, against 50 s over plain HTTP.
+
+A task whose stack is in PSRAM must never write flash, directly or through the relay lock: ESP-IDF disables the
+cache during flash writes. `CONFIG_MBEDTLS_DYNAMIC_BUFFER` was not needed.
 [ESP-TLS](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/protocols/esp_tls.html) · [ESP-IDF external RAM policy](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/external-ram.html#provide-external-ram-via-malloc)
 
 ## Setup, controls and status
@@ -131,7 +156,11 @@ Embed fonts and optional branding in the renderer-enabled application. They roll
 
 Use explicit record schemas, integrity checks and recoverable updates. Migrate into a new record before switching the active version. A failed migration preserves the prior usable state. Preserve rollback-readable settings during trial boots. Avoid replacing unmodified content or configuration. Network maintenance must not remove enrollments. Keep a reset-in-progress marker outside the data being erased until all required domains are cleared. Production factory reset has no compiled credentials. Development defaults may return after reset.
 
-Development OTA initially fetches a compatible image from a local HTTP server on a trusted network. Managed image hosting is a later milestone. Isolate the insecure development path from managed operation. Check target hardware and image integrity before activation. A checksum alone cannot authenticate a publisher. Allow equal and newer semantic versions. Refuse older ordinary OTA requests. Keep automatic rollback independent of version comparison.
+Development OTA initially fetches a compatible image from a local HTTP server on a trusted network. HTTPS works with a
+pinned server certificate, as Politburo's device listener will serve it, or with the CA bundle. Managed image hosting is
+a later milestone. Isolate the insecure development path from managed operation. Check target hardware and image
+integrity before activation. A checksum alone cannot authenticate a publisher. Allow equal and newer semantic versions.
+Refuse older ordinary OTA requests. Keep automatic rollback independent of version comparison.
 
 Enable [ESP-IDF rollback](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/system/ota.html). Confirm the trial boot after storage, runtime progress, network management and recovery functionality pass local checks. Optional peripherals and remote services never gate validation. Test incompatible images, corrupt download, power loss, same-version reinstall, migration failure and a failed trial boot.
 

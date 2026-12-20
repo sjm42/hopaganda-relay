@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 
 /// Wait this long after a failed fetch before trying the same URL again.
 pub(super) const RETRY_S: u64 = 600;
+/// The fetch thread's stack, in PSRAM. A fetch over HTTP used about 2.7 KiB; HTTPS adds a few KiB for the handshake.
+const STACK: usize = 16384;
 
 /// Fetch `url` on its own thread and hand the package to the relay. Returns false if a fetch is already running.
 pub(super) fn start(d: Arc<Device>, url: String) -> bool {
@@ -15,36 +17,35 @@ pub(super) fn start(d: Arc<Device>, url: String) -> bool {
         return false;
     }
     let task = d.clone();
-    let spawned = thread::Builder::new()
-        .name("package".into())
-        .stack_size(16384)
-        .spawn(move || {
-            println!("Display firmware: fetching {url}");
-            let began = millis();
-            // The relay records a refused package itself; a failed download is recorded here.
-            let result = match download(&url) {
-                Ok(bytes) => {
-                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                    task.with(|r| r.install_display_firmware(url.clone(), bytes, digest, seconds()))
-                }
-                Err(e) => {
-                    let message = format!("{e:#}");
-                    task.with(|r| r.display_firmware_failed(message.clone(), seconds()));
-                    Err(message)
-                }
-            };
-            match result {
-                Ok(text) => println!(
-                    "Display firmware: holding {text} in {:.1} s",
-                    (millis() - began) as f32 / 1000.0
-                ),
-                Err(message) => {
-                    eprintln!("Display firmware: {message}; trying again in {} min", RETRY_S / 60);
-                    task.package_retry_at.store((seconds() + RETRY_S) as u32, Relaxed);
-                }
+    // A PSRAM stack: the fetch writes no flash, and the relay methods it calls are RAM-only.
+    let spawned = spawn_with_psram_stack(c"package", STACK, move || {
+        println!("Display firmware: fetching {url}");
+        let began = millis();
+        // The relay records a refused package itself; a failed download is recorded here.
+        let result = match download(&url) {
+            Ok(bytes) => {
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                task.with(|r| r.install_display_firmware(url.clone(), bytes, digest, seconds()))
             }
-            task.fetching_package.store(false, Relaxed);
-        });
+            Err(e) => {
+                let message = format!("{e:#}");
+                task.with(|r| r.display_firmware_failed(message.clone(), seconds()));
+                Err(message)
+            }
+        };
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+        match result {
+            Ok(text) => println!(
+                "Display firmware: holding {text} in {:.1} s, stack {unused} of {STACK} unused",
+                (millis() - began) as f32 / 1000.0
+            ),
+            Err(message) => {
+                eprintln!("Display firmware: {message}; trying again in {} min", RETRY_S / 60);
+                task.package_retry_at.store((seconds() + RETRY_S) as u32, Relaxed);
+            }
+        }
+        task.fetching_package.store(false, Relaxed);
+    });
     if spawned.is_err() {
         d.fetching_package.store(false, Relaxed);
         return false;

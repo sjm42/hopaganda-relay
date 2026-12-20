@@ -7,6 +7,7 @@ mod mqtt;
 mod ota;
 mod package;
 mod storage;
+mod tls;
 mod wifi;
 
 use super::*;
@@ -37,20 +38,30 @@ use storage::Nvs;
 const RENDER_STACK: usize = 256 * 1024;
 
 /// Start `job` on a thread whose stack lives in PSRAM. Such a stack must never be in use while the flash cache is
-/// disabled, so the job only computes: no NVS, OTA or other flash writes, and no relay lock.
+/// disabled, so the job never writes flash: no NVS or OTA, directly or through the relay lock. Render jobs take no lock
+/// at all; the package fetch calls only the relay methods marked as RAM-only.
 fn spawn_in_psram<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<thread::JoinHandle<T>, String> {
+    spawn_with_psram_stack(c"render", RENDER_STACK, job)
+}
+
+/// [`spawn_in_psram`] with its own name and stack size.
+fn spawn_with_psram_stack<T: Send + 'static>(
+    name: &'static std::ffi::CStr,
+    stack: usize,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> std::result::Result<thread::JoinHandle<T>, String> {
     unsafe {
         let mut cfg = sys::esp_pthread_get_default_config();
-        cfg.stack_size = RENDER_STACK;
-        cfg.thread_name = c"render".as_ptr();
+        cfg.stack_size = stack;
+        cfg.thread_name = name.as_ptr();
         cfg.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
         // The configuration belongs to the calling thread: set it for this spawn only.
         if sys::esp_pthread_set_cfg(&cfg) != sys::ESP_OK {
             return Err("The relay could not configure its render task.".into());
         }
-        let spawned = thread::Builder::new().stack_size(RENDER_STACK).spawn(job);
+        let spawned = thread::Builder::new().stack_size(stack).spawn(job);
         let default = sys::esp_pthread_get_default_config();
         sys::esp_pthread_set_cfg(&default);
         spawned.map_err(|_| "The relay could not start its render task.".into())
@@ -93,6 +104,11 @@ struct Status {
     ble_links: AtomicU32,
     address: Mutex<Option<std::net::IpAddr>>,
     ap: OnceLock<(String, String)>,
+    /// The latest development TLS probe result.
+    tls_probe: Mutex<serde_json::Value>,
+    /// Lowest unused stack seen on the ESP-MQTT task and the broker thread, in bytes; 0 until measured.
+    mqtt_stack: AtomicU32,
+    broker_stack: AtomicU32,
 }
 
 struct Device {
@@ -158,12 +174,18 @@ impl Device {
             "slot":self.slot, "reset":unsafe{sys::esp_reset_reason()},
             "flash_bytes":self.flash_size,"psram_bytes":unsafe{sys::esp_psram_get_size()},
             "internal_free":unsafe{sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL)},
+            "internal_min":unsafe{sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL)},
+            "internal_largest":unsafe{sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL)},
+            "psram_free":unsafe{sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM)},
+            "psram_min":unsafe{sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_SPIRAM)},
             "heap_min":unsafe{sys::esp_get_minimum_free_heap_size()},"stack_min":s.stack.load(Relaxed),
             "ip":self.ip(),"rssi_dbm":s.rssi.load(Relaxed),"wifi":s.connected.load(Relaxed) as u8,
             "mqtt":s.online.load(Relaxed) as u8,"oled":s.oled.load(Relaxed) as u8,
             "expander":s.expander.load(Relaxed) as u8,"ota":s.ota.load(Relaxed),"pending":s.pending.load(Relaxed) as u8,
             "ble":s.ble.load(Relaxed) as u8,"ble_links":s.ble_links.load(Relaxed),
-            "commit":env!("RELAY_COMMIT"),"build":self.built
+            "commit":env!("RELAY_COMMIT"),"build":self.built,
+            "mqtt_stack_min":s.mqtt_stack.load(Relaxed),"broker_stack_min":s.broker_stack.load(Relaxed),
+            "tls_probe":s.tls_probe.lock().map(|v| v.clone()).unwrap_or_default()
         })
     }
 
@@ -172,7 +194,8 @@ impl Device {
             Action::None => (),
             Action::Broker => self.broker_changed.store(true, Relaxed),
             Action::Restart => self.reboot.store(true, Relaxed),
-            Action::Ota(url) => return ota::start(self.clone(), url),
+            Action::Ota(update) => return ota::start(self.clone(), update),
+            Action::TlsProbe(probe) => return tls::start(self.clone(), probe),
             job => return self.commands.try_send(job).is_ok(),
         }
         true

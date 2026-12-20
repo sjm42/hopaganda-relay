@@ -3,6 +3,24 @@
 ## Unreleased
 
 - Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
+- mbedTLS allocates in PSRAM, keeping internal RAM for Wi-Fi, BLE and task stacks.
+- Certificate validity dates are checked (`CONFIG_MBEDTLS_HAVE_TIME_DATE`). ESP-IDF ignored them before, so an
+  expired broker certificate was accepted.
+- MQTT over TLS waits for NTP instead of failing handshakes until the clock is set, and connects as soon as it is.
+  The console says when MQTT connects and why a session ended, with the delay before the next attempt.
+- Relay OTA accepts `https://` URLs: with `"pin"` the server certificate must match that SHA-256, without one it must
+  chain to the firmware's CA bundle.
+- Fast downloads (relay OTA, display packages) no longer exhaust internal RAM. At most 16 Wi-Fi receive buffers
+  (was 32); the ESP-MQTT task stack and buffers live in PSRAM, with incoming publications handled on the broker thread;
+  the OTA stack is 12 KiB (was 24 KiB) and the package fetch runs on a PSRAM stack. With MQTT connected, an OTA took
+  free internal RAM down to 16 bytes, Wi-Fi dropped packets and task creation failed; once the relay panicked.
+- I²C transactions wait up to 500 ms (was 60–80 ms), so an OLED write during a flash erase no longer times out and
+  restarts the OLED.
+- `RELAY_ERASE_NVS=1 ./flash` says on the console that it erases the BLE bonds and any replacement identity.
+- Development `POST /api/v1/tls-probe` for the managed TLS trial: HTTPS requests with the server certificate pinned or
+  captured in an mbedTLS verification callback, logging TLS version, cipher suite, fingerprint, timing and memory.
+- Status reports the internal RAM low-water mark and largest free block, free and low-water PSRAM, and the unused
+  stack of the ESP-MQTT task and the broker thread. The OTA and package fetch report their unused stack on the console.
 - USER button: read it as active high, as wired on the board. It was inverted: any short press asked **FACTORY RESET?**,
   and a second press while the question showed confirmed it. The three-second recovery AP hold never worked.
 - Recovery AP: hold USER three seconds again to leave it and rejoin Wi-Fi. The OLED says so. It still ends by itself

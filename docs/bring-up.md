@@ -65,6 +65,10 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    RELAY_ERASE_NVS=1 ./flash
    ```
 
+   The default NVS also holds the BLE bonds and, on a relay restored as a replacement, the adopted identity. Erasing
+   it there makes the board start as its own hardware: it refuses the relay record as another device's and runs
+   restricted until the backup is restored again. `./flash` says on the console when it erases it.
+
 2. Check for `Hopaganda 0.1.0 IDF v6.1`, flash 16777216, PSRAM 8388608 and slot `ota_0`.
    Check for `Axum HTTP server listening on port 80` on the console.
    Confirm the actual memory values on the unit. Release the serial port before flashing again.
@@ -134,8 +138,8 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
 ## Build evidence
 
 The TLS 1.3-enabled ESP-IDF v6.1.1 release build produced a 3,190,736-byte image for the 6,291,456-byte OTA
-slot (50.72%). The generated SDK configuration enables TLS 1.2 and 1.3. TLS 1.3 negotiation with the
-MQTT broker and the HTTPS endpoint still needs a board check.
+slot (50.72%). The generated SDK configuration enables TLS 1.2 and 1.3. The TLS trial build with the certificate
+date checks, the pinned HTTPS OTA and the memory changes was about 3,216,000 bytes (51.1%).
 
 The Rust release build used `esp-idf-sys` 0.39.0, `esp-idf-svc` 0.54.2, `embuild` 0.33.7,
 ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.54.2 and Axum 0.8.9.
@@ -171,3 +175,8 @@ signal readings. Rendering revision 18 took 937 ms and left 116,132 of 196,608 r
 
 On 2026-12-19 a relay 1.2 development build (about 3.2 MB of the 6 MiB slot) served two E1002 displays. One took a
 BLE firmware update while the other checked in and fetched content; neither transfer failed.
+
+On 2026-12-20 the managed TLS trial ran on the same board against a local RMQTT broker and HTTPS endpoint: MQTTS
+and HTTPS with TLS 1.3, certificate pins, wrong-host and expired certificates, load during a BLE firmware transfer,
+broker outages, a cold boot without NTP and a pinned HTTPS relay OTA. See the
+[trial results](../notes/firmware-design.md#tls-trial-results-2026-12-20).

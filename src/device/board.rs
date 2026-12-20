@@ -9,6 +9,11 @@ const LED: u8 = 1 << 6;
 const RESET: u8 = 1 << 5;
 const POWER: u8 = 1 << 3;
 const UNUSED: u8 = (1 << 1) | (1 << 2) | (1 << 4);
+/// I2C transaction timeout in ticks (1 ms). The I2C interrupt is not IRAM-safe, so a flash erase or write elsewhere
+/// (OTA, NVS) delays it: at 80 ms an OLED write timed out during such a write and the OLED had to be started again. A
+/// 64 KiB block erase takes up to a few hundred milliseconds. A missing device answers with a NACK at once, so this
+/// only bounds a stalled bus.
+const BUS_TIMEOUT: u32 = 500;
 
 type BusResult = std::result::Result<(), EspError>;
 
@@ -174,7 +179,7 @@ impl Board {
             if s.expander.load(Relaxed) && led == (self.outputs & LED != 0) {
                 self.outputs ^= LED;
                 s.expander
-                    .store(bus.write(EXPANDER, &[2, self.outputs], 60).is_ok(), Relaxed);
+                    .store(bus.write(EXPANDER, &[2, self.outputs], BUS_TIMEOUT).is_ok(), Relaxed);
             }
             if s.oled.load(Relaxed)
                 && let Err(e) = screen.show(bus, d, now, timeout)
@@ -193,16 +198,20 @@ impl Board {
 fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResult {
     let mut previous = [0];
     let mut direction = [0];
-    bus.write_read(EXPANDER, &[2], &mut previous, 60)?;
-    bus.write_read(EXPANDER, &[6], &mut direction, 60)?;
+    bus.write_read(EXPANDER, &[2], &mut previous, BUS_TIMEOUT)?;
+    bus.write_read(EXPANDER, &[6], &mut direction, BUS_TIMEOUT)?;
     *outputs = (previous[0] & !(UNUSED | RESET | POWER)) | LED;
-    bus.write(EXPANDER, &[2, *outputs], 60)?;
-    bus.write(EXPANDER, &[6, direction[0] & !(UNUSED | RESET | POWER | LED)], 60)?;
+    bus.write(EXPANDER, &[2, *outputs], BUS_TIMEOUT)?;
+    bus.write(
+        EXPANDER,
+        &[6, direction[0] & !(UNUSED | RESET | POWER | LED)],
+        BUS_TIMEOUT,
+    )?;
     s.expander.store(true, Relaxed);
     // Generous waits: after a cold power-up the panel needs longer than after a reset with power kept.
     for (bit, delay) in [(POWER, 150), (RESET, 100)] {
         *outputs |= bit;
-        bus.write(EXPANDER, &[2, *outputs], 60)?;
+        bus.write(EXPANDER, &[2, *outputs], BUS_TIMEOUT)?;
         wait(delay);
     }
     bus.write(
@@ -211,7 +220,7 @@ fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResul
             0, 0xae, 0xd5, 0x80, 0xa8, 63, 0xd3, 0, 0x40, 0xad, 0x8b, 0xa1, 0xc8, 0xda, 0x12, 0x81, 0x80, 0xd9, 0x22,
             0xdb, 0x35, 0xa4, 0xa6, 0xaf,
         ],
-        80,
+        BUS_TIMEOUT,
     )
 }
 
@@ -247,7 +256,7 @@ impl Screen {
             && !recovery
             && [self.confirm, self.identify, self.check].iter().all(|&end| end <= now);
         if sleep != self.sleeping {
-            bus.write(OLED, &[0, if sleep { 0xae } else { 0xaf }], 80)?;
+            bus.write(OLED, &[0, if sleep { 0xae } else { 0xaf }], BUS_TIMEOUT)?;
             self.sleeping = sleep;
         }
         if sleep {
@@ -322,8 +331,8 @@ fn draw(bus: &mut I2cDriver<'_>, text: &str, checker: bool) -> BusResult {
                 }
             }
         }
-        bus.write(OLED, &[0, 0xb0 + row as u8, 2, 0x10], 80)?;
-        bus.write(OLED, &line, 80)?;
+        bus.write(OLED, &[0, 0xb0 + row as u8, 2, 0x10], BUS_TIMEOUT)?;
+        bus.write(OLED, &line, BUS_TIMEOUT)?;
     }
     Ok(())
 }

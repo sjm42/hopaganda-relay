@@ -21,8 +21,18 @@ credentials on an untrusted network.
 - Settings, events, display listing and enrollment, diagnostics, identification and self-test require administrative
   access.
   Events include uptime and fixed descriptions. Diagnostics exclude content, event payloads and secrets.
-- OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development.
-  Status reports the OTA state as 0 idle, 1 downloading or −1 failed. Success reboots the device.
+- OTA requires the configured admin token. It accepts `{"url":"http://192.0.2.1/relay.bin"}` for development, or an
+  `https://` URL. Over HTTPS the server certificate must match `"pin":"<SHA-256 of the certificate DER, 64 hex>"`
+  when given, or chain to the firmware's CA bundle without a pin; hostname and validity dates are checked, so an
+  HTTPS update waits for NTP. A pin with an `http://` URL is refused. Status reports the OTA state as 0 idle,
+  1 downloading or −1 failed. Success reboots the device.
+- `POST /tls-probe` is a development check for the managed TLS trial and requires the admin token. It accepts
+  `{"url":"https://192.0.2.10:8443/","pin":"<SHA-256 of the certificate DER, 64 hex>","count":10}`, where `pin` is
+  optional and `count` is 1 to 100, default 1. It makes that many HTTPS GET requests, two seconds apart, through
+  esp-tls and mbedTLS with the server certificate checked in a verification callback: pinned when `pin` is given,
+  captured on first use otherwise. Hostname and validity dates are still checked, so the clock must be set. Each
+  request logs the negotiated TLS version and cipher suite, the certificate fingerprint, the handshake time and
+  memory. Status shows the latest result under `tls_probe`. One probe runs at a time.
 - Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
   A backup is everything a relay needs to carry on: the settings record (network and MQTT secrets in plain text,
   token hashes, display defaults with their Wi-Fi passwords, private key material, content and input digests),
@@ -155,8 +165,9 @@ Separate read-only monitoring, content input, administration and backup privileg
 Status and diagnostics include the device and firmware identity, IDF version, build time, Git revision, wire
 version, OTA slot and state, reset reason, uptime, address, RSSI in dBm, clock (`utc` seconds, null until NTP),
 Wi-Fi, MQTT, screen and expander state, configured limits, revision, flash, PSRAM, internal free heap, minimum free heap
-and minimum remaining main-task stack. Memory quantities are bytes. Status counts bound displays; diagnostics add
-whether BLE runs and how many display links are open.
+and minimum remaining main-task stack. `internal_min`, `internal_largest`, `psram_free` and `psram_min` give the
+internal RAM low-water mark and largest free block, and free and low-water PSRAM. Memory quantities are bytes.
+Status counts bound displays; diagnostics add whether BLE runs and how many display links are open.
 
 ## Display settings
 
