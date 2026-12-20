@@ -522,7 +522,7 @@ function displayPanel(display) {
   rename.type = "button";
   rename.textContent = display.name ? "Rename" : "Name";
   rename.onclick = handle(async () => {
-    const name = prompt("Name, also the display's hostname: letters, digits and hyphens, at most 31", display.name);
+    const name = prompt("Name, also the display's hostname: letters, digits, '-', '_' and '.', at most 31", display.name);
     if (name === null) return;
     await api(`displays/${display.id}`, "PUT", { name: name.trim() });
     await loadDisplays();

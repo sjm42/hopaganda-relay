@@ -173,7 +173,6 @@ fn host(s: &str) -> bool {
 }
 
 impl Profile {
-    /// The same profile as Politburo's records name its fields.
     /// A profile from Politburo's settings record.
     pub(crate) fn from_managed(p: &hopaganda_proto::managed::WifiProfile) -> Self {
         Self {
@@ -250,8 +249,7 @@ impl Settings {
                 .iter()
                 .enumerate()
                 .any(|(i, p)| self.profiles[..i].iter().any(|other| other.ssid == p.ssid))
-            || (!self.hostname.is_empty()
-                && (!host(&self.hostname) || self.hostname.len() > 31 || self.hostname.contains(['.', ':'])))
+            || !hopaganda_proto::settings::valid_hostname(&self.hostname)
             || (!self.ntp.is_empty() && !host(&self.ntp))
             || !bounded(&broker.uri, 255)
             || (!broker.uri.is_empty()

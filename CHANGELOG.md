@@ -13,6 +13,9 @@
 - Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
+- Relay hostnames and display names follow the shared rule: letters, digits, `-`, `_` and `.`, at most 31 bytes,
+  with no leading, trailing or doubled dot. Displays on firmware from before this rule refuse a settings record
+  whose name uses `_` or `.`.
 - Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
 - mbedTLS allocates in PSRAM, keeping internal RAM for Wi-Fi, BLE and task stacks.
 - Certificate validity dates are checked (`CONFIG_MBEDTLS_HAVE_TIME_DATE`). ESP-IDF ignored them before, so an

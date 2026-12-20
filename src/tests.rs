@@ -235,6 +235,18 @@ fn a_record_from_before_new_settings_fields_still_loads() {
 }
 
 #[test]
+fn relay_hostname_follows_the_shared_rule() {
+    let mut r = boot(None);
+    setup(&mut r);
+    for name in ["lobby.sign_1", "relay-2", ""] {
+        assert_eq!(config(&mut r, json!({"hostname": name})).status, 200, "{name}");
+    }
+    for name in [".lobby", "lobby.", "a..b", "a:b", "lobby sign", &"x".repeat(32)] {
+        assert_eq!(config(&mut r, json!({"hostname": name})).status, 422, "{name}");
+    }
+}
+
+#[test]
 fn same_device_backup_includes_keys_atomic_restore_and_corruption_detection() {
     let mut r = boot(None);
     setup(&mut r);
@@ -923,7 +935,7 @@ mod display_link {
             let body = json!({"name": name}).to_string();
             call(r, "PUT", &format!("displays/{DISPLAY}"), body.as_bytes(), ADMIN, false).status
         };
-        assert_eq!(rename(&mut r, "lobby.sign"), 422);
+        assert_eq!(rename(&mut r, "lobby..sign"), 422);
         assert_eq!(rename(&mut r, "lobby-sign"), 200);
         assert_eq!(listed(&mut r)["name"], "lobby-sign");
         let named = offer(&mut r, Some(first.fingerprint), 0, 53).unwrap();
