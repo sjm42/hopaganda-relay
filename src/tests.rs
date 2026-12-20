@@ -1867,6 +1867,48 @@ mod enrollment {
     }
 
     #[test]
+    fn managed_session_topics_and_status() {
+        let mut r = started();
+        assert_eq!(
+            r.managed_input("hopaganda/v1", "hopaganda/v1/relay/001122334455/config", 1),
+            Err(Error::Target)
+        );
+        enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        assert_eq!(
+            r.managed_topics(&root),
+            ["set", "config", "displays"].map(|s| format!("hopaganda/v1/relay/001122334455/{s}"))
+        );
+        assert!(
+            r.managed_input(&root, "hopaganda/v1/relay/001122334455/config", 52)
+                .is_ok()
+        );
+        assert_eq!(
+            r.managed_input(&root, "hopaganda/v1/relay/001122334455/set/json", 52),
+            Err(Error::Target)
+        );
+        assert_eq!(
+            r.managed_input(&root, "hopaganda/v1/relay/0a1b2c3d4e5f/config", 52),
+            Err(Error::Target)
+        );
+
+        let status: hopaganda_proto::managed::RelayStatus = decode(
+            &r.managed_status(86_400, Some(1_797_724_805_000), Some(-61), [61_234, 48_100, 7_340_032])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (status.relay, status.mode, status.uptime_s),
+            (ID, Mode::Managed, 86_400)
+        );
+        assert_eq!(
+            (status.rssi_dbm, status.heap_min, status.displays),
+            (Some(-61), Some(48_100), 0)
+        );
+        assert_eq!(status.firmware, crate::VERSION);
+    }
+
+    #[test]
     fn a_changed_certificate_or_refusal_ends_the_attempt() {
         let mut r = started();
         r.enrollment_next(42).unwrap();

@@ -535,3 +535,53 @@ impl<S: Store> Relay<S> {
         Ok(self.managed_json())
     }
 }
+
+impl<S: Store> Relay<S> {
+    /// The topics a managed relay subscribes to under `root`: central content, settings and the display list.
+    pub fn managed_topics(&self, root: &str) -> [String; 3] {
+        ["set", "config", "displays"].map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))
+    }
+
+    /// A publication on a managed relay's topics. Intake of content, settings and the display list is the next
+    /// step; until then each publication is checked for its topic, recorded and otherwise ignored.
+    pub fn managed_input(&mut self, root: &str, topic: &str, uptime: u64) -> Result<()> {
+        if !self.managed() {
+            return Err(Error::Target);
+        }
+        if !self.managed_topics(root).iter().any(|t| t == topic) {
+            return Err(Error::Target);
+        }
+        self.event(uptime, "Central input received; intake not implemented yet");
+        Ok(())
+    }
+
+    /// `relay/R/status` for a managed relay with a broker session. `memory` is free internal RAM, its low-water mark
+    /// and free PSRAM.
+    pub fn managed_status(
+        &self,
+        uptime: u64,
+        observed_ms: Option<u64>,
+        rssi_dbm: Option<i8>,
+        memory: [u32; 3],
+    ) -> Result<Vec<u8>> {
+        managed::encode(&managed::RelayStatus {
+            v: managed::VERSION,
+            relay: self.id,
+            observed_ms,
+            mode: self.mode(),
+            model: crate::MODEL.into(),
+            firmware: crate::VERSION.into(),
+            build: None,
+            uptime_s: uptime,
+            rssi_dbm,
+            content_revision: None,
+            displays: self.display_count() as u32,
+            display_firmware: None,
+            relay_firmware: None,
+            heap_free: Some(memory[0]),
+            heap_min: Some(memory[1]),
+            psram_free: Some(memory[2]),
+        })
+        .map_err(|_| Error::Malformed)
+    }
+}

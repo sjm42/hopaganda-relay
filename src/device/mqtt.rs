@@ -4,9 +4,45 @@ use esp_idf_svc::{
     handle::RawHandle,
     mqtt::client::{EspMqttClient, LwtConfiguration, MqttClientConfiguration, MqttProtocolVersion, QoS},
 };
-use settings::Broker;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::Ordering::{Acquire, Release};
+
+/// What a session connects with: the standalone broker settings, or a managed relay's credentials.
+struct Plan {
+    uri: String,
+    root: String,
+    client_id: String,
+    username: String,
+    password: String,
+    ca: String,
+    managed: bool,
+}
+
+impl Plan {
+    fn current(r: &Relay<Nvs>, id: &str) -> Option<Plan> {
+        if let Some(m) = r.managed_broker() {
+            return Some(Plan {
+                uri: m.uri.clone(),
+                root: m.root.clone(),
+                client_id: m.client_id.clone(),
+                username: m.username.clone(),
+                password: m.password.as_str().into(),
+                ca: m.ca.clone(),
+                managed: true,
+            });
+        }
+        let b = &r.state.settings.mqtt;
+        (!r.managed() && !b.uri.is_empty()).then(|| Plan {
+            uri: b.uri.clone(),
+            root: b.root.clone(),
+            client_id: format!("hopaganda-{id}"),
+            username: b.username.clone(),
+            password: b.password.clone(),
+            ca: b.ca.clone(),
+            managed: false,
+        })
+    }
+}
 
 pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -19,14 +55,14 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                 if d.broker_changed.swap(false, Relaxed) {
                     backoff = 1;
                 }
-                if !d.status.connected.load(Relaxed)
-                    || d.status.pending.load(Relaxed)
-                    || d.with(|r| r.state.settings.mqtt.uri.is_empty())
-                {
+                if !d.status.connected.load(Relaxed) || d.status.pending.load(Relaxed) {
                     wait(400);
                     continue;
                 }
-                let broker = d.with(|r| r.state.settings.mqtt.clone());
+                let Some(broker) = d.with(|r| Plan::current(r, &d.id)) else {
+                    wait(400);
+                    continue;
+                };
                 // Every certificate looks not yet valid until NTP sets the clock: no TLS attempts before that, and
                 // the first one follows at once.
                 if broker.uri.starts_with("mqtts://") && utc().is_none() {
@@ -67,6 +103,8 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
 struct Connection {
     connected: AtomicBool,
     failed: AtomicBool,
+    /// The broker answered CONNACK with a refusal: bad credentials, or (Politburo down) every login refused.
+    refused: AtomicBool,
     subscriptions: AtomicU32,
 }
 
@@ -113,6 +151,11 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
             return;
         }
         sys::esp_mqtt_event_id_t_MQTT_EVENT_ERROR | sys::esp_mqtt_event_id_t_MQTT_EVENT_DISCONNECTED => {
+            let error = unsafe { data.cast::<sys::esp_mqtt_event_t>().as_ref() }
+                .and_then(|event| unsafe { event.error_handle.as_ref() });
+            if error.is_some_and(|e| e.error_type == sys::esp_mqtt_error_type_t_MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+                rx.state.refused.store(true, Release);
+            }
             rx.state.failed.store(true, Release);
             return;
         }
@@ -167,9 +210,9 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
 }
 
 /// One client session, from connecting until it ends. Returns why it ended.
-fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<String> {
+fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<String> {
     let prefix = format!("{}/relay/{}", b.root, d.id);
-    let id = format!("hopaganda-{}", d.id);
+    let id = &b.client_id;
     let availability = format!("{prefix}/availability");
     let tls = b.uri.starts_with("mqtts://");
     // Only the broker uses the global trust store. Replace its dynamically
@@ -184,7 +227,9 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<Str
     }
     let conf = MqttClientConfiguration {
         protocol_version: Some(MqttProtocolVersion::V3_1_1),
-        client_id: Some(&id),
+        client_id: Some(id),
+        // Managed: the broker publishes the Will at most about 90 s after a silent failure.
+        keep_alive_interval: b.managed.then_some(Duration::from_secs(60)),
         username: (!b.username.is_empty()).then_some(&b.username),
         password: (!b.password.is_empty()).then_some(&b.password),
         lwt: Some(LwtConfiguration {
@@ -241,9 +286,13 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<Str
                 continue;
             }
             d.with(|r| {
-                if r.mqtt(&message.topic, &message.data, message.retained, seconds(), utc())
-                    .is_err()
-                {
+                let accepted = if b.managed {
+                    r.managed_input(&b.root, &message.topic, seconds()).is_ok()
+                } else {
+                    r.mqtt(&message.topic, &message.data, message.retained, seconds(), utc())
+                        .is_ok()
+                };
+                if !accepted {
                     r.event(seconds(), "MQTT input rejected");
                 }
             });
@@ -251,7 +300,12 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<Str
         stack_low_water(&d.status.broker_stack);
         let now = seconds();
         if state.connected.load(Acquire) && !subscribed {
-            for suffix in ["set", "set/json", "set/text"] {
+            let suffixes = if b.managed {
+                ["set", "config", "displays"]
+            } else {
+                ["set", "set/json", "set/text"]
+            };
+            for suffix in suffixes {
                 client.subscribe(&format!("{prefix}/{suffix}"), QoS::AtLeastOnce)?;
             }
             subscribed = true;
@@ -261,7 +315,28 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<Str
                 client.enqueue(&availability, QoS::AtLeastOnce, true, b"online")?;
                 d.status.online.store(true, Relaxed);
                 *backoff = 1;
-                println!("MQTT: connected to {} as {id}", b.uri);
+                let managed = if b.managed { " (managed)" } else { "" };
+                println!("MQTT: connected to {} as {id}{managed}", b.uri);
+            }
+            if b.managed {
+                // Politburo's ACL allows the managed records only: no standalone status or telemetry.
+                if now >= heartbeat {
+                    let memory = unsafe {
+                        [
+                            sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL) as u32,
+                            sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL) as u32,
+                            sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM) as u32,
+                        ]
+                    };
+                    let rssi = i8::try_from(d.status.rssi.load(Relaxed)).ok().filter(|r| *r != 0);
+                    let status = d.with(|r| r.managed_status(now, utc_ms(), rssi, memory));
+                    if let Ok(status) = status {
+                        client.enqueue(&format!("{prefix}/status"), QoS::AtLeastOnce, true, &status)?;
+                    }
+                    heartbeat = now + 60;
+                }
+                wait(300);
+                continue;
             }
             if let Some(report) = d.with(|r| {
                 if !force && !r.report_pending {
@@ -306,6 +381,8 @@ fn session(d: &Arc<Device>, b: &Broker, backoff: &mut u32) -> anyhow::Result<Str
         "broker settings changed"
     } else if !d.status.connected.load(Relaxed) {
         "Wi-Fi down"
+    } else if state.refused.load(Acquire) {
+        "the broker refused the credentials"
     } else if state.failed.load(Acquire) {
         if d.status.online.load(Relaxed) {
             "connection lost"
