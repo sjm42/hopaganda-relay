@@ -190,8 +190,15 @@ reports `"wifi":"override"` until the next revision. The display package the rec
 `GET /device/v1/firmware/{sha256}` with the pinned certificate and device token into RAM, checked against the size
 and digest the record gives and against its header, then offered to approved displays running an older version; the
 local offer and force switches do not apply. `relay/R/status` reports it as `fetching`, `ready` or `invalid`. An
-invalid file is not fetched again until the record names another. The relay image the record names is recorded;
-installing it comes later. Public status remains available. Do not expose state-changing GETs.
+invalid file is not fetched again until the record names another.
+
+The relay image the record names is installed when its digest differs from the last one installed this way, older
+versions included: streamed from the same route into the inactive slot, its project name checked, its size and
+SHA-256 checked before the slot is set to boot. The relay then waits until no display holds a BLE link or a firmware
+transfer, reports, publishes `offline` and restarts. `relay/R/status` reports `fetching`, `pending` until the image
+confirms itself on trial, then `running`. One that does not confirm itself is rolled back by the bootloader and
+reported `rolled_back`; a file that fails the checks is `invalid`. Neither is tried again until the record names
+another file. The local OTA route still works while managed. Public status remains available. Do not expose state-changing GETs.
 
 **Backup upload.** A managed relay sends its full backup, the same archive the admin download gives, to
 `PUT /device/v1/backup` with its `Content-Digest`, once the archive has stayed unchanged for a minute after a change

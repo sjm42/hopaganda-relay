@@ -319,6 +319,9 @@ pub fn run() -> anyhow::Result<()> {
     if slot.state == SlotState::Unverified {
         println!("Firmware image on trial: confirming in 8 s if healthy, else rolling back");
     }
+    // An image from Politburo that did not confirm itself left the bootloader here.
+    let on_trial = slot.state == SlotState::Unverified;
+    device.with(|r| r.relay_image_booted(&slot.label, on_trial, seconds()));
     drop(ota);
     let user = PinDriver::input(peripherals.pins.gpio46, Pull::Floating)?;
     let mut board = board::Board::new(user, bus, s, started);
@@ -339,10 +342,28 @@ pub fn run() -> anyhow::Result<()> {
     let mut package_check = 0;
     let mut backup_check = 0;
     loop {
-        // Politburo's copy of the backup; the core decides whether one is due.
+        // Requests to Politburo and the relay image it assigns; the core decides whether one is due.
         if seconds() >= backup_check {
             backup_check = seconds() + 10;
             upload::check(&device);
+            if s.connected.load(Relaxed)
+                && utc().is_some()
+                && s.ota.load(Relaxed) != 1
+                && let Some(fetch) = device.with(|r| r.relay_image_due(seconds()))
+            {
+                ota::start_central(device.clone(), fetch);
+            }
+        }
+        // A written image waits until no display is connected or fetching firmware.
+        let links = s.ble_links.load(Relaxed);
+        if device.with(|r| r.take_relay_image_restart(links, seconds())) {
+            println!("OTA: restarting into the relay image from Politburo");
+            if s.online.load(Relaxed) {
+                // The broker session reports, publishes offline and restarts.
+                device.with(|r| r.intake.restart_wanted = true);
+            } else {
+                device.reboot.store(true, Relaxed);
+            }
         }
         // Fetch display firmware once the network is up, after a URL change or on request from the page.
         if seconds() >= package_check {
@@ -396,6 +417,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             s.pending.store(false, Relaxed);
             println!("Firmware image confirmed");
+            device.with(|r| r.relay_image_confirmed(&device.slot, seconds()));
         }
         if device.reboot.load(Relaxed) && s.ota.load(Relaxed) != 1 {
             wait(1000);

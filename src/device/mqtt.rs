@@ -377,7 +377,7 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 }
                 force = false;
                 if restarting {
-                    println!("MQTT: central settings change the network; going offline and restarting");
+                    println!("MQTT: restarting for central settings or a new relay image; going offline");
                     client.enqueue(&availability, QoS::AtLeastOnce, true, b"offline")?;
                     wait(1500);
                     d.reboot.store(true, Relaxed);

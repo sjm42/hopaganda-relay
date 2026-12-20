@@ -793,6 +793,14 @@ impl<S: Store> Relay<S> {
         }
     }
 
+    /// Whether a display is in a firmware transfer: one fetched a chunk or took an offer within the slot's hold time.
+    pub(crate) fn firmware_transfer_active(&self, uptime: u64) -> bool {
+        self.displays
+            .firmware_slot
+            .as_ref()
+            .is_some_and(|(_, last)| uptime.saturating_sub(*last) < FIRMWARE_SLOT_S)
+    }
+
     /// Whether another display holds the firmware transfer slot. Otherwise `id` takes it.
     fn firmware_busy(&mut self, id: &str, uptime: u64) -> bool {
         if let Some((holder, last)) = &self.displays.firmware_slot

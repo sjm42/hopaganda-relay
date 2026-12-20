@@ -13,6 +13,8 @@
 - Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
+- Managed relays install the relay image Politburo's settings name, by digest, restart into it when no display is
+  connected, and report it pending, running, rolled back or invalid.
 - Managed relays fetch the display package Politburo's settings name, by digest over the device listener, verify
   it and offer it to approved displays; `relay/R/status` reports its state.
 - Managed relays submit displays awaiting approval to Politburo, again after each broker reconnect, and remove a

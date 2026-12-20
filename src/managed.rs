@@ -58,6 +58,9 @@ pub(crate) struct Managed {
     pub(crate) display_firmware: Option<FirmwarePackage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) relay_firmware: Option<FirmwarePackage>,
+    /// The relay image last installed from Politburo and what became of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_image: Option<crate::image::Installed>,
     /// Where the Wi-Fi profiles came from, as reported in `config/reported`.
     #[serde(default, skip_serializing_if = "is_central")]
     pub(crate) wifi: WifiSource,
@@ -519,6 +522,7 @@ impl<S: Store> Relay<S> {
             telemetry_s: None,
             display_firmware: None,
             relay_firmware: None,
+            relay_image: None,
             wifi: WifiSource::Central,
             wifi_previous: None,
         });
@@ -646,7 +650,7 @@ impl<S: Store> Relay<S> {
             content_revision: self.state.managed.as_ref().and_then(|m| m.content),
             displays: self.display_count() as u32,
             display_firmware: self.display_package_status(),
-            relay_firmware: None,
+            relay_firmware: self.relay_image_status(),
             heap_free: Some(memory[0]),
             heap_min: Some(memory[1]),
             psram_free: Some(memory[2]),

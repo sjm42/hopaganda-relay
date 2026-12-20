@@ -233,7 +233,7 @@ impl<S: Store> Relay<S> {
     }
 
     /// Seconds to wait after `failures` failures in a row: 5 s up to 5 min with jitter, longer when Politburo asks.
-    fn backoff(&mut self, failures: u32, retry_after_s: Option<u64>) -> u64 {
+    pub(crate) fn backoff(&mut self, failures: u32, retry_after_s: Option<u64>) -> u64 {
         let cap = (managed::RETRY_MIN_S << failures.saturating_sub(1).min(6)).min(managed::RETRY_MAX_S);
         let random = u64::from_le_bytes(self.random_bytes::<8>());
         let wait = managed::RETRY_MIN_S + random % (cap - managed::RETRY_MIN_S + 1);

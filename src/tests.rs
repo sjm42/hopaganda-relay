@@ -2292,6 +2292,72 @@ mod enrollment {
     }
 
     #[test]
+    fn relay_images_from_politburo_install_once_and_report_rollbacks() {
+        use hopaganda_proto::managed::{PackageState, RelayStatus};
+        let mut r = started();
+        enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/001122334455/config");
+        let assign = |r: &mut Relay<Memory>, revision: u64, sha: u8| {
+            let config = json!({"v":1,"relay":"001122334455","revision":revision,"issued_ms":revision,
+                "relay_settings":{"time_zone":"","hostname":"","ntp":"","oled_timeout_s":300,"heartbeat_s":60,
+                    "telemetry_s":300,"wifi":[{"ssid":"fictional","password":"wifi-secret"}],
+                    "relay_firmware":{"sha256":format!("{sha:02x}").repeat(32),"bytes":3_000_000}},
+                "display_defaults":{}});
+            r.managed_input(&root, &topic, config.to_string().as_bytes(), 60, None)
+                .unwrap();
+        };
+        let status = |r: &Relay<Memory>| {
+            let status: RelayStatus = decode(&r.managed_status(70, None, None, [0; 3]).unwrap()).unwrap();
+            status.relay_firmware.map(|p| (p.sha256.0[0], p.state))
+        };
+        assert_eq!(status(&r), None);
+        assert!(r.relay_image_due(60).is_none());
+
+        assign(&mut r, 1_797_724_860_000, 0xaa);
+        assert_eq!(status(&r), Some((0xaa, PackageState::Fetching)));
+        let fetch = r.relay_image_due(61).unwrap();
+        assert_eq!((fetch.sha256, fetch.bytes, fetch.to.pin), ([0xaa; 32], 3_000_000, CERT));
+        // A failed fetch backs off.
+        let wait = r.relay_image_failed(61);
+        assert!(r.relay_image_due(61 + wait - 1).is_none());
+        assert!(r.relay_image_due(61 + wait).is_some());
+
+        // Written: pending, never fetched again, restarted into once no display is connected.
+        r.relay_image_written([0xaa; 32], "ota_1", 100).unwrap();
+        assert_eq!(status(&r), Some((0xaa, PackageState::Pending)));
+        assert!(r.relay_image_due(1000).is_none());
+        assert!(!r.take_relay_image_restart(1, 101));
+        assert!(r.take_relay_image_restart(0, 102));
+        assert!(!r.take_relay_image_restart(0, 103));
+        // After the restart it is on trial, then confirms itself.
+        let mut r = Relay::open(ID, Memory::default(), Some(&r.store.bytes)).unwrap();
+        r.relay_image_booted("ota_1", true, 0);
+        assert_eq!(status(&r), Some((0xaa, PackageState::Pending)));
+        r.relay_image_confirmed("ota_1", 9);
+        assert_eq!(status(&r), Some((0xaa, PackageState::Running)));
+        assert!(r.relay_image_due(100).is_none());
+
+        // Another image that does not confirm itself: the bootloader returns to the old slot.
+        assign(&mut r, 1_797_724_870_000, 0xbb);
+        r.relay_image_written([0xbb; 32], "ota_0", 110).unwrap();
+        let mut r = Relay::open(ID, Memory::default(), Some(&r.store.bytes)).unwrap();
+        r.relay_image_booted("ota_1", false, 0);
+        assert_eq!(status(&r), Some((0xbb, PackageState::RolledBack)));
+        assert!(
+            r.relay_image_due(100).is_none(),
+            "a rolled-back image is not tried again"
+        );
+
+        // A file that is not the image named is invalid and not fetched again.
+        assign(&mut r, 1_797_724_880_000, 0xcc);
+        assert!(r.relay_image_due(100).is_some());
+        r.relay_image_invalid([0xcc; 32], 101).unwrap();
+        assert_eq!(status(&r), Some((0xcc, PackageState::Invalid)));
+        assert!(r.relay_image_due(1000).is_none());
+    }
+
+    #[test]
     fn central_settings_apply_with_a_wifi_trial_and_revert() {
         use hopaganda_proto::managed::{Refusal, WifiSource};
         let mut r = started();

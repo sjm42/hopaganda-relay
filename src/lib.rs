@@ -8,6 +8,8 @@ mod backup;
 #[cfg(target_os = "espidf")]
 mod device;
 mod displays;
+mod image;
+pub use image::ImageFetch;
 mod intake;
 #[cfg(target_os = "espidf")]
 pub use device::run;
@@ -199,6 +201,8 @@ pub struct Relay<S> {
     pub intake: intake::Intake,
     /// Politburo's copy of the full backup. In RAM, but for the acknowledged digest.
     uploads: upload::Uploads,
+    /// The relay image from Politburo: retries and a pending restart. In RAM.
+    images: image::Images,
 }
 
 impl<S: Store> Relay<S> {
@@ -227,6 +231,7 @@ impl<S: Store> Relay<S> {
             attempt: None,
             intake: intake::Intake::default(),
             uploads: upload::Uploads::default(),
+            images: image::Images::default(),
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;

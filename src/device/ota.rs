@@ -5,6 +5,7 @@ use esp_idf_svc::{
     http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy, Method},
     ota::EspFirmwareInfoLoad,
 };
+use sha2::{Digest, Sha256};
 
 /// The OTA thread's stack, in internal RAM: a task that writes flash cannot have its stack in PSRAM. An update used
 /// 3.1 KiB of it over HTTP and 4.4 KiB over HTTPS, handshake included.
@@ -20,10 +21,16 @@ pub(super) fn start(d: Arc<Device>, update: OtaRequest) -> bool {
         .stack_size(STACK)
         .spawn(move || {
             println!("OTA: fetching {}", update.url);
-            let result = download(&update);
+            let source = Source {
+                url: &update.url,
+                pin: update.pin,
+                bearer: None,
+                expect: None,
+            };
+            let result = download(&source);
             let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
             match result {
-                Ok(()) => {
+                Ok(_) => {
                     println!("OTA: image verified and activated, stack {unused} of {STACK} unused; restarting into it");
                     esp_idf_svc::hal::reset::restart()
                 }
@@ -39,10 +46,95 @@ pub(super) fn start(d: Arc<Device>, update: OtaRequest) -> bool {
     true
 }
 
+/// Install the relay image Politburo assigns: the same streaming write, from the device listener with the pinned
+/// certificate and device token, the size and SHA-256 checked before the slot is set to boot. The relay restarts into
+/// it later, when no display is connected.
+pub(super) fn start_central(d: Arc<Device>, fetch: crate::ImageFetch) -> bool {
+    if d.status.pending.load(Relaxed) || d.status.ota.swap(1, Relaxed) == 1 {
+        return false;
+    }
+    let task = d.clone();
+    let spawned = thread::Builder::new()
+        .name("ota".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let hex: String = fetch.sha256.iter().map(|b| format!("{b:02x}")).collect();
+            let url = format!("https://{}:{}/device/v1/firmware/{hex}", fetch.to.host, fetch.to.port);
+            let bearer = format!("Bearer {}", fetch.to.token);
+            println!("OTA: fetching relay image {} from Politburo", &hex[..8]);
+            let source = Source {
+                url: &url,
+                pin: Some(fetch.to.pin),
+                bearer: Some(&bearer),
+                expect: Some((fetch.sha256, fetch.bytes)),
+            };
+            let result = download(&source);
+            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+            match result {
+                Ok(slot) => {
+                    let stored = task.with(|r| r.relay_image_written(fetch.sha256, &slot, seconds()));
+                    println!(
+                        "OTA: relay image {} verified and written to {slot}{}; stack {unused} of {STACK} unused; \
+                         restarting into it when no display is connected",
+                        &hex[..8],
+                        if stored.is_ok() {
+                            ""
+                        } else {
+                            ", but the record was not stored"
+                        }
+                    );
+                    task.status.ota.store(0, Relaxed);
+                }
+                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    let _ = task.with(|r| r.relay_image_invalid(fetch.sha256, seconds()));
+                    eprintln!("OTA: relay image {} refused: {e:#}; not fetched again", &hex[..8]);
+                    task.status.ota.store(-1, Relaxed);
+                }
+                Err(e) => {
+                    let wait = task.with(|r| r.relay_image_failed(seconds()));
+                    eprintln!(
+                        "OTA: relay image {} not fetched: {e:#}; trying again in {wait} s",
+                        &hex[..8]
+                    );
+                    task.status.ota.store(-1, Relaxed);
+                }
+            }
+        });
+    if spawned.is_err() {
+        d.status.ota.store(-1, Relaxed);
+        return false;
+    }
+    true
+}
+
 /// Flash block erased in one operation when a write covers it whole and aligned.
 const ERASE_BLOCK: usize = 64 * 1024;
 
-fn download(update: &OtaRequest) -> anyhow::Result<()> {
+/// Where an image comes from and what it must be.
+struct Source<'a> {
+    url: &'a str,
+    pin: Option<[u8; 32]>,
+    /// The `Authorization` header value.
+    bearer: Option<&'a str>,
+    /// SHA-256 and size Politburo named. Any version of this project may then be installed, older ones too.
+    expect: Option<([u8; 32], u32)>,
+}
+
+/// The file is not the image asked for: it is not fetched again.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Stream the image into the inactive slot and set it to boot. Returns the slot's label.
+fn download(update: &Source<'_>) -> anyhow::Result<String> {
+    let expect = update.expect;
     let https = update.url.starts_with("https://");
     // Certificate dates need the clock.
     anyhow::ensure!(!https || utc().is_some(), "Waiting for the time before an HTTPS update");
@@ -58,7 +150,11 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
     })?;
     // The handshake runs inside initiate_request.
     let handshake = update.pin.map(|pin| tls::Handshake::begin(Some(pin)));
-    let requested = http.initiate_request(Method::Get, &update.url, &[]);
+    let mut headers = vec![("User-Agent", "hopaganda-relay")];
+    if let Some(bearer) = update.bearer {
+        headers.push(("Authorization", bearer));
+    }
+    let requested = http.initiate_request(Method::Get, update.url, &headers);
     if let Some(handshake) = handshake {
         let (seen, flags) = handshake.seen();
         drop(handshake);
@@ -79,8 +175,14 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
         requested?;
     }
     http.initiate_response()?;
-    anyhow::ensure!(http.status() == 200, "Update unavailable");
+    anyhow::ensure!(http.status() == 200, "Update unavailable: status {}", http.status());
     let length = http.header("Content-Length").map(str::parse::<usize>).transpose()?;
+    if let Some((_, bytes)) = update.expect
+        && length.is_some_and(|l| l != bytes as usize)
+    {
+        return Err(Refused(format!("Politburo sends {length:?} bytes, not {bytes}")).into());
+    }
+    let mut sha = Sha256::new();
     #[repr(align(4))]
     struct Buffer([u8; 4096]);
     let mut buffer = Box::new(Buffer([0; 4096]));
@@ -95,11 +197,15 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
             let version = info.app_desc.version;
             let name = std::ffi::CStr::from_bytes_until_nul(&name)?.to_str()?;
             let version = std::ffi::CStr::from_bytes_until_nul(&version)?.to_str()?;
-            anyhow::ensure!(
-                name == env!("CARGO_PKG_NAME") && ota_allowed(VERSION, version),
-                "Incompatible firmware: {name} {version} cannot replace {} {VERSION}",
-                env!("CARGO_PKG_NAME")
-            );
+            let compatible =
+                name == env!("CARGO_PKG_NAME") && (update.expect.is_some() || ota_allowed(VERSION, version));
+            if !compatible {
+                let text = format!(
+                    "Incompatible firmware: {name} {version} cannot replace {} {VERSION}",
+                    env!("CARGO_PKG_NAME")
+                );
+                return Err(Refused(text).into());
+            }
             println!("OTA: {name} {VERSION} -> {version}");
             break;
         }
@@ -111,6 +217,7 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
     let began = millis();
     let (mut writing, mut reported) = (0, 0);
     let mut ota = EspOta::new()?;
+    let slot = ota.get_update_slot()?.label.to_string();
     // Erase as the image arrives: erasing the whole 6 MiB slot up front stalls the download for over a minute. ESP-IDF
     // erases exactly the sectors each write covers, so writes of whole aligned 64 KiB blocks get fast block erases
     // instead of sixteen sector erases each. The staging buffer lives in PSRAM.
@@ -118,6 +225,7 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
     let mut staged = Vec::new();
     staged.try_reserve_exact(ERASE_BLOCK + buffer.0.len())?;
     staged.extend_from_slice(&buffer.0[..used]);
+    sha.update(&buffer.0[..used]);
     loop {
         let count = http.read(&mut buffer.0).map_err(|e| {
             anyhow::anyhow!(
@@ -127,6 +235,7 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
             )
         })?;
         staged.extend_from_slice(&buffer.0[..count]);
+        sha.update(&buffer.0[..count]);
         while staged.len() >= ERASE_BLOCK || count == 0 && !staged.is_empty() {
             let block = staged.len().min(ERASE_BLOCK);
             let write = millis();
@@ -156,6 +265,13 @@ fn download(update: &OtaRequest) -> anyhow::Result<()> {
             && unsafe { sys::esp_http_client_is_complete_data_received(http.handle()) },
         "Truncated image"
     );
+    if let Some((digest, bytes)) = expect {
+        let got: [u8; 32] = sha.finalize().into();
+        if file_size != bytes as usize || got != digest {
+            update.abort()?;
+            return Err(Refused(format!("got {file_size} bytes that are not the image Politburo named")).into());
+        }
+    }
     update.finish()?.activate()?;
-    Ok(())
+    Ok(slot)
 }
