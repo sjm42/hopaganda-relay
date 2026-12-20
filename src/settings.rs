@@ -274,6 +274,8 @@ impl Settings {
             || !self.admin_token.valid()
             || !self.content_token.valid()
             || self.content_token.same(&self.admin_token)
+            // The shared grammar Politburo checks, and this relay's parser, which has to apply it.
+            || !hopaganda_proto::settings::valid_time_zone(&self.time_zone)
             || (!self.time_zone.is_empty() && crate::timezone::Zone::parse(&self.time_zone).is_none())
             || self.display.validate().is_err()
             || self.display.hostname.is_some()

@@ -349,4 +349,38 @@ mod tests {
             assert_eq!(civil(days_from_civil(y, m, d) * 86_400), (y, m, d));
         }
     }
+
+    /// Politburo validates with the shared grammar; the relay must parse whatever passes it, and nothing else.
+    #[test]
+    fn the_parser_agrees_with_the_shared_grammar() {
+        for text in [
+            "UTC0",
+            "EST5EDT",
+            "EST5EDT,M3.2.0,M11.1.0",
+            "EET-2EEST,M3.5.0/3,M10.5.0/4",
+            "AEST-10AEDT,M10.1.0,M4.1.0/3",
+            "IST-5:30",
+            "<-03>3",
+            "<+0545>-5:45",
+            "CET-1CEST,J60/2,J300/3",
+            "XYZ-1ABC,100,200",
+            "UTC",
+            "EST",
+            "5EST",
+            "EST25",
+            "EST5EDT,M13.1.0,M11.1.0",
+            "EST5EDT,M3.6.0,M11.1.0",
+            "EST5EDT,M3.2.7,M11.1.0",
+            "EST5EDT,M3.2.0",
+            "<+05",
+            "E\u{1}T5",
+            "EET-2EEST,M3.5.0/3,M10.5.0/4,",
+        ] {
+            assert_eq!(
+                Zone::parse(text).is_some(),
+                hopaganda_proto::settings::valid_time_zone(text),
+                "{text}"
+            );
+        }
+    }
 }

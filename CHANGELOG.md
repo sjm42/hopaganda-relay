@@ -15,6 +15,8 @@
   repair through the recovery AP reports an override. Console lines about a display show its name.
 - Managed relays send their full backup to Politburo after changes, settled for a minute, skipping an archive
   Politburo already holds. The Overview's Politburo data (`GET /managed`) shows whether it holds the current one.
+- Central settings use the shared protocol checks: the time-zone grammar, defaults completion and the BLE record
+  size for every approved display's name.
 - Relay hostnames and display names follow the shared rule: letters, digits, `-`, `_` and `.`, at most 31 bytes,
   with no leading, trailing or doubled dot. Displays on firmware from before this rule refuse a settings record
   whose name uses `_` or `.`.

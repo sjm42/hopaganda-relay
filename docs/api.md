@@ -180,7 +180,9 @@ with its reason, go to `relay/R/config/reported` with the joined SSID.
 
 Settings (`relay/R/config`) follow the same revision rules. An accepted record sets the time zone, hostname, NTP
 server, OLED timeout, admin token hash, status interval and display defaults; display fields it leaves out take the
-protocol defaults. Display firmware then comes only from Politburo, so the local package URL is cleared. Hostname,
+protocol defaults. The relay checks the time zone with the shared protocol grammar and its own parser, and refuses a
+record whose BLE settings would not fit the link for an approved display's name, as Politburo checks before
+publishing. Display firmware then comes only from Politburo, so the local package URL is cleared. Hostname,
 NTP and Wi-Fi changes restart the relay after it has reported them and published `offline`. A new Wi-Fi set is on
 trial: if the relay has not reached the broker within 10 minutes of starting, it restarts on the last working set
 and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi repair through the recovery AP
