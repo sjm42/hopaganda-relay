@@ -122,6 +122,10 @@ endpoint with a 20-year self-signed leaf:
   (3.1 KiB used over HTTP, 4.4 KiB over HTTPS) and the package fetch on a PSRAM stack. With MQTT connected, an
   HTTP OTA then left at least 11.5 KiB of internal RAM free and an HTTPS OTA 27.7 KiB; idle with MQTT, about 60 KiB.
 - A pinned HTTPS relay OTA took 40 s for 3.2 MB, against 50 s over plain HTTP.
+- With managed mode the display package fetch from Politburo started at boot together with the MQTT handshake, the
+  revision check and a BLE visit: the lowest free internal RAM was 7.7 KiB on one boot, 19 KiB on another. The relay
+  now runs them in turn (the broker session, then Politburo requests, then one download at a time): on two boots
+  the low point was 26.7 and 26.9 KiB, idle about 50 KiB.
 
 A task whose stack is in PSRAM must never write flash, directly or through the relay lock: ESP-IDF disables the
 cache during flash writes. `CONFIG_MBEDTLS_DYNAMIC_BUFFER` was not needed.

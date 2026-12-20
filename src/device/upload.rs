@@ -16,10 +16,21 @@ enum Job {
     Backup(crate::upload::Upload),
 }
 
-/// Start a request if one is due and none is running.
+/// Whether a request is in flight.
+pub(super) fn running() -> bool {
+    RUNNING.load(Relaxed)
+}
+
+/// Start a request if one is due and none is running. Requests wait for a firmware download to finish, which
+/// keeps internal RAM for the download's receive buffers (see `download_quiet`).
 pub(super) fn check(d: &Arc<Device>) {
     // Certificates are checked against the clock.
-    if RUNNING.load(Relaxed) || !d.status.connected.load(Relaxed) || utc().is_none() {
+    if RUNNING.load(Relaxed)
+        || !d.status.connected.load(Relaxed)
+        || utc().is_none()
+        || d.fetching_package.load(Relaxed)
+        || d.status.ota.load(Relaxed) == 1
+    {
         return;
     }
     let now = seconds();

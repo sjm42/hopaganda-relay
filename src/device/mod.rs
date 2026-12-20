@@ -145,6 +145,18 @@ fn seconds() -> u64 {
 fn wait(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
+/// Whether a firmware download may start now. A download fills the Wi-Fi receive buffers, which live in internal
+/// RAM: on its own an HTTPS download left about 25 KiB of it free, but at start, overlapping the MQTT handshake, the
+/// revision check and a BLE visit, it left 7.7 KiB. So a download waits for the broker session, or a minute after
+/// start when the broker stays away, and for any other download or Politburo request to finish.
+fn download_quiet(d: &Device, start: u64) -> bool {
+    let s = &d.status;
+    (s.online.load(Relaxed) || seconds() >= start + 60)
+        && !d.fetching_package.load(Relaxed)
+        && s.ota.load(Relaxed) != 1
+        && !upload::running()
+}
+
 fn utc() -> Option<u64> {
     utc_ms().map(|ms| ms / 1000)
 }
@@ -350,7 +362,7 @@ pub fn run() -> anyhow::Result<()> {
             upload::check(&device);
             if s.connected.load(Relaxed)
                 && utc().is_some()
-                && s.ota.load(Relaxed) != 1
+                && download_quiet(&device, start)
                 && let Some(fetch) = device.with(|r| r.relay_image_due(seconds()))
             {
                 ota::start_central(device.clone(), fetch);
@@ -371,7 +383,7 @@ pub fn run() -> anyhow::Result<()> {
         if seconds() >= package_check {
             package_check = seconds() + 1;
             if s.connected.load(Relaxed)
-                && !device.fetching_package.load(Relaxed)
+                && download_quiet(&device, start)
                 && let Some(source) = device.with(|r| {
                     let asked = r.display_firmware_refetch();
                     r.display_firmware_fetch()
