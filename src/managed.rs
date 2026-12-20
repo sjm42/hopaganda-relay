@@ -346,7 +346,7 @@ impl<S: Store> Relay<S> {
                     relay: self.id,
                     model: crate::MODEL.into(),
                     firmware: crate::VERSION.into(),
-                    build: None,
+                    build: self.build.clone(),
                     capabilities: vec![CAPABILITY.into()],
                     code: attempt.code.clone(),
                     session: attempt.session.clone(),
@@ -629,13 +629,14 @@ impl<S: Store> Relay<S> {
         ["set", "config", "displays"].map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))
     }
 
-    /// `relay/R/status` for a managed relay with a broker session. `memory` is free internal RAM, its low-water mark
-    /// and free PSRAM.
+    /// `relay/R/status` for a managed relay with a broker session. `address` is the station IPv4 address on Wi-Fi.
+    /// `memory` is free internal RAM, its low-water mark and free PSRAM.
     pub fn managed_status(
         &self,
         uptime: u64,
         observed_ms: Option<u64>,
         rssi_dbm: Option<i8>,
+        address: Option<std::net::Ipv4Addr>,
         memory: [u32; 3],
     ) -> Result<Vec<u8>> {
         managed::encode(&managed::RelayStatus {
@@ -645,9 +646,10 @@ impl<S: Store> Relay<S> {
             mode: self.mode(),
             model: crate::MODEL.into(),
             firmware: crate::VERSION.into(),
-            build: None,
+            build: self.build.clone(),
             uptime_s: uptime,
             rssi_dbm,
+            address,
             content_revision: self.state.managed.as_ref().and_then(|m| m.content),
             displays: self.display_count() as u32,
             display_firmware: self.display_package_status(),

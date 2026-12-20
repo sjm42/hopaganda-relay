@@ -69,7 +69,7 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    it there makes the board start as its own hardware: it refuses the relay record as another device's and runs
    restricted until the backup is restored again. `./flash` says on the console when it erases it.
 
-2. Check for `Hopaganda 0.1.0 IDF v6.1`, flash 16777216, PSRAM 8388608 and slot `ota_0`.
+2. Check for `Hopaganda <version> build <8 hex digits> IDF v6.1`, flash 16777216, PSRAM 8388608 and slot `ota_0`.
    Check for `Axum HTTP server listening on port 80` on the console.
    Confirm the actual memory values on the unit. Release the serial port before flashing again.
    With no profiles, use the displayed AP and its generated eight-character WPA2 passphrase. If the OLED

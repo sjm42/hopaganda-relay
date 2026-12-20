@@ -400,7 +400,11 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                         ]
                     };
                     let rssi = i8::try_from(d.status.rssi.load(Relaxed)).ok().filter(|r| *r != 0);
-                    let status = d.with(|r| r.managed_status(now, utc_ms(), rssi, memory));
+                    let address = d.status.address.lock().ok().and_then(|a| *a).and_then(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => Some(v4),
+                        std::net::IpAddr::V6(_) => None,
+                    });
+                    let status = d.with(|r| r.managed_status(now, utc_ms(), rssi, address, memory));
                     if let Ok(status) = status {
                         client.enqueue(&format!("{prefix}/status"), QoS::AtLeastOnce, true, &status)?;
                     }

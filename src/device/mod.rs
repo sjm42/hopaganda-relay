@@ -254,6 +254,18 @@ impl Device {
     }
 }
 
+/// The running image's short build: the first four bytes of its ELF SHA-256, as the ESP-IDF boot log prints it.
+fn running_build() -> Option<String> {
+    // SAFETY: ESP-IDF returns a pointer to the running app's static description, or null.
+    let description = unsafe { sys::esp_app_get_description().as_ref() }?;
+    Some(
+        description.app_elf_sha256[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 fn idf_version() -> String {
     format!("v{}.{}", sys::ESP_IDF_VERSION_MAJOR, sys::ESP_IDF_VERSION_MINOR)
 }
@@ -289,8 +301,10 @@ pub fn run() -> anyhow::Result<()> {
     let id = DeviceId(mac);
     let ota = EspOta::new()?;
     let slot = ota.get_running_slot()?;
+    let build = running_build();
     println!(
-        "Hopaganda {VERSION} IDF {} flash {flash_size} PSRAM {} slot {}",
+        "Hopaganda {VERSION} build {} IDF {} flash {flash_size} PSRAM {} slot {}",
+        build.as_deref().unwrap_or("unknown"),
         idf_version(),
         unsafe { sys::esp_psram_get_size() },
         slot.label
@@ -304,9 +318,10 @@ pub fn run() -> anyhow::Result<()> {
     if let Err(error) = &loaded {
         eprintln!("Relay record unavailable ({error:?}); running restricted with defaults");
     }
-    let relay = loaded
+    let mut relay = loaded
         .or_else(|_| storage::restricted(id).map(Box::new))
         .map_err(|_| anyhow::anyhow!("Cannot initialize recovery"))?;
+    relay.build = build;
     let (commands, rx) = sync_channel(4);
     let device = Arc::new(Device {
         relay: Mutex::new(relay),

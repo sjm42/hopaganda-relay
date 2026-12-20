@@ -203,6 +203,9 @@ pub struct Relay<S> {
     uploads: upload::Uploads,
     /// The relay image from Politburo: retries and a pending restart. In RAM.
     images: image::Images,
+    /// The running image's short build, the first four bytes of its ELF SHA-256 in hex, as the boot log prints it.
+    /// Set by the device at start and reported to Politburo.
+    pub build: Option<String>,
 }
 
 impl<S: Store> Relay<S> {
@@ -232,6 +235,7 @@ impl<S: Store> Relay<S> {
             intake: intake::Intake::default(),
             uploads: upload::Uploads::default(),
             images: image::Images::default(),
+            build: None,
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;

@@ -1579,7 +1579,7 @@ mod display_link {
         };
         let status = |r: &Relay<Memory>| {
             let status: hopaganda_proto::managed::RelayStatus =
-                hopaganda_proto::managed::decode(&r.managed_status(70, None, None, [0; 3]).unwrap()).unwrap();
+                hopaganda_proto::managed::decode(&r.managed_status(70, None, None, None, [0; 3]).unwrap()).unwrap();
             status.display_firmware.map(|p| (p.sha256.0, p.state))
         };
         assert_eq!(status(&r), None);
@@ -2485,7 +2485,7 @@ mod enrollment {
                 .unwrap();
         };
         let status = |r: &Relay<Memory>| {
-            let status: RelayStatus = decode(&r.managed_status(70, None, None, [0; 3]).unwrap()).unwrap();
+            let status: RelayStatus = decode(&r.managed_status(70, None, None, None, [0; 3]).unwrap()).unwrap();
             status.relay_firmware.map(|p| (p.sha256.0[0], p.state))
         };
         assert_eq!(status(&r), None);
@@ -2654,15 +2654,24 @@ mod enrollment {
             Err(Error::Target)
         );
 
+        r.build = Some("1a2b3c4d".into());
         let status: hopaganda_proto::managed::RelayStatus = decode(
-            &r.managed_status(86_400, Some(1_797_724_805_000), Some(-61), [61_234, 48_100, 7_340_032])
-                .unwrap(),
+            &r.managed_status(
+                86_400,
+                Some(1_797_724_805_000),
+                Some(-61),
+                Some(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+                [61_234, 48_100, 7_340_032],
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
             (status.relay, status.mode, status.uptime_s),
             (ID, Mode::Managed, 86_400)
         );
+        assert_eq!(status.address, Some(std::net::Ipv4Addr::new(192, 0, 2, 10)));
+        assert_eq!(status.build.as_deref(), Some("1a2b3c4d"));
         assert_eq!(
             (status.rssi_dbm, status.heap_min, status.displays),
             (Some(-61), Some(48_100), 0)

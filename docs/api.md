@@ -194,6 +194,10 @@ offered another build of its own version, forced, since it cannot lock its setti
 `relay/R/status` reports it as `fetching`, `ready` or `invalid`. An invalid file is not fetched again until the
 record names another.
 
+**Relay status.** `relay/R/status` also carries `address`, the relay's IPv4 address on its Wi-Fi network, so the
+operator can open this web interface from Politburo. Politburo may see another source address through NAT; reaching
+the relay is up to the operator's network. Politburo must accept the field before relays send it.
+
 **Display status.** While managed, the relay publishes `relay/R/display/D/status`, retained, for each approved
 display after its check-in and after it stores a frame, and for every approved display seen since start on each
 connect. The record carries the check-in time, model, firmware and short build, power, battery and signal, the
