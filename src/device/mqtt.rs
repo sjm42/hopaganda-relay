@@ -375,6 +375,14 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 }) {
                     client.enqueue(&format!("{prefix}/config/reported"), QoS::AtLeastOnce, true, &report)?;
                 }
+                for (display, status) in d.with(|r| r.take_display_statuses(force)) {
+                    client.enqueue(
+                        &format!("{prefix}/display/{display}/status"),
+                        QoS::AtLeastOnce,
+                        true,
+                        &status,
+                    )?;
+                }
                 force = false;
                 if restarting {
                     println!("MQTT: restarting for central settings or a new relay image; going offline");

@@ -298,6 +298,8 @@ pub(crate) struct Displays {
     firmware_slot: Option<(String, u64)>,
     /// The exchange being answered turned a display's firmware question away because another display holds the slot.
     firmware_waited: bool,
+    /// Displays whose `relay/R/display/D/status` changed since the managed session last published it.
+    status_pending: std::collections::BTreeSet<String>,
 }
 
 /// A firmware transfer holds the slot this long after its last offer or fetch, longer than a display keeps resuming.
@@ -708,6 +710,7 @@ impl<S: Store> Relay<S> {
                         s.transferred = Some(state.revision);
                     }
                 }
+                self.displays.status_pending.insert(id.clone());
                 self.event(uptime, "Display stored a frame");
                 reply(LinkResponse::Ack)
             }
@@ -1265,9 +1268,72 @@ impl<S: Store> Relay<S> {
         })
     }
 
+    /// The display status records the managed session publishes, retained, as display ID and record: those that
+    /// changed since the last call, or with `all` (on every connect) every approved display seen since start.
+    pub fn take_display_statuses(&mut self, all: bool) -> Vec<(String, Vec<u8>)> {
+        let pending = std::mem::take(&mut self.displays.status_pending);
+        if !self.managed() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = if all {
+            self.displays.seen.keys().cloned().collect()
+        } else {
+            pending.into_iter().collect()
+        };
+        ids.into_iter()
+            .filter_map(|id| {
+                let record = self.display_status(&id)?;
+                Some((id, record))
+            })
+            .collect()
+    }
+
+    /// `relay/R/display/D/status` for an approved display seen since start. Its frames count as central content
+    /// only when they match the frame the relay offers for the central revision it holds; an older frame counts as
+    /// none, and Politburo keeps the last confirmed one.
+    fn display_status(&self, id: &str) -> Option<Vec<u8>> {
+        use hopaganda_proto::managed::{DisplayContent, DisplaySettingsState, DisplayStatus, Fingerprint};
+        if !self.display_approved(id) {
+            return None;
+        }
+        let display = self.displays.list.iter().find(|a| a.id == id)?;
+        let seen = self.displays.seen.get(id)?;
+        let central = |frame: Option<FrameState>| {
+            let revision = self.state.managed.as_ref()?.content?;
+            let offered = self.current_rendering()?;
+            let frame = frame?;
+            (frame.revision == offered.revision && frame.fingerprint == offered.fingerprint).then_some(revision)
+        };
+        let status = DisplayStatus {
+            v: hopaganda_proto::managed::VERSION,
+            relay: self.id,
+            display: id.parse().ok()?,
+            observed_ms: seen.utc.map(|s| s * 1000),
+            model: display.model.clone(),
+            firmware: display.firmware.clone(),
+            build: seen.build.map(|b| b[..4].iter().map(|x| format!("{x:02x}")).collect()),
+            power: seen.power.map(Into::into),
+            battery_mv: seen.battery_mv,
+            rssi_dbm: seen.rssi_dbm,
+            settings: DisplaySettingsState {
+                offered: self.settings_offer(display).map(|o| Fingerprint(o.fingerprint)),
+                held: seen.settings.and_then(|s| s.fingerprint).map(Fingerprint),
+                local: seen.settings.map_or(0, |s| s.local),
+                managed: Features(display.features).has(Features::MANAGED),
+            },
+            content: DisplayContent {
+                stored: central(seen.stored),
+                applied: central(seen.applied),
+                error: None,
+            },
+        };
+        hopaganda_proto::managed::encode(&status).ok()
+    }
+
     fn saw(&mut self, hello: &Hello<'_>, rssi_dbm: Option<i8>, uptime: u64, utc: Option<u64>) {
         let id = hello.display.to_string();
         let transferred = self.displays.seen.get(&id).and_then(|s| s.transferred);
+        self.displays.status_pending.insert(id.clone());
         self.displays.seen.insert(
             id,
             Seen {

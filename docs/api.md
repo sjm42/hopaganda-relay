@@ -194,6 +194,14 @@ offered another build of its own version, forced, since it cannot lock its setti
 `relay/R/status` reports it as `fetching`, `ready` or `invalid`. An invalid file is not fetched again until the
 record names another.
 
+**Display status.** While managed, the relay publishes `relay/R/display/D/status`, retained, for each approved
+display after its check-in and after it stores a frame, and for every approved display seen since start on each
+connect. The record carries the check-in time, model, firmware and short build, power, battery and signal, the
+offered and held settings fingerprints with the local-field mask and the managed feature, and the stored and applied
+frames as central revisions. A frame counts only when it matches the frame the relay offers for the central revision
+it holds; an older one is left out. Displays seen before a restart wait for their next check-in. The relay does not
+clear a removed display's record; it lasts until the broker restarts.
+
 **Managed displays.** While managed, the relay's `Welcome` to an approved display that announces feature 128 sets
 settings flag 4: the display drops its local values, locks its settings page and reports an empty local-field mask.
 Displays without the feature get the record without the flag. After decommissioning the flag is no longer sent,

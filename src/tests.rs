@@ -737,6 +737,94 @@ mod display_link {
     }
 
     #[test]
+    fn managed_relays_publish_display_status_with_central_revisions() {
+        use hopaganda_proto::managed::{DisplayStatus, PowerSource};
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let greet = |r: &mut Relay<Memory>, uptime: u64| {
+            let request = settings_hello(Some([7; 32]), 0);
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+                unreachable!()
+            };
+            greeting.features = Features(greeting.features.0 | Features::MANAGED);
+            greeting.build = Some([0xab; 32]);
+            exchange(
+                r,
+                PEER,
+                &link::encode_request(&LinkRequest::Hello(greeting)).unwrap(),
+                uptime,
+            );
+        };
+        let statuses = |r: &mut Relay<Memory>, all: bool| -> Vec<DisplayStatus> {
+            r.take_display_statuses(all)
+                .into_iter()
+                .map(|(id, body)| {
+                    let status: DisplayStatus = hopaganda_proto::managed::decode(&body).unwrap();
+                    assert_eq!(id, status.display.to_string());
+                    status
+                })
+                .collect()
+        };
+        // Standalone relays publish none.
+        greet(&mut r, 50);
+        assert!(statuses(&mut r, true).is_empty());
+
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+        super::enrollment::enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = |suffix: &str| format!("{root}/relay/{ID}/{suffix}");
+        // Awaiting approval: no record.
+        greet(&mut r, 55);
+        assert!(statuses(&mut r, false).is_empty());
+        r.managed_input(&root, &topic("set"), &central(1_797_724_800_000, "Central"), 60, None)
+            .unwrap();
+        r.managed_input(
+            &root,
+            &topic("displays"),
+            &approved(ID, 1_797_724_860_000, "lobby"),
+            61,
+            None,
+        )
+        .unwrap();
+        render_now(&mut r);
+
+        greet(&mut r, 62);
+        let [status] = statuses(&mut r, false).try_into().unwrap();
+        assert_eq!((status.relay, status.display), (ID, DISPLAY));
+        assert_eq!(status.observed_ms, Some(5_000_000));
+        assert_eq!((status.model.as_str(), status.firmware.as_str()), ("E1002", "1.1.0"));
+        assert_eq!(status.build.as_deref(), Some("abababab"));
+        assert_eq!(
+            (status.power, status.battery_mv),
+            (Some(PowerSource::Charging), Some(3900))
+        );
+        assert!(status.settings.managed && status.settings.offered.is_some());
+        assert_eq!(
+            (status.settings.held.map(|f| f.0), status.settings.local),
+            (Some([7; 32]), 0)
+        );
+        assert!(!status.settings.adopted());
+        assert_eq!((status.content.stored, status.content.applied), (None, None));
+        // Nothing changed since: nothing to publish.
+        assert!(statuses(&mut r, false).is_empty());
+
+        // Storing the offered frame maps back to the central revision.
+        let LinkResponse::Offer(offer) = request(&mut r, LinkRequest::Sync) else {
+            panic!("no offer")
+        };
+        let state = link::FrameState {
+            revision: offer.revision,
+            fingerprint: offer.fingerprint,
+        };
+        assert_eq!(request(&mut r, LinkRequest::Stored(state)), LinkResponse::Ack);
+        let [status] = statuses(&mut r, false).try_into().unwrap();
+        assert_eq!(status.content.stored, Some(1_797_724_800_000));
+        // A connect republishes every approved display seen.
+        assert_eq!(statuses(&mut r, true).len(), 1);
+    }
+
+    #[test]
     fn managed_relays_lock_settings_only_on_displays_that_announce_it() {
         let flag = |r: &mut Relay<Memory>, features: u32, uptime: u64| {
             let request = settings_hello(None, 0);
