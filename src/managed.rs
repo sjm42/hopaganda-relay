@@ -645,7 +645,7 @@ impl<S: Store> Relay<S> {
             rssi_dbm,
             content_revision: self.state.managed.as_ref().and_then(|m| m.content),
             displays: self.display_count() as u32,
-            display_firmware: None,
+            display_firmware: self.display_package_status(),
             relay_firmware: None,
             heap_free: Some(memory[0]),
             heap_min: Some(memory[1]),

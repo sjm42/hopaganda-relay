@@ -262,6 +262,7 @@ impl<S: Store> Relay<S> {
             self.refuse_settings(record.revision, Refusal::Invalid, uptime, event);
             return Err(Error::Settings);
         }
+        let package_changed = next.managed.as_ref().and_then(|m| m.display_firmware) != central.display_firmware;
         if let Some(m) = next.managed.as_mut() {
             m.settings = Some(Stream {
                 revision: record.revision,
@@ -290,6 +291,10 @@ impl<S: Store> Relay<S> {
         self.intake.settings = None;
         if package_url {
             self.display_firmware_url_changed();
+        }
+        // A new central package replaces the held one: fetched at once, never two in PSRAM.
+        if package_changed {
+            self.drop_display_firmware();
         }
         self.intake.restart_wanted |= restart;
         self.event(uptime, "Central settings accepted");

@@ -25,7 +25,9 @@ use settings::Settings;
 use std::collections::{BTreeMap, VecDeque};
 
 pub use api::{Action, OtaRequest, Request, Response, TlsProbe, ota_allowed};
-pub use displays::{Address, ENROLL_WINDOW_S, LinkOutcome, MAX_DISPLAYS, RenderInput, Rendering, render};
+pub use displays::{
+    Address, ENROLL_WINDOW_S, LinkOutcome, MAX_DISPLAYS, PackageSource, RenderInput, Rendering, render,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_ARCHIVE: usize = 96 * 1024;

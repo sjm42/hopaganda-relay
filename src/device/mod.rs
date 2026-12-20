@@ -349,13 +349,15 @@ pub fn run() -> anyhow::Result<()> {
             package_check = seconds() + 1;
             if s.connected.load(Relaxed)
                 && !device.fetching_package.load(Relaxed)
-                && let Some(url) = device.with(|r| {
+                && let Some(source) = device.with(|r| {
                     let asked = r.display_firmware_refetch();
-                    r.display_firmware_wanted()
+                    r.display_firmware_fetch()
                         .filter(|_| asked || seconds() >= u64::from(device.package_retry_at.load(Relaxed)))
                 })
+                // Politburo's certificate is checked against the clock.
+                && (matches!(source, PackageSource::Url(_)) || utc().is_some())
             {
-                package::start(device.clone(), url);
+                package::start(device.clone(), source);
             }
         }
         if board.tick(&device, rx.try_recv().ok())

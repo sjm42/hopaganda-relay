@@ -1424,6 +1424,76 @@ mod display_link {
         assert_ne!(call(&mut r, "PUT", "settings", bad, ADMIN, false).status, 200);
     }
 
+    #[test]
+    fn managed_relays_take_display_firmware_from_politburo_by_digest() {
+        use hopaganda_proto::managed::PackageState;
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+        super::enrollment::enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = |suffix: &str| format!("{root}/relay/{ID}/{suffix}");
+        r.managed_input(
+            &root,
+            &topic("displays"),
+            &approved(ID, 1_797_724_850_000, "lobby"),
+            60,
+            None,
+        )
+        .unwrap();
+        let package = package_0_2_1();
+        let digest = r.store.digest(&package).unwrap();
+        let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let config = |revision: u64, sha256: &[u8; 32]| {
+            json!({"v":1,"relay":ID.to_string(),"revision":revision,"issued_ms":revision,
+                "relay_settings":{"time_zone":"","hostname":"","ntp":"","oled_timeout_s":300,"heartbeat_s":60,
+                    "telemetry_s":300,"wifi":[{"ssid":"fictional","password":"wifi-secret"}],
+                    "display_firmware":{"sha256":hex(sha256),"bytes":package.len()}},
+                "display_defaults":{}})
+            .to_string()
+            .into_bytes()
+        };
+        let status = |r: &Relay<Memory>| {
+            let status: hopaganda_proto::managed::RelayStatus =
+                hopaganda_proto::managed::decode(&r.managed_status(70, None, None, [0; 3]).unwrap()).unwrap();
+            status.display_firmware.map(|p| (p.sha256.0, p.state))
+        };
+        assert_eq!(status(&r), None);
+
+        // The settings name the package: fetched from Politburo by digest, checked, then offered.
+        r.managed_input(&root, &topic("config"), &config(1_797_724_860_000, &digest), 61, None)
+            .unwrap();
+        let label = format!("politburo:{}", hex(&digest));
+        assert_eq!(r.display_firmware_wanted().as_deref(), Some(label.as_str()));
+        let Some(crate::PackageSource::Politburo { sha256, bytes, to }) = r.display_firmware_fetch() else {
+            panic!("not fetched from Politburo")
+        };
+        assert_eq!((sha256, bytes as usize, to.port), (digest, package.len(), 8443));
+        assert_eq!(status(&r), Some((digest, PackageState::Fetching)));
+        r.install_display_firmware(label.clone(), package.clone(), digest, 62)
+            .unwrap();
+        assert_eq!(status(&r), Some((digest, PackageState::Ready)));
+        assert_eq!(r.display_firmware_wanted(), None);
+        exchange(&mut r, PEER, &hello(DISPLAY, "0.2.0"), 63);
+        let LinkResponse::Firmware(offer) = request(&mut r, LinkRequest::Firmware) else {
+            panic!("no firmware offer")
+        };
+        assert_eq!((offer.version, offer.digest), ("0.2.1", digest));
+
+        // Another file replaces it. One whose bytes do not match is invalid and not fetched again.
+        let other = [3; 32];
+        r.managed_input(&root, &topic("config"), &config(1_797_724_870_000, &other), 64, None)
+            .unwrap();
+        assert_eq!(status(&r), Some((other, PackageState::Fetching)));
+        let label = format!("politburo:{}", hex(&other));
+        assert!(r.install_display_firmware(label, package.clone(), digest, 65).is_err());
+        assert_eq!(status(&r), Some((other, PackageState::Invalid)));
+        assert_eq!(r.display_firmware_wanted(), None);
+        exchange(&mut r, PEER, &hello(DISPLAY, "0.2.0"), 66);
+        assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+    }
+
     /// A 0.2.1 package for a 70,000-byte image whose application descriptor carries build 32 × 5a. Pseudo-random
     /// bytes after the descriptor keep the package many chunks long.
     fn package_0_2_1() -> Vec<u8> {

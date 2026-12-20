@@ -194,6 +194,7 @@ pub fn render(input: &RenderInput, revision: u64) -> std::result::Result<Renderi
 
 /// A display firmware package held in RAM for displays to fetch: never persisted, fetched again after a restart.
 pub struct Package {
+    /// Where it came from: the URL, or `politburo:` and the digest.
     url: String,
     bytes: Arc<Vec<u8>>,
     digest: [u8; 32],
@@ -203,6 +204,28 @@ pub struct Package {
     build: Option<[u8; 32]>,
     image_bytes: u32,
     fetched_s: u64,
+}
+
+/// Where the display firmware package comes from.
+pub enum PackageSource {
+    /// The local URL, while standalone.
+    Url(String),
+    /// Politburo's device listener, by digest, while managed.
+    Politburo {
+        to: crate::upload::Listener,
+        sha256: [u8; 32],
+        bytes: u32,
+    },
+}
+
+impl PackageSource {
+    /// The name the held package keeps: the URL, or `politburo:` and the digest.
+    pub fn label(&self) -> String {
+        match self {
+            PackageSource::Url(url) => url.clone(),
+            PackageSource::Politburo { sha256, .. } => format!("politburo:{}", full_hex(sha256)),
+        }
+    }
 }
 
 /// The first four bytes of a build in hex: what consoles and pages show, as the ESP-IDF boot log prints it.
@@ -261,8 +284,11 @@ pub(crate) struct Displays {
     failure: Option<(RenderInput, u64, String)>,
     /// The last page preview of unsaved content: never offered to displays.
     preview: Option<Rendering>,
-    /// Display firmware fetched from the configured URL.
+    /// Display firmware fetched from the configured URL or from Politburo.
     package: Option<Package>,
+    /// A package from Politburo refused by size, digest or header, by source label: not fetched again until the
+    /// settings name another file.
+    invalid: Option<String>,
     /// Why the last package fetch failed.
     package_error: Option<String>,
     /// The page asked to fetch the package again although the URL is unchanged.
@@ -784,12 +810,21 @@ impl<S: Store> Relay<S> {
     /// any package of another build. The display applies the same rules before it takes anything.
     fn firmware_for(&self, display: &Association, seen: &Seen) -> Option<(&Package, bool)> {
         let settings = &self.state.settings;
+        // While managed, Politburo's package is offered to approved displays; local offer switches do not apply.
+        let managed = self.managed();
+        let offered = |p: &&Package| {
+            if managed {
+                p.url == self.package_label()
+            } else {
+                settings.display_firmware_offer
+            }
+        };
         let package = self
             .displays
             .package
             .as_ref()
-            .filter(|p| settings.display_firmware_offer && p.model == display.model)?;
-        let force = settings.display_firmware_force && package.build.is_some() && seen.build.is_some();
+            .filter(|p| offered(p) && p.model == display.model)?;
+        let force = !managed && settings.display_firmware_force && package.build.is_some() && seen.build.is_some();
         if force && package.build != seen.build {
             return Some((package, true));
         }
@@ -811,11 +846,57 @@ impl<S: Store> Relay<S> {
         self.displays.refetch
     }
 
-    /// The URL to fetch display firmware from, when no package from it is held or the page asked again.
+    /// Where display firmware comes from, as pages and the console name it: the local URL while standalone,
+    /// `politburo:` and the digest the accepted central settings name while managed. Empty for none.
+    fn package_label(&self) -> String {
+        if !self.managed() {
+            return self.state.settings.display_firmware_url.clone();
+        }
+        self.state
+            .managed
+            .as_ref()
+            .and_then(|m| m.display_firmware)
+            .map_or_else(String::new, |p| format!("politburo:{}", full_hex(&p.sha256.0)))
+    }
+
+    /// The package to fetch, by its label, when none from there is held or the page asked again.
     pub fn display_firmware_wanted(&self) -> Option<String> {
-        let url = &self.state.settings.display_firmware_url;
-        let held = self.displays.package.as_ref().is_some_and(|p| &p.url == url);
-        (!url.is_empty() && (self.displays.refetch || !held)).then(|| url.clone())
+        let label = self.package_label();
+        let held = self.displays.package.as_ref().is_some_and(|p| p.url == label);
+        let refused = self.displays.invalid.as_ref() == Some(&label);
+        (!label.is_empty() && !refused && (self.displays.refetch || !held)).then_some(label)
+    }
+
+    /// Where to fetch the wanted package from.
+    pub fn display_firmware_fetch(&self) -> Option<PackageSource> {
+        let label = self.display_firmware_wanted()?;
+        if !self.managed() {
+            return Some(PackageSource::Url(label));
+        }
+        let package = self.state.managed.as_ref()?.display_firmware?;
+        Some(PackageSource::Politburo {
+            to: self.listener()?,
+            sha256: package.sha256.0,
+            bytes: package.bytes,
+        })
+    }
+
+    /// The central display package and how far the relay has got with it, for `relay/R/status`.
+    pub(crate) fn display_package_status(&self) -> Option<hopaganda_proto::managed::PackageStatus> {
+        use hopaganda_proto::managed::PackageState;
+        let package = self.state.managed.as_ref()?.display_firmware?;
+        let label = self.package_label();
+        let state = if self.displays.invalid.as_ref() == Some(&label) {
+            PackageState::Invalid
+        } else if self.displays.package.as_ref().is_some_and(|p| p.url == label) {
+            PackageState::Ready
+        } else {
+            PackageState::Fetching
+        };
+        Some(hopaganda_proto::managed::PackageStatus {
+            sha256: package.sha256,
+            state,
+        })
     }
 
     /// Keep a fetched package after checking its header against its length. Returns a description for the console.
@@ -828,9 +909,29 @@ impl<S: Store> Relay<S> {
         uptime: u64,
     ) -> std::result::Result<String, String> {
         self.displays.refetch = false;
-        // The URL changed or was cleared while this fetch ran, for example by central settings.
-        if url != self.state.settings.display_firmware_url {
-            return Err("the package URL changed during the fetch; dropped".into());
+        // The URL or the central package changed, or was cleared, while this fetch ran.
+        if url != self.package_label() {
+            return Err("the package source changed during the fetch; dropped".into());
+        }
+        let central = self
+            .state
+            .managed
+            .as_ref()
+            .and_then(|m| m.display_firmware)
+            .filter(|_| self.managed());
+        if let Some(p) = central
+            && (bytes.len() as u64 != u64::from(p.bytes) || digest != p.sha256.0)
+        {
+            let message = format!(
+                "the file is {} bytes with SHA-256 {}, not the {} bytes and {} Politburo named",
+                bytes.len(),
+                short_build(&digest),
+                p.bytes,
+                short_build(&p.sha256.0)
+            );
+            self.displays.invalid = Some(url);
+            self.display_firmware_failed(message.clone(), uptime);
+            return Err(message);
         }
         let checked = match Header::parse(&bytes) {
             Ok(h) if h.project != DISPLAY_PROJECT => Err(format!("{} is not display firmware", h.project)),
@@ -853,6 +954,9 @@ impl<S: Store> Relay<S> {
         let (model, version, image_bytes, build) = match checked {
             Ok(fields) => fields,
             Err(message) => {
+                if central.is_some() {
+                    self.displays.invalid = Some(url);
+                }
                 self.display_firmware_failed(message.clone(), uptime);
                 return Err(message);
             }
@@ -885,7 +989,7 @@ impl<S: Store> Relay<S> {
 
     /// Forget the held package before fetching another, so PSRAM never holds two. Transfers of it are refused as
     /// stale at their next chunk and free the slot for the new package.
-    fn drop_display_firmware(&mut self) {
+    pub(crate) fn drop_display_firmware(&mut self) {
         self.displays.package = None;
         self.displays.package_error = None;
         self.displays.firmware_slot = None;

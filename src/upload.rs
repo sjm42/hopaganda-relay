@@ -89,7 +89,7 @@ impl<S: Store> Relay<S> {
     }
 
     /// A managed relay's device listener and token.
-    fn listener(&self) -> Option<Listener> {
+    pub(crate) fn listener(&self) -> Option<Listener> {
         if self.mode() != Mode::Managed {
             return None;
         }

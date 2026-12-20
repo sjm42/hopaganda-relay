@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Display firmware packages: fetched over HTTP into RAM (PSRAM, by the allocator's size rule) for displays to pull
-//! over BLE. Nothing is written to flash, so a restart fetches again.
+//! Display firmware packages: fetched over HTTP from the local URL, or from Politburo's device listener by digest
+//! while managed, into RAM (PSRAM, by the allocator's size rule) for displays to pull over BLE. Nothing is written to
+//! flash, so a restart fetches again.
 use super::*;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection, FollowRedirectsPolicy, Method};
 use hopaganda_proto::firmware::MAX_PACKAGE_BYTES;
@@ -11,18 +12,23 @@ pub(super) const RETRY_S: u64 = 600;
 /// The fetch thread's stack, in PSRAM. A fetch over HTTP used about 2.7 KiB; HTTPS adds a few KiB for the handshake.
 const STACK: usize = 16384;
 
-/// Fetch `url` on its own thread and hand the package to the relay. Returns false if a fetch is already running.
-pub(super) fn start(d: Arc<Device>, url: String) -> bool {
+/// Fetch the package on its own thread and hand it to the relay. Returns false if a fetch is already running.
+pub(super) fn start(d: Arc<Device>, source: PackageSource) -> bool {
     if d.fetching_package.swap(true, Relaxed) {
         return false;
     }
     let task = d.clone();
     // A PSRAM stack: the fetch writes no flash, and the relay methods it calls are RAM-only.
     let spawned = spawn_with_psram_stack(c"package", STACK, move || {
+        let url = source.label();
         println!("Display firmware: fetching {url}");
         let began = millis();
+        let downloaded = match &source {
+            PackageSource::Url(url) => download(url),
+            PackageSource::Politburo { to, sha256, bytes } => download_central(to, sha256, *bytes),
+        };
         // The relay records a refused package itself; a failed download is recorded here.
-        let result = match download(&url) {
+        let result = match downloaded {
             Ok(bytes) => {
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
                 task.with(|r| r.install_display_firmware(url.clone(), bytes, digest, seconds()))
@@ -51,6 +57,55 @@ pub(super) fn start(d: Arc<Device>, url: String) -> bool {
         return false;
     }
     true
+}
+
+/// `GET /device/v1/firmware/{sha256}` with the pinned certificate and the device token. The relay checks the size and
+/// digest against the settings when it takes the package.
+fn download_central(to: &crate::upload::Listener, sha256: &[u8; 32], bytes: u32) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        u64::from(bytes) <= MAX_PACKAGE_BYTES as u64,
+        "larger than {MAX_PACKAGE_BYTES} bytes"
+    );
+    let mut http = EspHttpConnection::new(&Configuration {
+        timeout: Some(Duration::from_secs(15)),
+        follow_redirects_policy: FollowRedirectsPolicy::FollowNone,
+        crt_bundle_attach: Some(tls::attach),
+        ..Default::default()
+    })?;
+    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
+    let url = format!("https://{}:{}/device/v1/firmware/{hex}", to.host, to.port);
+    let auth = format!("Bearer {}", to.token);
+    let headers = [("Authorization", auth.as_str()), ("User-Agent", "hopaganda-relay")];
+    let handshake = tls::Handshake::begin(Some(to.pin));
+    let requested = http.initiate_request(Method::Get, &url, &headers);
+    let (seen, _) = handshake.seen();
+    drop(handshake);
+    requested?;
+    anyhow::ensure!(seen == Some(to.pin), "Politburo's certificate is not the pinned one");
+    http.initiate_response()?;
+    anyhow::ensure!(http.status() == 200, "Politburo answered {}", http.status());
+    let length = http.header("Content-Length").map(str::parse::<usize>).transpose()?;
+    let expected = bytes as usize;
+    anyhow::ensure!(
+        length.is_none_or(|l| l == expected),
+        "Politburo sends {length:?} bytes, not {expected}"
+    );
+    read_all(&mut http, expected)
+}
+
+/// Read the whole answer, at most `limit` bytes.
+fn read_all(http: &mut EspHttpConnection, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(limit)?;
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let count = http.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        anyhow::ensure!(bytes.len() + count <= limit, "larger than {limit} bytes");
+        bytes.extend_from_slice(&buffer[..count]);
+    }
 }
 
 fn download(url: &str) -> anyhow::Result<Vec<u8>> {

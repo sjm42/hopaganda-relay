@@ -186,8 +186,12 @@ publishing. Display firmware then comes only from Politburo, so the local packag
 NTP and Wi-Fi changes restart the relay after it has reported them and published `offline`. A new Wi-Fi set is on
 trial: if the relay has not reached the broker within 10 minutes of starting, it restarts on the last working set
 and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi repair through the recovery AP
-reports `"wifi":"override"` until the next revision. Firmware the record names is recorded; fetching it from
-Politburo comes with the device routes. Public status remains available. Do not expose state-changing GETs.
+reports `"wifi":"override"` until the next revision. The display package the record names is fetched from
+`GET /device/v1/firmware/{sha256}` with the pinned certificate and device token into RAM, checked against the size
+and digest the record gives and against its header, then offered to approved displays running an older version; the
+local offer and force switches do not apply. `relay/R/status` reports it as `fetching`, `ready` or `invalid`. An
+invalid file is not fetched again until the record names another. The relay image the record names is recorded;
+installing it comes later. Public status remains available. Do not expose state-changing GETs.
 
 **Backup upload.** A managed relay sends its full backup, the same archive the admin download gives, to
 `PUT /device/v1/backup` with its `Content-Digest`, once the archive has stayed unchanged for a minute after a change
