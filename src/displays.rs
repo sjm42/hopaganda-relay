@@ -840,6 +840,17 @@ impl<S: Store> Relay<S> {
             && !crate::ota_allowed(&package.version, &display.firmware);
         // The same build is never offered, forced or not.
         let other = package.build.is_none() || package.build != seen.build;
+        // A display without the managed feature cannot lock its settings: while managed it gets Politburo's package
+        // even as another build of its own version, forced, which it takes only when the builds differ. Never an
+        // older version.
+        let unmanageable = managed
+            && !Features(display.features).has(Features::MANAGED)
+            && package.build.is_some()
+            && seen.build.is_some()
+            && crate::ota_allowed(&display.firmware, &package.version);
+        if !newer && other && unmanageable {
+            return Some((package, true));
+        }
         (newer && other).then_some((package, false))
     }
 
@@ -1239,8 +1250,10 @@ impl<S: Store> Relay<S> {
     }
 
     /// What `Welcome` says about settings: for displays that take them, the record to hold and the reset request.
+    /// While managed, displays that announce the managed feature are told to drop and lock their local values.
     fn settings_offer(&self, display: &Association) -> Option<SettingsOffer> {
-        if !Features(display.features).has(Features::SETTINGS) || !self.display_approved(&display.id) {
+        let features = Features(display.features);
+        if !features.has(Features::SETTINGS) || !self.display_approved(&display.id) {
             return None;
         }
         let (_, fingerprint) = self.settings_for(display)?;
@@ -1248,6 +1261,7 @@ impl<S: Store> Relay<S> {
             fingerprint,
             reset_local: display.reset_local,
             maintenance: display.maintenance,
+            managed: self.managed() && features.has(Features::MANAGED),
         })
     }
 

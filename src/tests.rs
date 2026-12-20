@@ -736,6 +736,41 @@ mod display_link {
         }
     }
 
+    #[test]
+    fn managed_relays_lock_settings_only_on_displays_that_announce_it() {
+        let flag = |r: &mut Relay<Memory>, features: u32, uptime: u64| {
+            let request = settings_hello(None, 0);
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+                unreachable!()
+            };
+            greeting.features = Features(greeting.features.0 | features);
+            match exchange(
+                r,
+                PEER,
+                &link::encode_request(&LinkRequest::Hello(greeting)).unwrap(),
+                uptime,
+            )
+            .0
+            {
+                LinkResponse::Welcome { settings, .. } => settings.map(|s| s.managed),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        // Standalone relays never set it.
+        assert_eq!(flag(&mut r, Features::MANAGED, 50), Some(false));
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+        super::enrollment::enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/{ID}/displays");
+        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 60, None)
+            .unwrap();
+        assert_eq!(flag(&mut r, Features::MANAGED, 61), Some(true));
+        assert_eq!(flag(&mut r, 0, 62), Some(false));
+    }
+
     fn record(r: &mut Relay<Memory>) -> DisplaySettings {
         match request(r, LinkRequest::Settings) {
             LinkResponse::Settings(bytes) => DisplaySettings::decode(bytes).unwrap(),
@@ -1479,7 +1514,33 @@ mod display_link {
         let LinkResponse::Firmware(offer) = request(&mut r, LinkRequest::Firmware) else {
             panic!("no firmware offer")
         };
-        assert_eq!((offer.version, offer.digest), ("0.2.1", digest));
+        assert_eq!((offer.version, offer.digest, offer.force), ("0.2.1", digest, false));
+
+        // A display without the managed feature gets another build of the same version, forced. One with it, one
+        // running the build and one running a newer version get nothing.
+        let firmware = |r: &mut Relay<Memory>, version: &str, build: [u8; 32], features: u32, uptime: u64| {
+            let hello = built(DISPLAY, version, Some(build));
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&hello).unwrap() else {
+                unreachable!()
+            };
+            greeting.features = Features(greeting.features.0 | features);
+            exchange(
+                r,
+                PEER,
+                &link::encode_request(&LinkRequest::Hello(greeting)).unwrap(),
+                uptime,
+            );
+            match request(r, LinkRequest::Firmware) {
+                LinkResponse::Firmware(offer) => Some(offer.force),
+                LinkResponse::Current => None,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(firmware(&mut r, "0.2.1", [1; 32], 0, 63), Some(true));
+        let managed = Features::SETTINGS | Features::MANAGED;
+        assert_eq!(firmware(&mut r, "0.2.1", [1; 32], managed, 63), None);
+        assert_eq!(firmware(&mut r, "0.2.1", [0x5a; 32], 0, 63), None);
+        assert_eq!(firmware(&mut r, "0.3.0", [1; 32], 0, 63), None);
 
         // Another file replaces it. One whose bytes do not match is invalid and not fetched again.
         let other = [3; 32];

@@ -14,6 +14,8 @@
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
 - Managed relays check their accepted central revisions with Politburo once per run, hourly while fenced.
+- Managed relays set the BLE managed settings flag for displays that announce feature 128, and offer
+  Politburo's display package to displays without it even as another build of the same version.
 - Firmware downloads (display package, relay image) wait for the broker session, or a minute after start, and for
   any other download or Politburo request; requests wait for downloads. At start they all overlapped and took free
   internal RAM to 7.7 KiB; in turn its low point is about 26 KiB.

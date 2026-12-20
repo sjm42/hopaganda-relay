@@ -189,8 +189,15 @@ and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi r
 reports `"wifi":"override"` until the next revision. The display package the record names is fetched from
 `GET /device/v1/firmware/{sha256}` with the pinned certificate and device token into RAM, checked against the size
 and digest the record gives and against its header, then offered to approved displays running an older version; the
-local offer and force switches do not apply. `relay/R/status` reports it as `fetching`, `ready` or `invalid`. An
-invalid file is not fetched again until the record names another.
+local offer and force switches do not apply. A display that does not announce the managed feature (128) is also
+offered another build of its own version, forced, since it cannot lock its settings; never an older version.
+`relay/R/status` reports it as `fetching`, `ready` or `invalid`. An invalid file is not fetched again until the
+record names another.
+
+**Managed displays.** While managed, the relay's `Welcome` to an approved display that announces feature 128 sets
+settings flag 4: the display drops its local values, locks its settings page and reports an empty local-field mask.
+Displays without the feature get the record without the flag. After decommissioning the flag is no longer sent,
+and the display unlocks at its next check-in.
 
 The relay image the record names is installed when its digest differs from the last one installed this way, older
 versions included: streamed from the same route into the inactive slot, its project name checked, its size and
