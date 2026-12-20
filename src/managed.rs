@@ -17,8 +17,8 @@ pub use hopaganda_proto::managed::Mode;
 /// How often a pending enrollment asks whether the despot has decided.
 pub const POLL_S: u64 = 5;
 /// Retry delays after a failed request: exponential from 5 s to 5 min, with full jitter applied by the caller.
-const RETRY_MIN_S: u64 = 5;
-const RETRY_MAX_S: u64 = 300;
+pub(crate) const RETRY_MIN_S: u64 = 5;
+pub(crate) const RETRY_MAX_S: u64 = 300;
 
 /// The managed part of the relay record. Absent while the relay has never been managed.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -186,7 +186,7 @@ pub struct Next {
 }
 
 /// Parse a device listener URL: `https://host:port`, nothing after the port but an optional `/`.
-fn device_url(text: &str) -> Result<(String, u16)> {
+pub(crate) fn device_url(text: &str) -> Result<(String, u16)> {
     let rest = text.strip_prefix("https://").ok_or(Error::Settings)?;
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     let (host, port) = authority.rsplit_once(':').ok_or(Error::Settings)?;
@@ -205,7 +205,15 @@ fn device_url(text: &str) -> Result<(String, u16)> {
 
 /// Unpadded base64url, as device secrets are written.
 fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    base64(
+        bytes,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+        false,
+    )
+}
+
+/// Base64 over `alphabet`, padded with `=` when `pad`.
+pub(crate) fn base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk
@@ -213,7 +221,10 @@ fn base64url(bytes: &[u8]) -> String {
             .enumerate()
             .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
         for i in 0..=chunk.len() {
-            out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            out.push(char::from(alphabet[(n >> (18 - 6 * i) & 63) as usize]));
+        }
+        if pad {
+            out.push_str(&"=="[..3 - chunk.len()]);
         }
     }
     out
@@ -256,7 +267,7 @@ impl<S: Store> Relay<S> {
         managed.credentials.as_ref().map(|c| &c.mqtt)
     }
 
-    fn random_bytes<const N: usize>(&mut self) -> [u8; N] {
+    pub(crate) fn random_bytes<const N: usize>(&mut self) -> [u8; N] {
         let mut out = [0; N];
         for chunk in out.chunks_mut(16) {
             let salt = self.store.salt();
@@ -556,6 +567,7 @@ impl<S: Store> Relay<S> {
             "url":stored.map(|m| &m.url),
             "fingerprint":stored.and_then(|m| m.pin.as_ref()).map(|p| hex(&p.0)),
             "enrollment":attempt,
+            "backup":self.backup_json(),
         })
     }
 

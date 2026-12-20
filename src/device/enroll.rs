@@ -112,6 +112,7 @@ fn run(d: &Arc<Device>) {
                     pin: next.pin,
                     secret: next.secret.as_deref(),
                     body,
+                    digest: None,
                 })
             }
         };

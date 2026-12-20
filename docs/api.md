@@ -126,7 +126,7 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | POST `/ota` | Start authorized URL-based update |
 | POST `/backup`, POST `/restore` | Download a full backup or restore it to the original relay. |
 | POST `/restore/replacement` | Take over the identity, displays and configuration of the relay in the archive. |
-| GET `/managed` | Mode, Politburo device URL and pinned fingerprint, and the enrollment attempt: URL, code, step, reason, retry trouble, expiry |
+| GET `/managed` | Mode, Politburo device URL and pinned fingerprint, the enrollment attempt (URL, code, step, reason, retry trouble, expiry) and `backup`: whether Politburo holds the current archive or refused it, and the last upload result |
 | POST `/managed/enroll` | Start enrolling with `{"url":"https://host:port"}`; 409 while managed and not revoked |
 | POST `/managed/cancel` | End a running enrollment attempt |
 | POST `/managed/decommission` | Leave managed mode with `{"confirm":"<relay ID>"}`; 422 on a mismatch |
@@ -186,6 +186,13 @@ trial: if the relay has not reached the broker within 10 minutes of starting, it
 and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi repair through the recovery AP
 reports `"wifi":"override"` until the next revision. Firmware the record names is recorded; fetching it from
 Politburo comes with the device routes. Public status remains available. Do not expose state-changing GETs.
+
+**Backup upload.** A managed relay sends its full backup, the same archive the admin download gives, to
+`PUT /device/v1/backup` with its `Content-Digest`, once the archive has stayed unchanged for a minute after a change
+to the record, the display associations or the BLE bonds. It skips an archive Politburo has acknowledged, also after
+a restart: the acknowledged digest is kept in flash apart from the record. Failures back off from 5 s to 5 min with
+jitter, longer when Politburo sends `Retry-After`. An archive Politburo refuses as invalid, too large or not this
+relay's is not sent again until it changes. The console logs each result, never the archive or the token.
 
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 

@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MIT
+//! Politburo's copy of the full backup: `PUT /device/v1/backup` once the archive has settled after a change, never
+//! again for an archive Politburo already holds, with backoff after failures. The device does the HTTPS request off
+//! the relay lock and hands the answer back.
+use crate::{
+    Relay, Store,
+    managed::{self, Mode, Outcome},
+};
+use hopaganda_proto::managed::{ErrorCode, ErrorReply};
+use serde_json::{Value, json};
+
+/// How long the archive must stay unchanged before it is sent, so a burst of edits makes one upload.
+pub const SETTLE_S: u64 = 60;
+
+/// The upload state. In RAM, except the acknowledged digest, which the store keeps apart from the record it
+/// describes: kept in the record, every acknowledgement would change the archive.
+#[derive(Default)]
+pub struct Uploads {
+    /// The newest archive's digest and the uptime since which it has been unchanged.
+    seen: Option<([u8; 32], u64)>,
+    /// The digest Politburo last acknowledged, read from the store on first use.
+    acked: Option<Option<[u8; 32]>>,
+    /// An archive Politburo refused as it is. It is not sent again until it changes.
+    refused: Option<[u8; 32]>,
+    failures: u32,
+    retry_at: u64,
+    /// The last result, for the admin page.
+    last: Option<(u64, String)>,
+}
+
+/// One upload, to run off the relay lock.
+pub struct Upload {
+    pub host: String,
+    pub port: u16,
+    pub pin: [u8; 32],
+    pub token: String,
+    pub bytes: Vec<u8>,
+    pub digest: [u8; 32],
+}
+
+impl Upload {
+    /// The `Content-Digest` header value (RFC 9530).
+    pub fn content_digest(&self) -> String {
+        format!("sha-256=:{}:", base64(&self.digest))
+    }
+}
+
+impl<S: Store> Relay<S> {
+    /// The upload to run now, if any: managed, the archive changed from what Politburo holds and has settled, and no
+    /// backoff is running.
+    pub fn backup_due(&mut self, uptime: u64) -> Option<Upload> {
+        if self.mode() != Mode::Managed || uptime < self.uploads.retry_at {
+            return None;
+        }
+        let m = self.state.managed.as_ref()?;
+        let pin = m.pin?.0;
+        let token = m.credentials.as_ref()?.device_token.as_str().to_owned();
+        let (host, port) = managed::device_url(&m.url).ok()?;
+        let bytes = self.backup().ok()?;
+        let digest = self.store.digest(&bytes).ok()?;
+        let acked = *self.uploads.acked.get_or_insert_with(|| self.store.uploaded_backup());
+        let settled = match self.uploads.seen {
+            Some((seen, since)) if seen == digest => uptime >= since + SETTLE_S,
+            _ => {
+                self.uploads.seen = Some((digest, uptime));
+                false
+            }
+        };
+        (settled && acked != Some(digest) && self.uploads.refused != Some(digest)).then_some(Upload {
+            host,
+            port,
+            pin,
+            token,
+            bytes,
+            digest,
+        })
+    }
+
+    /// Record Politburo's answer to an upload and say what happened, for the console.
+    pub fn backup_answer(&mut self, upload: &Upload, outcome: Outcome, uptime: u64) -> String {
+        let size = upload.bytes.len();
+        let text = match outcome {
+            Outcome::Answer { status, .. } if matches!(status, 200 | 201) => {
+                self.uploads.acked = Some(Some(upload.digest));
+                self.uploads.failures = 0;
+                self.uploads.retry_at = 0;
+                let kept = if self.store.set_uploaded_backup(upload.digest).is_ok() {
+                    ""
+                } else {
+                    "; the acknowledgement was not saved, so it is sent again after a restart"
+                };
+                let what = if status == 201 { "stored" } else { "already held" };
+                self.event(uptime, "Backup sent to Politburo");
+                format!("Politburo {what} the backup, {size} bytes{kept}")
+            }
+            Outcome::Answer {
+                status,
+                body,
+                retry_after_s,
+                ..
+            } => {
+                let code = hopaganda_proto::managed::decode::<ErrorReply>(&body)
+                    .ok()
+                    .map(|e| e.error);
+                let name = code.map_or_else(|| "no error code".into(), code_name);
+                match code {
+                    // The same bytes would be refused again.
+                    Some(
+                        ErrorCode::Invalid
+                        | ErrorCode::TooLarge
+                        | ErrorCode::DigestMismatch
+                        | ErrorCode::IdentityMismatch,
+                    ) => {
+                        self.uploads.refused = Some(upload.digest);
+                        self.uploads.failures = 0;
+                        format!(
+                            "Politburo refused the backup ({status} {name}); it is sent again after the next change"
+                        )
+                    }
+                    _ => self.backup_retry(uptime, retry_after_s, format!("Politburo answered {status} ({name})")),
+                }
+            }
+            Outcome::Unreachable { reason, .. } => self.backup_retry(uptime, None, reason),
+            Outcome::Broker(_) => self.backup_retry(uptime, None, "unexpected answer".into()),
+        };
+        self.uploads.last = Some((uptime, text.clone()));
+        text
+    }
+
+    /// Back off with full jitter, 5 s up to 5 min, or longer when Politburo asks.
+    fn backup_retry(&mut self, uptime: u64, retry_after_s: Option<u64>, reason: String) -> String {
+        self.uploads.failures = self.uploads.failures.saturating_add(1);
+        let cap = (managed::RETRY_MIN_S << (self.uploads.failures - 1).min(6)).min(managed::RETRY_MAX_S);
+        let random = u64::from_le_bytes(self.random_bytes::<8>());
+        let mut wait = managed::RETRY_MIN_S + random % (cap - managed::RETRY_MIN_S + 1);
+        if let Some(after) = retry_after_s {
+            wait = wait.max(after.min(3600));
+        }
+        self.uploads.retry_at = uptime + wait;
+        format!("{reason}; trying again in {wait} s")
+    }
+
+    /// The upload state for the admin page.
+    pub(crate) fn backup_json(&self) -> Value {
+        let current = self.uploads.seen.map(|(d, _)| d);
+        json!({
+            "held": current.is_some() && self.uploads.acked.flatten() == current,
+            "refused": current.is_some() && self.uploads.refused == current,
+            "last": self.uploads.last.as_ref().map(|(at, text)| json!({"uptime_s": at, "text": text})),
+        })
+    }
+}
+
+fn code_name(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Standard base64 with padding, as `Content-Digest` uses.
+fn base64(bytes: &[u8]) -> String {
+    managed::base64(
+        bytes,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        true,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (input, output) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(super::base64(input.as_bytes()), output);
+        }
+    }
+}

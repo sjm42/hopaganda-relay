@@ -87,8 +87,21 @@ impl Store for Nvs {
         unsafe { sys::nvs_close(handle) };
         written
     }
+
+    fn uploaded_backup(&self) -> Option<[u8; 32]> {
+        let mut digest = [0; 32];
+        let read = self.0.as_ref()?.get_blob(UPLOADED, &mut digest).ok().flatten()?;
+        (read.len() == 32).then_some(digest)
+    }
+
+    fn set_uploaded_backup(&mut self, digest: [u8; 32]) -> Result<()> {
+        let nvs = self.0.as_mut().ok_or(Error::Storage)?;
+        nvs.set_blob(UPLOADED, &digest).map_err(|_| Error::Storage)
+    }
 }
 
+/// The SHA-256 of the last full backup Politburo acknowledged.
+const UPLOADED: &str = "uploaded";
 /// Bonds from a restore, applied at the next start before the BLE stack opens its store.
 const STAGED_BONDS: &std::ffi::CStr = c"bonds";
 /// The base MAC of the relay this one replaces, in the maintenance namespace beside the reset marker.

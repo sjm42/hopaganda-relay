@@ -19,6 +19,7 @@ struct Memory {
     bonds: Vec<(String, Vec<u8>)>,
     staged_bonds: Option<Vec<(String, Vec<u8>)>>,
     identity: Option<DeviceId>,
+    uploaded: Option<[u8; 32]>,
 }
 
 impl Store for Memory {
@@ -65,6 +66,16 @@ impl Store for Memory {
             return Err(Error::Storage);
         }
         self.identity = Some(id);
+        Ok(())
+    }
+    fn uploaded_backup(&self) -> Option<[u8; 32]> {
+        self.uploaded
+    }
+    fn set_uploaded_backup(&mut self, digest: [u8; 32]) -> Result<()> {
+        if self.fail {
+            return Err(Error::Storage);
+        }
+        self.uploaded = Some(digest);
         Ok(())
     }
 }
@@ -1990,6 +2001,92 @@ mod enrollment {
         r.enrollment_outcome(answer(204, ""), 51);
         assert!(r.enrollment_next(51).is_none());
         assert_eq!(r.mode(), Mode::Managed);
+    }
+
+    #[test]
+    fn managed_relays_send_each_settled_backup_once() {
+        let mut r = started();
+        assert!(
+            r.backup_due(0).is_none() && r.backup_due(500).is_none(),
+            "not before enrollment"
+        );
+        enroll(&mut r);
+        // The archive must stay unchanged for a minute.
+        assert!(r.backup_due(60).is_none() && r.backup_due(119).is_none());
+        let up = r.backup_due(120).unwrap();
+        assert_eq!(
+            (up.host.as_str(), up.port, up.pin, up.token.as_str()),
+            ("device.example.net", 8443, CERT, TOKEN)
+        );
+        assert_eq!(up.digest, r.store.digest(&up.bytes).unwrap());
+        let archive: Value = serde_json::from_slice(&up.bytes).unwrap();
+        assert_eq!(archive["state"]["device"], "001122334455");
+        let header = up.content_digest();
+        assert!(header.starts_with("sha-256=:") && header.ends_with("=:") && header.len() == 54);
+
+        // Failures back off; Retry-After is honoured.
+        let failed = r.backup_answer(
+            &up,
+            Outcome::Unreachable {
+                cert: None,
+                reason: "timeout".into(),
+            },
+            120,
+        );
+        assert_eq!(failed, "timeout; trying again in 5 s");
+        assert!(r.backup_due(124).is_none());
+        let up = r.backup_due(125).unwrap();
+        let busy = Outcome::Answer {
+            cert: CERT,
+            status: 503,
+            body: br#"{"error":"unavailable"}"#.to_vec(),
+            retry_after_s: Some(90),
+        };
+        assert!(
+            r.backup_answer(&up, busy, 125)
+                .starts_with("Politburo answered 503 (unavailable)")
+        );
+        assert!(r.backup_due(214).is_none());
+        let up = r.backup_due(215).unwrap();
+        assert!(
+            r.backup_answer(&up, answer(201, ""), 215)
+                .starts_with("Politburo stored the backup")
+        );
+        assert_eq!(r.store.uploaded, Some(up.digest));
+        assert!(r.backup_due(1000).is_none());
+        let page: Value = serde_json::from_slice(&call(&mut r, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(page["backup"]["held"], true);
+
+        // The acknowledgement survives a restart.
+        let store = Memory {
+            displays: r.store.displays.clone(),
+            uploaded: r.store.uploaded,
+            ..Memory::default()
+        };
+        let mut again = Relay::open(ID, store, Some(&r.store.bytes)).unwrap();
+        assert!(again.backup_due(0).is_none() && again.backup_due(100).is_none());
+
+        // A change goes once it settles; an archive Politburo refuses waits for the next change.
+        let m = r.state.managed.as_mut().unwrap();
+        m.heartbeat_s = Some(30);
+        assert!(r.backup_due(1000).is_none());
+        let up = r.backup_due(1060).unwrap();
+        assert!(
+            r.backup_answer(&up, answer(200, ""), 1060)
+                .starts_with("Politburo already held")
+        );
+        r.state.managed.as_mut().unwrap().heartbeat_s = Some(45);
+        assert!(r.backup_due(2000).is_none());
+        let up = r.backup_due(2060).unwrap();
+        let refused = r.backup_answer(&up, answer(422, r#"{"error":"identity_mismatch"}"#), 2060);
+        assert!(
+            refused.contains("refused the backup (422 identity_mismatch)"),
+            "{refused}"
+        );
+        assert!(r.backup_due(5000).is_none());
+        r.state.managed.as_mut().unwrap().heartbeat_s = Some(50);
+        r.backup_due(5000);
+        assert!(r.backup_due(5060).is_some());
     }
 
     #[test]

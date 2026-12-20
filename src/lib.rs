@@ -14,6 +14,7 @@ pub use device::run;
 pub mod managed;
 mod settings;
 mod timezone;
+mod upload;
 
 use hopaganda_proto::{
     self as wire, Content, DeviceId, Message, Operation, Report, ReportResult, Target,
@@ -83,6 +84,9 @@ pub trait Store {
     /// Run as this device from the next start: its MAC addresses, BLE identity and device ID. A factory reset returns
     /// to the hardware's own.
     fn adopt_identity(&mut self, id: DeviceId) -> Result<()>;
+    /// The digest of the last full backup Politburo acknowledged, kept apart from the record it describes.
+    fn uploaded_backup(&self) -> Option<[u8; 32]>;
+    fn set_uploaded_backup(&mut self, digest: [u8; 32]) -> Result<()>;
 }
 
 /// The relay default as stored: `{"set": text}`, `"blank"`, `"remove_override"` or a template such as
@@ -191,6 +195,8 @@ pub struct Relay<S> {
     attempt: Option<managed::Attempt>,
     /// Refusals and pending reports of the managed intake. In RAM only.
     pub intake: intake::Intake,
+    /// Politburo's copy of the full backup. In RAM, but for the acknowledged digest.
+    uploads: upload::Uploads,
 }
 
 impl<S: Store> Relay<S> {
@@ -218,6 +224,7 @@ impl<S: Store> Relay<S> {
             report_pending: false,
             attempt: None,
             intake: intake::Intake::default(),
+            uploads: upload::Uploads::default(),
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;

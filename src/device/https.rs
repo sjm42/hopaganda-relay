@@ -20,8 +20,10 @@ pub(super) struct Call<'a> {
     /// The certificate to require, or none to capture the first one.
     pub pin: Option<[u8; 32]>,
     pub secret: Option<&'a str>,
-    /// A JSON body.
+    /// A JSON body, or with `digest` a backup archive.
     pub body: Option<&'a [u8]>,
+    /// The archive's `Content-Digest`: the body is sent as `application/octet-stream`.
+    pub digest: Option<&'a str>,
 }
 
 pub(super) fn call(c: &Call<'_>) -> Outcome {
@@ -48,7 +50,10 @@ pub(super) fn call(c: &Call<'_>) -> Outcome {
     if let Some(auth) = &auth {
         headers.push(("Authorization", auth));
     }
-    if c.body.is_some() {
+    if let Some(digest) = c.digest {
+        headers.push(("Content-Type", "application/octet-stream"));
+        headers.push(("Content-Digest", digest));
+    } else if c.body.is_some() {
         headers.push(("Content-Type", "application/json"));
     }
     // The handshake runs inside initiate_request; the guard keeps the pin for this connection only.

@@ -13,6 +13,8 @@
 - Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
   and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
   repair through the recovery AP reports an override. Console lines about a display show its name.
+- Managed relays send their full backup to Politburo after changes, settled for a minute, skipping an archive
+  Politburo already holds. The Overview's Politburo data (`GET /managed`) shows whether it holds the current one.
 - Relay hostnames and display names follow the shared rule: letters, digits, `-`, `_` and `.`, at most 31 bytes,
   with no leading, trailing or doubled dot. Displays on firmware from before this rule refuse a settings record
   whose name uses `_` or `.`.

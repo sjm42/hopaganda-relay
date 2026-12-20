@@ -10,6 +10,7 @@ mod ota;
 mod package;
 mod storage;
 mod tls;
+mod upload;
 mod wifi;
 
 use super::*;
@@ -336,7 +337,13 @@ pub fn run() -> anyhow::Result<()> {
     let start = seconds();
     let mut previous = [false; 7];
     let mut package_check = 0;
+    let mut backup_check = 0;
     loop {
+        // Politburo's copy of the backup; the core decides whether one is due.
+        if seconds() >= backup_check {
+            backup_check = seconds() + 10;
+            upload::check(&device);
+        }
         // Fetch display firmware once the network is up, after a URL change or on request from the page.
         if seconds() >= package_check {
             package_check = seconds() + 1;
