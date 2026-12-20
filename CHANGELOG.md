@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-21)
 
 - Managed mode, first part: enrollment with Politburo over device HTTPS (pinned certificate, code shown on the OLED
   and the Overview page's Politburo panel), the managed broker session with the enrolled credentials and status

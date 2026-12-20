@@ -142,7 +142,9 @@ slot (50.72%). The generated SDK configuration enables TLS 1.2 and 1.3. The TLS 
 date checks, the pinned HTTPS OTA and the memory changes was about 3,216,000 bytes (51.1%).
 
 The Rust release build used `esp-idf-sys` 0.39.0, `esp-idf-svc` 0.54.2, `embuild` 0.33.7,
-ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.54.2 and Axum 0.8.9.
+ESP-IDF v6.1.1 (picolibc, with `--cfg espidf_picolibc`), ESP-MQTT 1.2.0, Tokio 1.55.0 and Axum 0.8.9.
+libc 0.2.192 drops `flock` for ESP-IDF, which `esp-idf-sys` needs, so the lockfile keeps libc 0.2.191. After
+`cargo update`, run `cargo update -p libc --precise 0.2.191` until a later libc or `esp-idf-sys` fixes it.
 The recorded release image was 1,693,264 bytes in a 6,291,456-byte OTA slot (26.91%).
 The five embedded web assets occupy 47,495 bytes as gzip.
 The bootloader was 21,232 bytes. The release ELF contained 83,787 bytes of IRAM vectors and text
