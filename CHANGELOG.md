@@ -9,7 +9,10 @@
 - Managed intake: central content from `relay/R/set` under a new local revision, acknowledged on `relay/R/reported`;
   the approved display list and names from `relay/R/displays`, with acceptance and refusals on
   `relay/R/config/reported`. Displays awaiting approval get no content or settings and are marked on the Displays
-  page. Central settings from `relay/R/config` are received but not yet applied.
+  page.
+- Central settings from `relay/R/config`: time zone, hostname, NTP, OLED timeout, admin token hash, status interval
+  and display defaults, with Wi-Fi changes on a 10-minute trial that reverts to the last working set. Local Wi-Fi
+  repair through the recovery AP reports an override. Console lines about a display show its name.
 - Enable TLS 1.3 in the relay's ESP-IDF build for outbound TLS. Existing standalone TLS 1.2 connections remain supported.
 - mbedTLS allocates in PSRAM, keeping internal RAM for Wi-Fi, BLE and task stacks.
 - Certificate validity dates are checked (`CONFIG_MBEDTLS_HAVE_TIME_DATE`). ESP-IDF ignored them before, so an

@@ -7,7 +7,7 @@
 use crate::{Error, Relay, Result, Store, settings::Token};
 use hopaganda_proto::managed::{
     self, ApprovedDisplay, CAPABILITY, Credentials, Decision, EnrollmentReply, EnrollmentRequest, ErrorCode,
-    ErrorReply, Fingerprint, Import, MqttAccess, PENDING_EXPIRY_S, Secret,
+    ErrorReply, Fingerprint, FirmwarePackage, Import, MqttAccess, PENDING_EXPIRY_S, Secret, WifiProfile, WifiSource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,7 +47,32 @@ pub(crate) struct Managed {
     /// settings while the relay is managed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) approved: Vec<ApprovedDisplay>,
+    /// Status interval from the accepted settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat_s: Option<u32>,
+    /// Telemetry interval from the accepted settings. Managed relays publish no telemetry topic yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) telemetry_s: Option<u32>,
+    /// The display package and relay image the accepted settings name, fetched from Politburo by digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_firmware: Option<FirmwarePackage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_firmware: Option<FirmwarePackage>,
+    /// Where the Wi-Fi profiles came from, as reported in `config/reported`.
+    #[serde(default, skip_serializing_if = "is_central")]
+    pub(crate) wifi: WifiSource,
+    /// The last working profiles while a new central set is on trial: restored when the new set has not reached the
+    /// broker within [`WIFI_TRIAL_S`] of starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wifi_previous: Option<Vec<WifiProfile>>,
 }
+
+fn is_central(source: &WifiSource) -> bool {
+    *source == WifiSource::Central
+}
+
+/// How long a new central Wi-Fi set has to reach the broker before the relay goes back to the last working set.
+pub const WIFI_TRIAL_S: u64 = 600;
 
 /// An accepted revision of a settings or display list stream and the SHA-256 of its exact bytes, to tell a retained
 /// replay from a conflicting record at the same revision.
@@ -479,6 +504,12 @@ impl<S: Store> Relay<S> {
             settings: None,
             displays: None,
             approved: Vec::new(),
+            heartbeat_s: None,
+            telemetry_s: None,
+            display_firmware: None,
+            relay_firmware: None,
+            wifi: WifiSource::Central,
+            wifi_previous: None,
         });
         match self.commit(next) {
             Ok(()) => {
@@ -570,6 +601,12 @@ impl<S: Store> Relay<S> {
 }
 
 impl<S: Store> Relay<S> {
+    /// How often a managed relay republishes its status: the central heartbeat, 60 s until settings name one.
+    pub fn managed_heartbeat_s(&self) -> u64 {
+        let central = self.state.managed.as_ref().and_then(|m| m.heartbeat_s);
+        u64::from(central.unwrap_or(60))
+    }
+
     /// The topics a managed relay subscribes to under `root`: central content, settings and the display list.
     pub fn managed_topics(&self, root: &str) -> [String; 3] {
         ["set", "config", "displays"].map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))

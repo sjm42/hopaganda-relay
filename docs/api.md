@@ -176,7 +176,16 @@ retained copy, the same revision with other content is refused. An accepted one 
 displays fetch it like any new default, and is acknowledged on `relay/R/reported`. The display list
 (`relay/R/displays`) approves displays and names them; only approved displays are offered content and settings, the
 rest keep their pixels and show "awaiting approval" on the Displays page. Its acceptance, and the latest refusal
-with its reason, go to `relay/R/config/reported` with the joined SSID. Settings from `relay/R/config` come next. Public status remains available. Do not expose state-changing GETs.
+with its reason, go to `relay/R/config/reported` with the joined SSID.
+
+Settings (`relay/R/config`) follow the same revision rules. An accepted record sets the time zone, hostname, NTP
+server, OLED timeout, admin token hash, status interval and display defaults; display fields it leaves out take the
+protocol defaults. Display firmware then comes only from Politburo, so the local package URL is cleared. Hostname,
+NTP and Wi-Fi changes restart the relay after it has reported them and published `offline`. A new Wi-Fi set is on
+trial: if the relay has not reached the broker within 10 minutes of starting, it restarts on the last working set
+and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi repair through the recovery AP
+reports `"wifi":"override"` until the next revision. Firmware the record names is recorded; fetching it from
+Politburo comes with the device routes. Public status remains available. Do not expose state-changing GETs.
 
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 

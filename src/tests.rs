@@ -2039,6 +2039,115 @@ mod enrollment {
         assert_eq!(call(&mut r, "PUT", "content", B, ADMIN, false).status, 200);
     }
 
+    /// A central settings record for relay `relay`.
+    fn central_config(relay: &str, revision: u64, ssid: &str, heartbeat_s: u32) -> Vec<u8> {
+        json!({"v":1,"relay":relay,"revision":revision,"issued_ms":revision,
+            "relay_settings":{"time_zone":"EET-2EEST,M3.5.0/3,M10.5.0/4","hostname":"relay-lobby",
+                "ntp":"ntp.example.net","oled_timeout_s":300,"heartbeat_s":heartbeat_s,"telemetry_s":300,
+                "wifi":[{"ssid":ssid,"password":"correct-horse-42"}]},
+            "display_defaults":{"power_mode":"auto","checkin_battery_s":3600,"checkin_usb_s":300,"checkin_jitter_s":120}})
+        .to_string()
+        .into_bytes()
+    }
+
+    fn config_report(r: &mut Relay<Memory>) -> hopaganda_proto::managed::ConfigReported {
+        decode(&r.config_reported(Some(1), None).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn central_settings_apply_with_a_wifi_trial_and_revert() {
+        use hopaganda_proto::managed::{Refusal, WifiSource};
+        let mut r = started();
+        enroll(&mut r);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/001122334455/config");
+        let ssids = |r: &Relay<Memory>| {
+            r.state
+                .settings
+                .profiles
+                .iter()
+                .map(|p| p.ssid.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ssids(&r), ["fictional"]);
+        assert_eq!(r.managed_heartbeat_s(), 60);
+
+        // A new Wi-Fi set goes on trial against the last working one; the network change needs a restart.
+        let first = central_config("001122334455", 1_797_724_800_000, "Example-Infra", 120);
+        r.managed_input(&root, &topic, &first, 60, Some(1_797_724_801)).unwrap();
+        assert!(r.intake.restart_wanted && r.intake.report_pending);
+        let s = &r.state.settings;
+        assert_eq!(
+            (s.time_zone.as_str(), s.hostname.as_str(), s.ntp.as_str()),
+            ("EET-2EEST,M3.5.0/3,M10.5.0/4", "relay-lobby", "ntp.example.net")
+        );
+        assert_eq!((s.oled_timeout, s.admin_token.is_set()), (300, false));
+        let profiles = s.display.profiles.as_ref().unwrap();
+        assert_eq!((profiles.len(), s.display.hostname.as_ref()), (1, None));
+        assert_eq!(ssids(&r), ["Example-Infra"]);
+        assert_eq!(r.managed_heartbeat_s(), 120);
+        let report = config_report(&mut r);
+        assert_eq!(
+            (report.settings.revision, report.wifi),
+            (Some(1_797_724_800_000), WifiSource::Central)
+        );
+
+        // It did not reach the broker in ten minutes: back to the last working set, reported as reverted.
+        assert!(!r.wifi_revert_due(599));
+        assert!(r.wifi_revert_due(600));
+        assert_eq!(ssids(&r), ["fictional"]);
+        assert!(!r.wifi_revert_due(700));
+        assert_eq!(config_report(&mut r).wifi, WifiSource::Reverted);
+        // The retained copy delivered again does not reapply it.
+        r.intake.restart_wanted = false;
+        r.managed_input(&root, &topic, &first, 701, None).unwrap();
+        assert!(!r.intake.restart_wanted);
+        assert_eq!(ssids(&r), ["fictional"]);
+
+        // A new revision tries again; reaching the broker confirms it.
+        let second = central_config("001122334455", 1_797_724_900_000, "Example-Infra", 120);
+        r.managed_input(&root, &topic, &second, 702, None).unwrap();
+        assert_eq!(
+            (ssids(&r), config_report(&mut r).wifi),
+            (vec!["Example-Infra".into()], WifiSource::Central)
+        );
+        r.wifi_works(710);
+        assert!(!r.wifi_revert_due(1400));
+        assert_eq!(ssids(&r), ["Example-Infra"]);
+
+        // Refused: a heartbeat out of range, another relay. Acceptance stays at the second revision.
+        let invalid = central_config("001122334455", 1_797_725_000_000, "Example-Infra", 5);
+        assert!(r.managed_input(&root, &topic, &invalid, 720, None).is_err());
+        let report = config_report(&mut r);
+        assert_eq!(report.settings.revision, Some(1_797_724_900_000));
+        assert_eq!(report.settings.refused.map(|r| r.reason), Some(Refusal::Invalid));
+        let other = central_config("0a1b2c3d4e5f", 1_797_725_100_000, "Example-Infra", 60);
+        assert!(r.managed_input(&root, &topic, &other, 721, None).is_err());
+        assert_eq!(
+            config_report(&mut r).settings.refused.map(|r| r.reason),
+            Some(Refusal::WrongTarget)
+        );
+
+        // Local settings stay locked, but Wi-Fi repair from the recovery AP is an override until the next revision.
+        assert_eq!(config(&mut r, json!({"hostname":"local"})).status, 409);
+        let repair = config(
+            &mut r,
+            json!({"profiles":[{"ssid":"Repair","password":"repair-secret"}]}),
+        );
+        assert_eq!((repair.status, repair.action), (200, Action::Restart));
+        assert_eq!(config_report(&mut r).wifi, WifiSource::Override);
+        let third = central_config("001122334455", 1_797_725_200_000, "Example-Infra", 60);
+        r.managed_input(&root, &topic, &third, 730, None).unwrap();
+        assert_eq!(config_report(&mut r).wifi, WifiSource::Central);
+
+        // Accepted settings survive a restart.
+        let r = boot(Some(&r.store.bytes));
+        assert_eq!(
+            (r.state.settings.hostname.as_str(), r.managed_heartbeat_s()),
+            ("relay-lobby", 60)
+        );
+    }
+
     #[test]
     fn managed_session_topics_and_status() {
         let mut r = started();

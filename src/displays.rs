@@ -828,6 +828,10 @@ impl<S: Store> Relay<S> {
         uptime: u64,
     ) -> std::result::Result<String, String> {
         self.displays.refetch = false;
+        // The URL changed or was cleared while this fetch ran, for example by central settings.
+        if url != self.state.settings.display_firmware_url {
+            return Err("the package URL changed during the fetch; dropped".into());
+        }
         let checked = match Header::parse(&bytes) {
             Ok(h) if h.project != DISPLAY_PROJECT => Err(format!("{} is not display firmware", h.project)),
             Ok(h) if h.package_bytes() != bytes.len() as u64 => Err(format!(
@@ -1047,6 +1051,13 @@ impl<S: Store> Relay<S> {
     fn approved_display(&self, id: &str) -> Option<&hopaganda_proto::managed::ApprovedDisplay> {
         let m = self.state.managed.as_ref().filter(|_| self.managed())?;
         m.approved.iter().find(|a| a.display.to_string() == id)
+    }
+
+    /// The name of the display bound at `address`: its central name while managed, else the local one.
+    pub fn display_name(&self, address: Address) -> Option<String> {
+        let display = &self.displays.list[self.known(address)?];
+        let name = self.approved_display(&display.id).map_or(&display.name, |a| &a.name);
+        (!name.is_empty()).then(|| name.clone())
     }
 
     /// Whether a display gets content and settings: every bound display while standalone, only centrally approved

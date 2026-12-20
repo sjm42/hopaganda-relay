@@ -174,6 +174,22 @@ fn host(s: &str) -> bool {
 
 impl Profile {
     /// The same profile as Politburo's records name its fields.
+    /// A profile from Politburo's settings record.
+    pub(crate) fn from_managed(p: &hopaganda_proto::managed::WifiProfile) -> Self {
+        Self {
+            ssid: p.ssid.clone(),
+            password: p.password.clone(),
+            username: p.username.clone(),
+            identity: p.identity.clone(),
+            server_domain: p.server_domain.clone(),
+            ca: p.ca.clone(),
+            address: p.address.clone(),
+            mask: p.mask.clone(),
+            gateway: p.gateway.clone(),
+            dns: p.dns.clone(),
+        }
+    }
+
     pub(crate) fn managed(&self) -> hopaganda_proto::managed::WifiProfile {
         hopaganda_proto::managed::WifiProfile {
             ssid: self.ssid.clone(),

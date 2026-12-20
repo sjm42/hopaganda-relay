@@ -4,13 +4,35 @@
 //! Content keeps the relay's own local revision for the BLE link; the central revision is recorded beside it and
 //! acknowledged on `relay/R/reported`. Settings and the display list are separate revision streams, accepted with
 //! `state::stream` and reported on `relay/R/config/reported`.
-use crate::{Error, Relay, Result, Store, guard_json, managed::Stream};
+use crate::{
+    Error, Relay, Result, Store, guard_json,
+    managed::{Stream, WIFI_TRIAL_S},
+    settings::{Profile, Token},
+};
 use hopaganda_proto::{
     self as wire, Content, Message, Report, ReportResult, Target,
-    managed::{self, Accepted, ConfigReported, Fingerprint, Refusal, Refused, RelayDisplays, WifiSource},
+    managed::{self, Accepted, ConfigReported, Fingerprint, Refusal, Refused, RelayConfig, RelayDisplays, WifiSource},
+    settings::DisplaySettings,
     state::{self, Decision},
 };
 use serde_json::Value;
+
+/// A display record with every field: those the central defaults leave out take the protocol defaults, so displays
+/// inherit every setting as they do from a standalone relay.
+fn complete(mut record: DisplaySettings) -> DisplaySettings {
+    let d = DisplaySettings::defaults();
+    record.power_mode = record.power_mode.or(d.power_mode);
+    record.checkin_battery_s = record.checkin_battery_s.or(d.checkin_battery_s);
+    record.checkin_usb_s = record.checkin_usb_s.or(d.checkin_usb_s);
+    record.checkin_jitter_s = record.checkin_jitter_s.or(d.checkin_jitter_s);
+    record.min_redraw_s = record.min_redraw_s.or(d.min_redraw_s);
+    record.refresh_hour = record.refresh_hour.or(d.refresh_hour);
+    record.status_line = record.status_line.or(d.status_line);
+    record.maintenance_idle_s = record.maintenance_idle_s.or(d.maintenance_idle_s);
+    record.stay_awake = record.stay_awake.or(d.stay_awake);
+    record.sounds = record.sounds.or(d.sounds);
+    record
+}
 
 /// What the relay reports beside its durable acceptance, in RAM: the latest refused revision per stream, until a
 /// later one is accepted, and when the report last changed. A retained record refused before a restart is refused
@@ -22,6 +44,9 @@ pub struct Intake {
     changed_ms: Option<u64>,
     /// `config/reported` changed and is not published yet.
     pub report_pending: bool,
+    /// Accepted settings need a restart: Wi-Fi profiles, hostname or NTP server changed. The device layer publishes
+    /// the reports, says it goes offline and restarts.
+    pub restart_wanted: bool,
 }
 
 impl<S: Store> Relay<S> {
@@ -57,8 +82,9 @@ impl<S: Store> Relay<S> {
                 changed
             }
             _ => {
-                self.event(uptime, "Central settings received; applying them comes later");
-                Ok(())
+                let changed = self.central_config(payload, uptime);
+                self.intake_changed(utc);
+                changed
             }
         }
     }
@@ -186,6 +212,136 @@ impl<S: Store> Relay<S> {
         }
     }
 
+    fn refuse_settings(&mut self, revision: u64, reason: Refusal, uptime: u64, event: &'static str) {
+        self.intake.settings = Some(Refused { revision, reason });
+        self.event(uptime, event);
+    }
+
+    fn central_config(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
+        let record = match guard_json(payload, true).and_then(|_| Ok(managed::decode::<RelayConfig>(payload)?)) {
+            Ok(record) if record.relay == self.id => record,
+            Ok(record) => {
+                let event = "Central settings refused: another relay";
+                self.refuse_settings(record.revision, Refusal::WrongTarget, uptime, event);
+                return Err(Error::Target);
+            }
+            Err(e) => {
+                self.intake.settings = self.refusal(payload).or(self.intake.settings);
+                self.event(uptime, "Central settings refused: invalid");
+                return Err(e);
+            }
+        };
+        let digest = self.store.digest(payload)?;
+        let held = self.state.managed.as_ref().and_then(|m| m.settings);
+        match state::stream(
+            held.map(|s| s.revision),
+            record.revision,
+            held.is_some_and(|s| s.digest.0 == digest),
+        ) {
+            Ok(Decision::Replace) => {}
+            Ok(Decision::Unchanged | Decision::Ignore) => return Ok(()),
+            Err(e) => {
+                let event = "Central settings refused: revision conflict";
+                self.refuse_settings(record.revision, Refusal::RevisionConflict, uptime, event);
+                return Err(e.into());
+            }
+        }
+        let central = &record.relay_settings;
+        let mut next = self.state.clone();
+        let s = &mut next.settings;
+        let before = (s.hostname.clone(), s.ntp.clone());
+        s.time_zone = central.time_zone.clone();
+        s.hostname = central.hostname.clone();
+        s.ntp = central.ntp.clone();
+        s.oled_timeout = central.oled_timeout_s;
+        s.admin_token = central.admin_token.map_or_else(Token::default, Token::Hash);
+        // Every display's record: the defaults, the relay's WPA-Personal profiles and, per display, its name.
+        s.display = complete(record.display_record(""));
+        // Display firmware comes from Politburo by digest: no local package URL.
+        let package_url = !s.display_firmware_url.is_empty();
+        s.display_firmware_url.clear();
+        s.display_firmware_offer = false;
+        s.display_firmware_force = false;
+        let profiles: Vec<Profile> = central.wifi.iter().map(Profile::from_managed).collect();
+        let wifi_changed = profiles != s.profiles;
+        let previous: Vec<_> = s.profiles.iter().map(Profile::managed).collect();
+        s.profiles = profiles;
+        let restart = wifi_changed || before != (s.hostname.clone(), s.ntp.clone());
+        if next.settings.validate().is_err() {
+            let event = "Central settings refused: invalid for this relay";
+            self.refuse_settings(record.revision, Refusal::Invalid, uptime, event);
+            return Err(Error::Settings);
+        }
+        if let Some(m) = next.managed.as_mut() {
+            m.settings = Some(Stream {
+                revision: record.revision,
+                digest: Fingerprint(digest),
+            });
+            m.heartbeat_s = Some(central.heartbeat_s);
+            m.telemetry_s = Some(central.telemetry_s);
+            m.display_firmware = central.display_firmware;
+            m.relay_firmware = central.relay_firmware;
+            // The despot adopted or replaced a local repair. A new set goes on trial against the last working one,
+            // kept from before any trial still running.
+            m.wifi = WifiSource::Central;
+            if wifi_changed && m.wifi_previous.is_none() && !previous.is_empty() {
+                m.wifi_previous = Some(previous);
+            }
+        }
+        if let Err(e) = self.commit(next) {
+            self.refuse_settings(
+                record.revision,
+                Refusal::Storage,
+                uptime,
+                "Central settings could not be stored",
+            );
+            return Err(e);
+        }
+        self.intake.settings = None;
+        if package_url {
+            self.display_firmware_url_changed();
+        }
+        self.intake.restart_wanted |= restart;
+        self.event(uptime, "Central settings accepted");
+        Ok(())
+    }
+
+    /// The managed broker session is up: a Wi-Fi set on trial works and becomes the last working set.
+    pub fn wifi_works(&mut self, uptime: u64) {
+        let mut next = self.state.clone();
+        let Some(m) = next.managed.as_mut().filter(|m| m.wifi_previous.is_some()) else {
+            return;
+        };
+        m.wifi_previous = None;
+        if self.commit(next).is_ok() {
+            self.event(uptime, "Central Wi-Fi works");
+        }
+    }
+
+    /// Whether to restart on the last working Wi-Fi: a central set on trial has not reached the broker within
+    /// [`WIFI_TRIAL_S`] of starting. Switches the profiles back and reports `reverted`.
+    pub fn wifi_revert_due(&mut self, uptime: u64) -> bool {
+        if uptime < WIFI_TRIAL_S || !self.managed() {
+            return false;
+        }
+        let mut next = self.state.clone();
+        let Some(m) = next.managed.as_mut() else {
+            return false;
+        };
+        let Some(previous) = m.wifi_previous.take() else {
+            return false;
+        };
+        m.wifi = WifiSource::Reverted;
+        next.settings.profiles = previous.iter().map(Profile::from_managed).collect();
+        if self.commit(next).is_err() {
+            return false;
+        }
+        self.event(uptime, "Central Wi-Fi did not reach the broker; reverted");
+        self.intake.changed_ms = None;
+        self.intake.report_pending = true;
+        true
+    }
+
     /// `relay/R/reported`: the central content revision the relay durably holds.
     pub fn managed_acceptance(&self) -> Option<Vec<u8>> {
         let revision = self.state.managed.as_ref()?.content?;
@@ -213,7 +369,7 @@ impl<S: Store> Relay<S> {
             observed_ms: self.intake.changed_ms.or(now_ms),
             settings: accepted(m.settings, self.intake.settings),
             displays: accepted(m.displays, self.intake.displays),
-            wifi: WifiSource::Central,
+            wifi: m.wifi,
             ssid: ssid.filter(|s| !s.is_empty() && s.len() <= 32),
         };
         self.intake.changed_ms = report.observed_ms;

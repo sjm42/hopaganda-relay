@@ -55,6 +55,15 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                 if d.broker_changed.swap(false, Relaxed) {
                     backoff = 1;
                 }
+                // A central Wi-Fi set on trial that has not reached the broker: back to the last working set.
+                if d.with(|r| r.wifi_revert_due(seconds())) {
+                    println!(
+                        "Wi-Fi: the central profiles did not reach the broker in {} min; restarting on the last \
+                         working set",
+                        crate::managed::WIFI_TRIAL_S / 60
+                    );
+                    d.reboot.store(true, Relaxed);
+                }
                 if !d.status.connected.load(Relaxed) || d.status.pending.load(Relaxed) {
                     wait(400);
                     continue;
@@ -289,6 +298,7 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
     let begin = seconds();
     let mut subscribed = false;
     let mut force = true;
+    let mut restarting = false;
     let (mut heartbeat, mut telemetry) = (0, 0);
     while !state.failed.load(Acquire) && d.status.connected.load(Relaxed) && !d.broker_changed.load(Relaxed) {
         while let Ok(message) = queue.try_recv() {
@@ -309,6 +319,11 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
             });
         }
         stack_low_water(&d.status.broker_stack);
+        if b.managed && !restarting && d.with(|r| std::mem::take(&mut r.intake.restart_wanted)) {
+            // Report the accepted settings before restarting into them.
+            restarting = true;
+            force = true;
+        }
         let now = seconds();
         if state.connected.load(Acquire) && !subscribed {
             let suffixes = if b.managed {
@@ -328,6 +343,9 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 *backoff = 1;
                 let managed = if b.managed { " (managed)" } else { "" };
                 println!("MQTT: connected to {} as {id}{managed}", b.uri);
+                if b.managed {
+                    d.with(|r| r.wifi_works(seconds()));
+                }
             }
             if b.managed {
                 // Politburo's ACL allows the managed records only: no standalone status or telemetry. On connect the
@@ -355,6 +373,13 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                     client.enqueue(&format!("{prefix}/config/reported"), QoS::AtLeastOnce, true, &report)?;
                 }
                 force = false;
+                if restarting {
+                    println!("MQTT: central settings change the network; going offline and restarting");
+                    client.enqueue(&availability, QoS::AtLeastOnce, true, b"offline")?;
+                    wait(1500);
+                    d.reboot.store(true, Relaxed);
+                    return Ok("restarting for central settings".into());
+                }
                 if now >= heartbeat {
                     let memory = unsafe {
                         [
@@ -368,7 +393,7 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                     if let Ok(status) = status {
                         client.enqueue(&format!("{prefix}/status"), QoS::AtLeastOnce, true, &status)?;
                     }
-                    heartbeat = now + 60;
+                    heartbeat = now + d.with(|r| r.managed_heartbeat_s());
                 }
                 wait(300);
                 continue;

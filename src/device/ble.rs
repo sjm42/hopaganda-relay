@@ -73,6 +73,8 @@ struct Visit {
     /// Power source and charging state the display reported in its greeting.
     power: Option<link::Power>,
     display: Option<String>,
+    /// The display's name and ID, or its ID while it has no name.
+    label: Option<String>,
     start: Option<&'static str>,
     events: Vec<String>,
     /// Revision, bytes, chunks and start of a transfer in progress.
@@ -110,6 +112,7 @@ impl Visit {
             battery_mv: None,
             power: None,
             display: None,
+            label: None,
             start: None,
             events: Vec::new(),
             fetch: None,
@@ -119,7 +122,13 @@ impl Visit {
 
     /// Record what one exchange meant. Both sides were already validated; anything undecodable is skipped. `held`
     /// names the relay's firmware package, for a transfer resumed without an offer in this visit.
-    fn note(&mut self, request: &[u8], response: &[u8], held: impl FnOnce() -> Option<(String, u32)>) {
+    fn note(
+        &mut self,
+        request: &[u8],
+        response: &[u8],
+        name: Option<String>,
+        held: impl FnOnce() -> Option<(String, u32)>,
+    ) {
         let (Ok(request), Ok(response)) = (link::decode_request(request), link::decode_response(response)) else {
             return;
         };
@@ -130,7 +139,12 @@ impl Visit {
                     .build
                     .map(|b| format!(" build {}", crate::displays::short_build(&b)))
                     .unwrap_or_default();
-                self.display = Some(format!("{} {} {}{build}", hello.display, hello.model, hello.firmware));
+                let label = match name {
+                    Some(name) => format!("{name} ({})", hello.display),
+                    None => hello.display.to_string(),
+                };
+                self.display = Some(format!("{label} {} {}{build}", hello.model, hello.firmware));
+                self.label = Some(label);
                 self.heard = hello.relay_rssi_dbm;
                 self.battery_mv = hello.battery_mv;
                 self.power = hello.power;
@@ -212,11 +226,7 @@ impl Visit {
                 let tenths = (u64::from(firmware.sent) * 10 / u64::from(firmware.total.max(1))) as u32;
                 if tenths > firmware.reported {
                     firmware.reported = tenths;
-                    let who = self
-                        .display
-                        .as_deref()
-                        .and_then(|d| d.split(' ').next())
-                        .unwrap_or("display");
+                    let who = self.label.as_deref().unwrap_or("display");
                     println!(
                         "BLE: firmware {} to {who}: {}%, {} of {} kB, {:.1} kB/s",
                         firmware.version,
@@ -424,14 +434,14 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
         let peer = address(desc.id_address());
         let rssi = desc.get_rssi().ok();
         let request = args.recv_data().to_vec();
-        let (response, outcome, held) = d.with(|r| {
+        let (response, outcome, held, name) = d.with(|r| {
             let (response, outcome) = r.ble_exchange(peer, secure(desc), rssi, &request, seconds(), utc_ms());
-            (response, outcome, r.display_firmware_held())
+            (response, outcome, r.display_firmware_held(), r.display_name(peer))
         });
         with_links(|l| {
             if let Some(visit) = l.visits.get_mut(&handle) {
                 visit.rssi = rssi.or(visit.rssi);
-                visit.note(&request, &response, || held);
+                visit.note(&request, &response, name, || held);
                 if outcome == LinkOutcome::FirmwareWaits {
                     visit.events.push("firmware waits for another display".into());
                 }

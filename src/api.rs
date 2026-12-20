@@ -260,7 +260,16 @@ impl<S: Store> Relay<S> {
                     next.sources.clear();
                 }
                 next.settings = updated;
+                // A local repair stands until the despot adopts or replaces it with a new settings revision.
+                let repair = self.managed() && restart;
+                if let Some(m) = next.managed.as_mut().filter(|_| repair) {
+                    m.wifi = hopaganda_proto::managed::WifiSource::Override;
+                    m.wifi_previous = None;
+                }
                 self.commit(next)?;
+                if repair {
+                    self.intake.report_pending = true;
+                }
                 if package_url {
                     self.display_firmware_url_changed();
                 }
