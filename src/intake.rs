@@ -47,7 +47,7 @@ impl<S: Store> Relay<S> {
         }
         let prefix = format!("{root}/relay/{}/", self.id);
         let suffix = topic.strip_prefix(&prefix).ok_or(Error::Target)?;
-        if !["set", "config", "displays"].contains(&suffix) {
+        if !["set", "config", "displays", "command"].contains(&suffix) {
             return Err(Error::Target);
         }
         if payload.is_empty() {
@@ -58,6 +58,7 @@ impl<S: Store> Relay<S> {
         }
         match suffix {
             "set" => self.central_content(payload, uptime),
+            "command" => self.central_command(payload, uptime, utc),
             "displays" => {
                 let changed = self.central_displays(payload, uptime);
                 self.intake_changed(utc);

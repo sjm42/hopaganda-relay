@@ -5,7 +5,7 @@ use esp_idf_svc::{
     mqtt::client::{EspMqttClient, LwtConfiguration, MqttClientConfiguration, MqttProtocolVersion, QoS},
 };
 use std::ffi::{CString, c_void};
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 
 /// What a session connects with: the standalone broker settings, or a managed relay's credentials.
 struct Plan {
@@ -115,6 +115,11 @@ struct Connection {
     /// The broker answered CONNACK with a refusal: bad credentials, or (Politburo down) every login refused.
     refused: AtomicBool,
     subscriptions: AtomicU32,
+    /// The optional subscription awaits its SUBACK. It is sent after every required one is acknowledged, so the next
+    /// SUBACK is its own, and a refusal does not end the session.
+    optional: AtomicBool,
+    /// The broker refused the optional subscription.
+    optional_refused: AtomicBool,
 }
 
 /// A complete received publication, handed from the ESP-MQTT task to the broker thread.
@@ -174,7 +179,11 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
         return;
     };
     if id == sys::esp_mqtt_event_id_t_MQTT_EVENT_SUBSCRIBED {
-        if event.data_len > 0 && !event.data.is_null() && unsafe { *event.data.cast::<u8>() } == 0x80 {
+        let refused = event.data_len > 0 && !event.data.is_null() && unsafe { *event.data.cast::<u8>() } == 0x80;
+        if rx.state.optional.swap(false, AcqRel) {
+            rx.state.optional_refused.store(refused, Release);
+            rx.state.subscriptions.fetch_add(1, Release);
+        } else if refused {
             rx.state.failed.store(true, Release);
         } else {
             rx.state.subscriptions.fetch_add(1, Release);
@@ -296,6 +305,16 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
         sys::esp!(unsafe { sys::esp_mqtt_client_register_event(client.handle(), event, Some(packet), context) })?;
     }
     let begin = seconds();
+    // Commands are optional: a broker whose Politburo predates them refuses the subscription, and the relay then
+    // works on without pairing from Politburo.
+    let (suffixes, optional): (&[&str], Option<&str>) = if b.managed {
+        let [required @ .., command] = &crate::managed::MANAGED_SUFFIXES;
+        (required, Some(command))
+    } else {
+        (&["set", "set/json", "set/text"], None)
+    };
+    let wanted = suffixes.len() + usize::from(optional.is_some());
+    let mut optional_sent = false;
     let mut subscribed = false;
     let mut force = true;
     let mut restarting = false;
@@ -326,17 +345,27 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
         }
         let now = seconds();
         if state.connected.load(Acquire) && !subscribed {
-            let suffixes = if b.managed {
-                ["set", "config", "displays"]
-            } else {
-                ["set", "set/json", "set/text"]
-            };
             for suffix in suffixes {
                 client.subscribe(&format!("{prefix}/{suffix}"), QoS::AtLeastOnce)?;
             }
             subscribed = true;
         }
-        if state.subscriptions.load(Acquire) >= 3 {
+        if let Some(suffix) = optional
+            && !optional_sent
+            && state.subscriptions.load(Acquire) as usize >= suffixes.len()
+        {
+            state.optional.store(true, Release);
+            client.subscribe(&format!("{prefix}/{suffix}"), QoS::AtLeastOnce)?;
+            optional_sent = true;
+        }
+        if state.subscriptions.load(Acquire) as usize >= wanted {
+            if !d.status.online.load(Relaxed) {
+                let granted = optional.is_some() && !state.optional_refused.load(Acquire);
+                if optional.is_some() && !granted {
+                    println!("MQTT: the broker refused relay commands; pairing from Politburo needs Politburo 1.4.0");
+                }
+                d.with(|r| r.remote_pairing = granted);
+            }
             if !d.status.online.load(Relaxed) {
                 client.enqueue(&availability, QoS::AtLeastOnce, true, b"online")?;
                 d.status.online.store(true, Relaxed);
@@ -382,6 +411,10 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                         true,
                         &status,
                     )?;
+                }
+                // Pairing progress for Politburo: live, never retained.
+                for report in d.with(|r| r.take_command_reports(utc_ms())) {
+                    client.enqueue(&format!("{prefix}/command/reported"), QoS::AtLeastOnce, false, &report)?;
                 }
                 force = false;
                 if restarting {

@@ -16,6 +16,8 @@ pub use hopaganda_proto::managed::Mode;
 
 /// How often a pending enrollment asks whether the despot has decided.
 pub const POLL_S: u64 = 5;
+/// The topics under `relay/R/` a managed relay subscribes to.
+pub const MANAGED_SUFFIXES: [&str; 4] = ["set", "config", "displays", "command"];
 /// Retry delays after a failed request: exponential from 5 s to 5 min, with full jitter applied by the caller.
 pub(crate) const RETRY_MIN_S: u64 = 5;
 pub(crate) const RETRY_MAX_S: u64 = 300;
@@ -624,9 +626,10 @@ impl<S: Store> Relay<S> {
         u64::from(central.unwrap_or(60))
     }
 
-    /// The topics a managed relay subscribes to under `root`: central content, settings and the display list.
-    pub fn managed_topics(&self, root: &str) -> [String; 3] {
-        ["set", "config", "displays"].map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))
+    /// The topics a managed relay subscribes to under `root`: central content, settings, the display list and
+    /// one-time commands.
+    pub fn managed_topics(&self, root: &str) -> [String; 4] {
+        MANAGED_SUFFIXES.map(|suffix| format!("{root}/relay/{}/{suffix}", self.id))
     }
 
     /// `relay/R/status` for a managed relay with a broker session. `address` is the station IPv4 address on Wi-Fi.
@@ -657,6 +660,11 @@ impl<S: Store> Relay<S> {
             heap_free: Some(memory[0]),
             heap_min: Some(memory[1]),
             psram_free: Some(memory[2]),
+            features: if self.remote_pairing {
+                vec![managed::FEATURE_REMOTE_PAIRING.into()]
+            } else {
+                Vec::new()
+            },
         })
         .map_err(|_| Error::Malformed)
     }

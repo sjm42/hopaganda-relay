@@ -237,6 +237,17 @@ display again when that changes and every pending one after reconnecting to the 
 display list; a rejection marks the pairing for removal at the display's next check-in, as the Displays page's Remove
 does. Failures back off as backup uploads do.
 
+**Pairing from Politburo.** A managed relay also subscribes to `relay/R/command`. A `pair` command carries the code
+a display shows and opens the same window as the Displays page's code field. The relay refuses it while another
+window is open, without a set clock, after the command's expiry, when it holds the maximum number of displays or
+while its display records are locked, and ignores a repeated request. `cancel_pair` closes the window its own
+request opened; a code typed locally replaces Politburo's window and reports it cancelled. Progress goes to
+`relay/R/command/reported`, not retained. The display's pending submission names the request, so Politburo approves
+it at once. The link is kept in RAM only. The relay subscribes to commands after its other topics; a broker that
+refuses them, as one serving an older Politburo does, leaves the session running without pairing from Politburo.
+The status lists `remote-pairing` under `features` only while the subscription is granted.
+[Command contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md#commands)
+
 Separate read-only monitoring, content input, administration and backup privileges. Require administrative authorization for sensitive operations. A content token never suffices for backup, restore, OTA or self-test. Displayable data can be logged. The diagnostic export excludes keys, infrastructure passwords, credentials and any event containing those fields. See [full export and restore policy](https://github.com/sjm42/hopaganda-proto/blob/master/docs/security.md).
 
 ## Diagnostics
@@ -283,7 +294,8 @@ values** when saving the defaults, sets `reset_pending` until the display's next
 The relay is the BLE peripheral of the [link contract](https://github.com/sjm42/hopaganda-proto/blob/master/docs/link.md).
 It advertises continuously as `hg-relay-` plus the last six ID digits and accepts at most four links at once.
 
-- **Enroll.** Press green on an unpaired display and wait for its code. In **Displays**, type the code. The relay sets the
+- **Enroll.** Press green on an unpaired display and wait for its code. In **Displays**, type the code, or on a
+  managed relay type it in Politburo. The relay sets the
   enrollment flag for five minutes and accepts one display. The OLED shows the code meanwhile. Three failed pairings
   close the window. The window also closes after the first display introduces itself.
 - **Gatekeeping.** Outside a window the relay disconnects any peer it does not know, so pairing cannot start. The

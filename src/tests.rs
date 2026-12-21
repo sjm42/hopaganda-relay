@@ -951,6 +951,141 @@ mod display_link {
     }
 
     #[test]
+    fn politburo_opens_pairing_windows_and_the_display_names_its_request() {
+        use hopaganda_proto::managed::{self as central, CommandRefusal, CommandReport, CommandState};
+        let mut r = admin();
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+        super::enrollment::enroll(&mut r);
+        // The status offers pairing from Politburo once the broker has granted the command subscription.
+        let features = |r: &Relay<Memory>| {
+            let status = r.managed_status(70, None, None, None, [0; 3]).unwrap();
+            central::decode::<central::RelayStatus>(&status).unwrap().features
+        };
+        assert!(features(&r).is_empty());
+        r.remote_pairing = true;
+        assert_eq!(features(&r), [central::FEATURE_REMOTE_PAIRING]);
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/{ID}/command");
+        let now: u64 = 1_797_724_900;
+        let command = |request: u64, op: &str| {
+            format!(
+                r#"{{"v":1,"relay":"{ID}","request":{request},"issued_ms":{},"expires_ms":{},"op":{op}}}"#,
+                now * 1000,
+                now * 1000 + 60_000
+            )
+            .into_bytes()
+        };
+        let pair = |request| command(request, r#"{"pair":{"code":"012345"}}"#);
+        let cancel = |request| command(request, r#""cancel_pair""#);
+        let reports = |r: &mut Relay<Memory>| -> Vec<(u64, CommandState, Option<CommandRefusal>, u8)> {
+            r.take_command_reports(Some(now * 1000))
+                .iter()
+                .map(|bytes| {
+                    let report: CommandReport = central::decode(bytes).unwrap();
+                    assert_eq!((report.relay, report.observed_ms), (ID, Some(now * 1000)));
+                    (report.request, report.state, report.reason, report.failures)
+                })
+                .collect()
+        };
+
+        // Without a clock the relay cannot check expiry; a late command is refused too.
+        r.managed_input(&root, &topic, &pair(7), 60, None).unwrap();
+        r.managed_input(&root, &topic, &pair(8), 60, Some(now + 61)).unwrap();
+        assert_eq!(
+            reports(&mut r),
+            [
+                (7, CommandState::Refused, Some(CommandRefusal::NoClock), 0),
+                (8, CommandState::Refused, Some(CommandRefusal::Expired), 0)
+            ]
+        );
+        assert_eq!(r.enrolling(60), None);
+        // Another relay's command is an error and changes nothing.
+        let other = String::from_utf8(pair(20))
+            .unwrap()
+            .replace(&ID.to_string(), "0a1b2c3d4e5f");
+        assert!(r.managed_input(&root, &topic, other.as_bytes(), 60, Some(now)).is_err());
+
+        // The window opens with the code; a QoS 1 repeat is ignored and a second request finds it busy.
+        r.managed_input(&root, &topic, &pair(9), 60, Some(now)).unwrap();
+        assert_eq!(r.enrolling(61), Some(12345));
+        r.managed_input(&root, &topic, &pair(9), 61, Some(now)).unwrap();
+        r.managed_input(&root, &topic, &pair(10), 61, Some(now)).unwrap();
+        assert_eq!(
+            reports(&mut r),
+            [
+                (9, CommandState::Opened, None, 0),
+                (10, CommandState::Refused, Some(CommandRefusal::Busy), 0)
+            ]
+        );
+
+        // A failed pairing is reported, then the display enrolls and its submission names the request.
+        r.ble_paired(OTHER, false, 62);
+        assert_eq!(reports(&mut r), [(9, CommandState::Failed, None, 1)]);
+        assert!(r.ble_peer_allowed(PEER, 63));
+        r.ble_paired(PEER, true, 63);
+        let (response, _) = exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 64);
+        assert!(matches!(
+            response,
+            LinkResponse::Welcome {
+                status: Status::Enrolled,
+                ..
+            }
+        ));
+        let enrolled = r.take_command_reports(None);
+        let report: CommandReport = central::decode(&enrolled[0]).unwrap();
+        assert_eq!(
+            (
+                report.request,
+                report.state,
+                report.failures,
+                report.display,
+                report.observed_ms
+            ),
+            (9, CommandState::Enrolled, 1, Some(DISPLAY), None)
+        );
+        let job = r.pairing_due(65).unwrap();
+        assert_eq!((job.request.display, job.request.request), (DISPLAY, Some(9)));
+        assert!(String::from_utf8(job.body.clone()).unwrap().contains(r#""request":9"#));
+
+        // Cancel closes only the window its own request opened.
+        r.managed_input(&root, &topic, &pair(11), 70, Some(now)).unwrap();
+        r.managed_input(&root, &topic, &cancel(10), 71, Some(now)).unwrap();
+        assert_eq!(r.enrolling(71), Some(12345));
+        r.managed_input(&root, &topic, &cancel(11), 71, Some(now)).unwrap();
+        assert_eq!(r.enrolling(72), None);
+        assert_eq!(
+            reports(&mut r),
+            [
+                (11, CommandState::Opened, None, 0),
+                (11, CommandState::Cancelled, None, 0)
+            ]
+        );
+
+        // An unused window expires, and a code typed on the relay replaces Politburo's window.
+        r.managed_input(&root, &topic, &pair(12), 100, Some(now)).unwrap();
+        assert_eq!(r.enrolling(100 + ENROLL_WINDOW_S), None);
+        // The local page's calls run at uptime 42.
+        r.managed_input(&root, &topic, &pair(13), 40, Some(now)).unwrap();
+        let local = call(&mut r, "POST", "displays/enroll", br#"{"code":"654321"}"#, ADMIN, false);
+        assert_eq!(local.status, 202);
+        assert_eq!(r.enrolling(43), Some(654321));
+        assert_eq!(
+            reports(&mut r),
+            [
+                (12, CommandState::Opened, None, 0),
+                (12, CommandState::Expired, None, 0),
+                (13, CommandState::Opened, None, 0),
+                (13, CommandState::Cancelled, None, 0)
+            ]
+        );
+        // A local window is not Politburo's to cancel, and reports nothing.
+        r.managed_input(&root, &topic, &cancel(13), 44, Some(now)).unwrap();
+        assert_eq!(r.enrolling(44), Some(654321));
+        assert!(reports(&mut r).is_empty());
+    }
+
+    #[test]
     fn managed_relays_serve_central_content_to_approved_displays_only() {
         use hopaganda_proto::managed::{Refusal, Refused};
         let mut r = admin();
@@ -2639,7 +2774,7 @@ mod enrollment {
         let root = r.managed_broker().unwrap().root.clone();
         assert_eq!(
             r.managed_topics(&root),
-            ["set", "config", "displays"].map(|s| format!("hopaganda/v1/relay/001122334455/{s}"))
+            ["set", "config", "displays", "command"].map(|s| format!("hopaganda/v1/relay/001122334455/{s}"))
         );
         assert!(
             r.managed_input(&root, "hopaganda/v1/relay/001122334455/config", b"", 52, None)

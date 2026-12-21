@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0 (2026-12-21)
+
+- Pair displays from Politburo. A managed relay subscribes to `relay/R/command` and opens its ordinary pairing window
+  for a `pair` command with the display's code: five minutes, one display, closed after three failed pairings, code
+  on the OLED. It refuses a command while another window is open, without a set clock, after the command's expiry,
+  when full or when its display records are locked, and ignores a repeat. `cancel_pair` closes only the window its
+  own request opened; a code typed locally replaces Politburo's window.
+- Report each window's progress on `relay/R/command/reported`, never retained: opened, failed with the count so far,
+  enrolled with the display, closed, expired, cancelled or refused with the reason. The pending pairing submission
+  names the request, and Politburo approves the display at once. The link lives in RAM: a display submitted after
+  a restart waits under Pending in Politburo.
+- The relay subscribes to commands after its required topics, and a refusal does not end the MQTT session. The
+  managed status lists `features: ["remote-pairing"]` only once the broker has granted the subscription. With a
+  Politburo older than 1.4.0 the broker refuses it, the relay prints why and works on without pairing from
+  Politburo, and its status and submissions carry no new fields.
+
 ## 1.4.0 (2026-12-21)
 
 - Report the relay's Wi-Fi IPv4 address in the managed status, so Politburo can link to this web interface. Update

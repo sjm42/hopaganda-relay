@@ -195,6 +195,9 @@ pub struct Relay<S> {
     /// The default changed; the board flashes the LED once and clears this.
     pub content_changed: bool,
     pub report_pending: bool,
+    /// The broker granted the `relay/R/command` subscription in this session, so the status offers pairing from
+    /// Politburo.
+    pub remote_pairing: bool,
     /// An enrollment with Politburo in progress or just ended. In RAM only.
     attempt: Option<managed::Attempt>,
     /// Refusals and pending reports of the managed intake. In RAM only.
@@ -231,6 +234,7 @@ impl<S: Store> Relay<S> {
             tokens: Vec::new(),
             content_changed: false,
             report_pending: false,
+            remote_pairing: false,
             attempt: None,
             intake: intake::Intake::default(),
             uploads: upload::Uploads::default(),

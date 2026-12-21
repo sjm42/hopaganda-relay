@@ -8,6 +8,7 @@ use hopaganda_proto::{
         self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, Reject, Request as LinkRequest,
         Response as LinkResponse, SettingsOffer, SettingsState,
     },
+    managed as central,
     settings::{self as display_settings, Field as SettingsField},
 };
 use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Warning};
@@ -19,6 +20,10 @@ pub const MAX_DISPLAYS: usize = 64;
 pub const ENROLL_WINDOW_S: u64 = 300;
 /// Failed pairings before an enrollment window closes, so a code cannot be guessed by retrying.
 const MAX_PAIRING_FAILURES: u8 = 3;
+/// Recent Politburo commands, so a QoS 1 duplicate is not acted on twice.
+const SEEN_COMMANDS: usize = 16;
+/// Command reports waiting for the broker; older ones are dropped first.
+const MAX_COMMAND_REPORTS: usize = 16;
 const DISPLAYS_SCHEMA: u16 = 1;
 
 /// A BLE identity address.
@@ -268,6 +273,8 @@ struct Enrollment {
     /// The address that completed pairing in this window and may now introduce itself.
     paired: Option<Address>,
     failures: u8,
+    /// The Politburo command that opened this window, if it did not come from the local page.
+    request: Option<u64>,
 }
 
 #[derive(Default)]
@@ -275,6 +282,13 @@ pub(crate) struct Displays {
     list: Vec<Association>,
     seen: BTreeMap<String, Seen>,
     enrollment: Option<Enrollment>,
+    /// Displays that enrolled in a window opened by Politburo, with its request, until Politburo approves them. RAM
+    /// only: after a restart such a display waits under Pending like one paired locally.
+    requests: BTreeMap<String, u64>,
+    /// Politburo commands already handled: request and whether it was a cancel.
+    seen_commands: std::collections::VecDeque<(u64, bool)>,
+    /// `relay/R/command/reported` payloads waiting for the broker.
+    command_reports: Vec<central::CommandReport>,
     /// Bonds the BLE layer should delete once the peer has disconnected, or at once if it is not connected.
     forget: Vec<Address>,
     /// The stored record could not be read. Keep it untouched and refuse changes.
@@ -438,10 +452,121 @@ impl<S: Store> Relay<S> {
     /// The passkey of an open enrollment window. Closes an expired window.
     pub fn enrolling(&mut self, uptime: u64) -> Option<u32> {
         if self.displays.enrollment.as_ref().is_some_and(|e| uptime >= e.until) {
-            self.displays.enrollment = None;
+            if let Some(request) = self.displays.enrollment.take().and_then(|e| e.request) {
+                self.command_report(request, central::CommandState::Expired, None, 0, None);
+            }
             self.event(uptime, "Enrollment window closed");
         }
         self.displays.enrollment.as_ref().map(|e| e.passkey)
+    }
+
+    /// Close the window, telling Politburo when its command opened it.
+    fn cancel_enrollment(&mut self, uptime: u64) {
+        if let Some(enrollment) = self.displays.enrollment.take() {
+            if let Some(request) = enrollment.request {
+                self.command_report(
+                    request,
+                    central::CommandState::Cancelled,
+                    None,
+                    enrollment.failures,
+                    None,
+                );
+            }
+            self.event(uptime, "Enrollment window cancelled");
+        }
+    }
+
+    /// `relay/R/command` from Politburo. A duplicate is ignored; anything not acted on is reported as refused.
+    pub(crate) fn central_command(&mut self, payload: &[u8], uptime: u64, utc: Option<u64>) -> Result<()> {
+        use central::{Command, CommandRefusal, CommandState};
+        let command: central::RelayCommand = central::decode(payload).map_err(|_| Error::Malformed)?;
+        if command.relay != self.id {
+            return Err(Error::Target);
+        }
+        let request = command.request;
+        let key = (request, command.op == Command::CancelPair);
+        if self.displays.seen_commands.contains(&key) {
+            return Ok(());
+        }
+        if self.displays.seen_commands.len() >= SEEN_COMMANDS {
+            self.displays.seen_commands.pop_front();
+        }
+        self.displays.seen_commands.push_back(key);
+        let refuse = |r: &mut Self, reason| {
+            r.event(uptime, "Politburo pairing command refused");
+            r.command_report(request, CommandState::Refused, Some(reason), 0, None);
+            Ok(())
+        };
+        let Some(now_ms) = utc.map(|s| s.saturating_mul(1000)) else {
+            return refuse(self, CommandRefusal::NoClock);
+        };
+        if now_ms > command.expires_ms {
+            return refuse(self, CommandRefusal::Expired);
+        }
+        match command.op {
+            Command::Pair { code } => {
+                if self.enrolling(uptime).is_some() {
+                    return refuse(self, CommandRefusal::Busy);
+                }
+                match self.open_enrollment(code.as_str(), uptime) {
+                    Ok(_) => {
+                        if let Some(enrollment) = self.displays.enrollment.as_mut() {
+                            enrollment.request = Some(request);
+                        }
+                        self.command_report(request, CommandState::Opened, None, 0, None);
+                        Ok(())
+                    }
+                    Err(Error::Busy) => refuse(self, CommandRefusal::Full),
+                    Err(Error::Storage) => refuse(self, CommandRefusal::Locked),
+                    Err(error) => Err(error),
+                }
+            }
+            Command::CancelPair => {
+                if self
+                    .displays
+                    .enrollment
+                    .as_ref()
+                    .is_some_and(|e| e.request == Some(request))
+                {
+                    self.cancel_enrollment(uptime);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn command_report(
+        &mut self,
+        request: u64,
+        state: central::CommandState,
+        reason: Option<central::CommandRefusal>,
+        failures: u8,
+        display: Option<DeviceId>,
+    ) {
+        if self.displays.command_reports.len() >= MAX_COMMAND_REPORTS {
+            self.displays.command_reports.remove(0);
+        }
+        self.displays.command_reports.push(central::CommandReport {
+            v: central::VERSION,
+            relay: self.id,
+            request,
+            observed_ms: None,
+            state,
+            reason,
+            failures,
+            display,
+        });
+    }
+
+    /// `relay/R/command/reported` payloads to publish, stamped with the current time if the relay knows it.
+    pub fn take_command_reports(&mut self, utc_ms: Option<u64>) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.displays.command_reports)
+            .into_iter()
+            .filter_map(|mut report| {
+                report.observed_ms = utc_ms;
+                central::encode(&report).ok()
+            })
+            .collect()
     }
 
     fn open_enrollment(&mut self, code: &str, uptime: u64) -> Result<u64> {
@@ -455,11 +580,16 @@ impl<S: Store> Relay<S> {
             return Err(Error::Busy);
         }
         let passkey = code.parse().map_err(|_| Error::Settings)?;
+        // A code typed locally replaces a window Politburo opened.
+        if self.enrolling(uptime).is_some() {
+            self.cancel_enrollment(uptime);
+        }
         self.displays.enrollment = Some(Enrollment {
             passkey,
             until: uptime + ENROLL_WINDOW_S,
             paired: None,
             failures: 0,
+            request: None,
         });
         self.event(uptime, "Enrollment window opened");
         Ok(ENROLL_WINDOW_S)
@@ -489,8 +619,17 @@ impl<S: Store> Relay<S> {
         } else {
             enrollment.failures += 1;
             let closed = enrollment.failures >= MAX_PAIRING_FAILURES;
+            let (request, failures) = (enrollment.request, enrollment.failures);
             if closed {
                 self.displays.enrollment = None;
+            }
+            if let Some(request) = request {
+                let state = if closed {
+                    central::CommandState::Closed
+                } else {
+                    central::CommandState::Failed
+                };
+                self.command_report(request, state, None, failures, None);
             }
             self.event(
                 uptime,
@@ -1071,7 +1210,17 @@ impl<S: Store> Relay<S> {
                 return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
             }
             self.displays.forget.extend(replaced);
-            self.displays.enrollment = None;
+            if let Some(enrollment) = self.displays.enrollment.take()
+                && let Some(request) = enrollment.request
+            {
+                let display = hello.display;
+                self.displays
+                    .requests
+                    .retain(|id, _| self.displays.list.iter().any(|d| &d.id == id));
+                self.displays.requests.insert(id.clone(), request);
+                let state = central::CommandState::Enrolled;
+                self.command_report(request, state, None, enrollment.failures, Some(display));
+            }
             self.saw(&hello, rssi_dbm, uptime, utc);
             self.event(uptime, "Display enrolled");
             return (welcome(link::Status::Enrolled, offer), LinkOutcome::Continue);
@@ -1202,6 +1351,7 @@ impl<S: Store> Relay<S> {
                     firmware: d.firmware.clone(),
                     build: None,
                     name: d.name.clone(),
+                    request: self.displays.requests.get(&d.id).copied(),
                 })
             })
             .collect()
@@ -1493,9 +1643,7 @@ impl<S: Store> Relay<S> {
                 Ok((202, json!({"ok":true})))
             }
             ("DELETE", "enroll") => {
-                if self.displays.enrollment.take().is_some() {
-                    self.event(uptime, "Enrollment window cancelled");
-                }
+                self.cancel_enrollment(uptime);
                 Ok((200, json!({"ok":true})))
             }
             ("POST", "reset-settings") => {
