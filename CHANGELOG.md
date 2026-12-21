@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 (2026-12-21)
 
 - The time zone field lists all 488 tz database zones by name, from the shared protocol table served as
   `/zones.js` (about 5 KB compressed), instead of 24 cities. Picking or typing a name such as `Europe/Helsinki`

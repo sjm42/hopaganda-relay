@@ -17,7 +17,8 @@ Use a trusted development network. Administration and development OTA use HTTP.
 | 1.2.0 | Standalone display defaults and names, full backup with bonds, and replacement restore. See the [changelog](CHANGELOG.md). |
 | 1.3.0 | Managed mode: HTTPS enrollment and automatic relay backups, central content and settings over MQTT, and per-sign delivery status. [Implementation plan](https://github.com/sjm42/hopaganda-politburo/blob/master/docs/implementation-plan.md) |
 | 1.4.0 | Wi-Fi address and running build reported to Politburo, which links to this web interface |
-| 1.5.0 checkout | Display pairing from Politburo: the despot types the display's code there and the paired display is approved at once |
+| 1.5.0 | Display pairing from Politburo: the despot types the display's code there and the paired display is approved at once |
+| 1.7.0 checkout | Time zones by name: every tz database zone in the time zone field, saved as its POSIX rule |
 | Later | Private LoRa bridge |
 
 ## First demonstration
