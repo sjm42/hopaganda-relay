@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-21)
 
 - Report the relay's Wi-Fi IPv4 address in the managed status, so Politburo can link to this web interface. Update
   Politburo first: older versions refuse a status with the new field.
