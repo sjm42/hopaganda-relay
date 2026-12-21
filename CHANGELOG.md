@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The time zone field lists all 488 tz database zones by name, from the shared protocol table served as
+  `/zones.js` (about 5 KB compressed), instead of 24 cities. Picking or typing a name such as `Europe/Helsinki`
+  saves its POSIX rule; `PUT /api/v1/settings` accepts names too. Under the field the page names the cities that
+  share the saved rule, so a rule no longer stands unexplained. Rules can still be typed directly.
+
 ## 1.6.0 (2026-12-21)
 
 - Dependency updates: `embuild` 0.33.8, which drops `filetime`. `libc` stays at 0.2.191: 0.2.192 has no `flock`

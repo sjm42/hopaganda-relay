@@ -392,6 +392,12 @@ impl Settings {
             merge(&mut merged, mqtt.take())?;
             *mqtt = merged;
         }
+        // A zone named as the page's list names it, such as Europe/Helsinki, is stored as its POSIX rule.
+        if let Some(zone) = update.get_mut("time_zone")
+            && let Some(rule) = zone.as_str().and_then(hopaganda_proto::settings::zone_rule)
+        {
+            *zone = Value::from(rule);
+        }
         merge(&mut base, update)?;
         let mut result: Self = serde_json::from_value(base)?;
         result.validate()?;

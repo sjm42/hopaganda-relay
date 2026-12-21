@@ -48,6 +48,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/form.js.gz")),
     ),
     (
+        "/zones.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!(concat!(env!("OUT_DIR"), "/zones.js.gz")),
+    ),
+    (
         "/logo.png",
         "image/png",
         include_bytes!(concat!(env!("OUT_DIR"), "/logo.png.gz")),

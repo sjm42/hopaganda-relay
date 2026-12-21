@@ -328,19 +328,14 @@ mod tests {
 
     #[test]
     fn every_zone_offered_on_the_web_page_parses() {
-        let page = include_str!("../web/index.html");
-        let list = &page[page.find(r#"<datalist id="zones">"#).unwrap()..];
-        let list = &list[..list.find("</datalist>").unwrap()];
-        let zones: Vec<&str> = list
-            .split(r#"value=""#)
-            .skip(1)
-            .filter_map(|s| s.split('"').next())
-            .collect();
-        assert!(zones.len() > 20);
-        for zone in zones {
-            let zone = zone.replace("&lt;", "<").replace("&gt;", ">");
-            assert!(Zone::parse(&zone).is_some(), "{zone}");
+        // The page's list is the shared table, served as zones.js.
+        assert!(hopaganda_proto::settings::ZONES.len() > 400);
+        for (name, rule) in hopaganda_proto::settings::ZONES {
+            assert!(Zone::parse(rule).is_some(), "{name}: {rule}");
         }
+        let helsinki = Zone::parse("EET-2EEST,M3.5.0/3,M10.5.0/4");
+        let named = hopaganda_proto::settings::zone_rule("Europe/Helsinki").and_then(Zone::parse);
+        assert_eq!(named, helsinki);
     }
 
     #[test]

@@ -43,6 +43,7 @@ tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] 
 [build-dependencies]
 embuild = "0.33"
 flate2 = "1.1"
+hopaganda-proto = { path = "../hopaganda-proto" }
 
 [package.metadata.esp-idf-sys]
 extra_components = [

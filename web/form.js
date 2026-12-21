@@ -145,6 +145,8 @@ async function loadConfig() {
   el("config").reset();
   fillFields(config);
   fillFields(config.mqtt);
+  // zones.js names the zones; filling the field here does not fire its input event.
+  if (typeof describeZone === "function") describeZone(el("time_zone"));
   config.profiles.forEach((value, index) => fillFields(value, String(index)));
   const display = config.display ?? {};
   for (const key of displayFields) {

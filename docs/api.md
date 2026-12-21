@@ -83,7 +83,9 @@ Only explicit `allow_plaintext: true` permits `mqtt://`. The broker worker resta
 Wi-Fi profile, hostname and time changes restart the device.
 An empty `ntp` uses the built-in public SNTP default once the relay has a station address.
 Set `ntp` to a local server for offline installations. A manually configured server takes precedence.
-`time_zone` is a POSIX TZ rule, up to 64 characters; a malformed one is refused. Displays that announce local time
+`time_zone` is a POSIX TZ rule, up to 64 characters; a malformed one is refused. A zone name from the shared tz
+database table, such as `Europe/Helsinki`, `europe/helsinki` or `Tallinn`, is saved as its rule, and `GET` returns
+the rule. The web page lists the 488 names from `/zones.js` and names the cities that share the saved rule. Displays that announce local time
 receive its current UTC offset at each check-in, for their status line and daily refresh. Empty means UTC. A change
 takes effect at the next check-in, without a restart.
 

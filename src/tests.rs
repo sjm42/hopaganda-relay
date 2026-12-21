@@ -710,9 +710,14 @@ mod display_link {
             exchange(&mut r, PEER, &hello(DISPLAY, "1.0.0"), 52).0,
             welcome(Status::Known)
         );
-        // A malformed zone is refused and the saved one kept.
-        assert_eq!(config(&mut r, json!({"time_zone":"Europe/Helsinki"})).status, 422);
+        // A malformed or unknown zone is refused and the saved one kept.
+        for bad in ["Europe/Nowhere", "EET", "EET-2EEST,M13.5.0,M10.5.0"] {
+            assert_eq!(config(&mut r, json!({ "time_zone": bad })).status, 422, "{bad}");
+        }
         assert_eq!(local(&mut r, 53), Some(330));
+        // A zone from the page's list is saved as its rule.
+        assert_eq!(config(&mut r, json!({"time_zone":" europe/helsinki "})).status, 200);
+        assert_eq!(r.state.settings.time_zone, "EET-2EEST,M3.5.0/3,M10.5.0/4");
     }
 
     /// A greeting from a display that takes relay settings, holding `held` with `local` fields of its own.

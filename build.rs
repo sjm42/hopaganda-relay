@@ -32,6 +32,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gzip.write_all(&fs::read(source)?)?;
         gzip.finish()?;
     }
+    // The time zone list comes from the shared protocol crate, as Politburo's does.
+    let mut gzip = GzEncoder::new(fs::File::create(out.join("zones.js.gz"))?, Compression::best());
+    gzip.write_all(hopaganda_proto::settings::zones_script().as_bytes())?;
+    gzip.finish()?;
     // Cargo sets PROFILE to "release" for all profiles derived from release.
     if out.ancestors().any(|p| p.ends_with("rollback")) {
         println!("cargo:rustc-cfg=rollback_probe");
