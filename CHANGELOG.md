@@ -5,7 +5,7 @@
 - Report the relay's Wi-Fi IPv4 address in the managed status, so Politburo can link to this web interface. Update
   Politburo first: older versions refuse a status with the new field.
 - Report the running build, the first four bytes of the image's ELF SHA-256 in hex, in the enrollment request and
-  the managed status, and print it in the boot line.
+  the managed status, and print it in the boot line. `./make_ota_image` prints the image's version and build.
 
 ## 1.3.0 (2026-12-21)
 

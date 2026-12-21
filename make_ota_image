@@ -13,3 +13,8 @@ espflash save-image --chip esp32s3 --flash-size 16mb --flash-mode dio --flash-fr
 # A stable name in the checkout for serving over HTTP. Git ignores *.bin.
 cp "$dir/hopaganda-relay.bin" firmware-relay.bin
 echo "OTA image ($profile): $PWD/firmware-relay.bin"
+# The application descriptor follows the 24-byte image header and an 8-byte segment header: the version at +16,
+# the ELF SHA-256 at +144, whose first four bytes are the build the relay reports and its boot line prints.
+version=$(dd if=firmware-relay.bin bs=1 skip=48 count=32 status=none | tr -d '\0')
+build=$(od -An -tx1 -j176 -N4 firmware-relay.bin | tr -d ' \n')
+echo "Wio-LR2021 relay $version build $build, $(stat -c %s firmware-relay.bin) bytes"
