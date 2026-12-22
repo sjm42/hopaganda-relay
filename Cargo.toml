@@ -1,6 +1,6 @@
 [package]
 name = "hopaganda-relay"
-version = "1.7.0"
+version = "1.7.1"
 authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
 resolver = "3"
@@ -39,6 +39,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "io-util", "sync"] }
+libc = "=0.2.191"
 
 [build-dependencies]
 embuild = "0.33"

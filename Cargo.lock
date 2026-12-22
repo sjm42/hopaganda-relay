@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "hopaganda-relay"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -925,6 +925,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "log",
  "miniz_oxide 0.9.1",
  "serde",
@@ -935,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "hopaganda-render"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "hopaganda-proto",
  "miniz_oxide 0.9.1",

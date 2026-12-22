@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.1 (2026-12-22)
+
+- `libc` is pinned to `=0.2.191` in `Cargo.toml`, so `cargo update` keeps it: 0.2.192 has no `flock` for ESP-IDF
+  and esp-idf-sys does not compile with it.
+
 ## 1.7.0 (2026-12-21)
 
 - The time zone field lists all 488 tz database zones by name, from the shared protocol table served as
