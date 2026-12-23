@@ -11,9 +11,11 @@ mod displays;
 mod image;
 pub use image::ImageFetch;
 mod intake;
+pub mod lora;
 #[cfg(target_os = "espidf")]
 pub use device::run;
 pub mod managed;
+pub mod radio;
 mod settings;
 mod timezone;
 mod upload;
@@ -54,6 +56,10 @@ pub enum Error {
     Unsupported,
     /// Politburo owns this: refused while the relay is managed.
     Managed,
+    /// The LoRa radio is not turned on in this relay's configuration.
+    RadioOff,
+    /// The LoRa pairings this relay has leave no room for this one.
+    Paired,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -91,6 +97,13 @@ pub trait Store {
     /// The digest of the last full backup Politburo acknowledged, kept apart from the record it describes.
     fn uploaded_backup(&self) -> Option<[u8; 32]>;
     fn set_uploaded_backup(&mut self, digest: [u8; 32]) -> Result<()>;
+    /// Whether this relay may use its LoRa radio. Kept apart from the settings: it says that an antenna is attached to
+    /// this very device, so it must not travel in a backup. False when unset or unreadable.
+    fn radio_enabled(&self) -> bool;
+    fn set_radio_enabled(&mut self, enabled: bool) -> Result<()>;
+    /// The pairings with other relays over LoRa, with their keys.
+    fn radio_links(&self) -> Option<Vec<u8>>;
+    fn set_radio_links(&mut self, links: Option<&[u8]>) -> Result<()>;
 }
 
 /// The relay default as stored: `{"set": text}`, `"blank"`, `"remove_override"` or a template such as
@@ -209,6 +222,8 @@ pub struct Relay<S> {
     /// The running image's short build, the first four bytes of its ELF SHA-256 in hex, as the boot log prints it.
     /// Set by the device at start and reported to Politburo.
     pub build: Option<String>,
+    /// Local time's offset from UTC as the LoRa bridge last sent it, for a relay without a time zone of its own.
+    pub bridge_offset_min: i16,
 }
 
 impl<S: Store> Relay<S> {
@@ -233,6 +248,7 @@ impl<S: Store> Relay<S> {
             displays: displays::Displays::default(),
             tokens: Vec::new(),
             content_changed: false,
+            bridge_offset_min: 0,
             report_pending: false,
             remote_pairing: false,
             attempt: None,
@@ -452,6 +468,20 @@ impl<S: Store> Relay<S> {
         }
         self.report_pending = true;
         Ok(decision)
+    }
+}
+
+/// The Wi-Fi transmit power for an access point heard at `rssi` dBm, in quarters of a dBm as ESP-IDF counts, given the
+/// power `now`. At full power a relay heard at -27 dBm, right next to its access point, sent 15 times slower than at
+/// 11 dBm: the access point was overdriven.
+pub fn wifi_power(rssi: i32, now: i8) -> i8 {
+    const FULL: i8 = 80;
+    const NEAR: i8 = 44;
+    match rssi {
+        -39..0 => NEAR,
+        // Between the limits things stay as they are.
+        -49..=-40 if now == NEAR => NEAR,
+        _ => FULL,
     }
 }
 

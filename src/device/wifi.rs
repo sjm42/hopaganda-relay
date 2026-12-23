@@ -68,7 +68,7 @@ pub(super) fn start(modem: Modem<'static>, d: Arc<Device>) -> anyhow::Result<thr
         .spawn(move || profiles(wifi, ap, &d))?)
 }
 
-fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
+fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
     let (profiles, mut host, ntp) = d.with(|r| {
         let s = &r.state.settings;
         (s.profiles.clone(), s.hostname.clone(), s.ntp.clone())
@@ -118,6 +118,7 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                 let start = seconds();
                 let mut joined = false;
                 let mut clock = None;
+                let mut power = 0;
                 while !d.request_ap.load(Relaxed) && (s.connected.load(Relaxed) || seconds() - start < 18) {
                     if wifi.driver().is_sta_connected().unwrap_or(false) {
                         if !joined {
@@ -125,12 +126,20 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Device) {
                             unsafe { sys::esp_netif_create_ip6_linklocal(wifi.sta_netif().handle()) };
                         }
                         if let Ok(ap) = wifi.get_ap_info() {
-                            s.rssi.store(ap.signal_strength.into(), Relaxed);
+                            let rssi = ap.signal_strength.into();
+                            s.rssi.store(rssi, Relaxed);
+                            let wanted = wifi_power(rssi, power);
+                            if wanted != power && unsafe { sys::esp_wifi_set_max_tx_power(wanted) } == sys::ESP_OK {
+                                power = wanted;
+                                println!("Wi-Fi at {rssi} dBm, sending at {} dBm", power / 4);
+                            }
                         }
                         let address = address(wifi.sta_netif());
                         if address.is_some() && !s.connected.load(Relaxed) && clock.is_none() {
                             // Start once DNS and routing are available. The service retries in the background.
-                            match EspSntp::new(&time_config) {
+                            let device = d.clone();
+                            let synced = move |_| device.status.ntp_at.store(seconds().max(1) as u32, Relaxed);
+                            match EspSntp::new_with_callback(&time_config, synced) {
                                 Ok(sntp) => clock = Some(sntp),
                                 Err(error) => eprintln!("Could not start SNTP: {error}"),
                             }

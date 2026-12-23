@@ -1,6 +1,7 @@
 # Relay bring-up and development use
 
-These instructions cover the USB-powered Wio-LR2021 relay and its BLE-connected signs. LoRa is deferred.
+These instructions cover the USB-powered Wio-LR2021 relay and its BLE-connected signs. The LoRa radio stays off
+unless it is turned on in the settings; do that only with a LoRa antenna attached.
 Use an isolated test network, fictional content and disposable credentials. Administration is HTTP and the
 development updater accepts unsigned HTTP images. Keep the USB console private. Guest text and a complete
 backup can both contain secrets.
@@ -131,7 +132,7 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    # Use firmware-relay.bin (now the rollback image) for the OTA trial.
    ```
 
-   The probe deliberately rejects a pending trial after eight seconds. Verify the previous partition and saved
+   The probe deliberately rejects a pending trial after 15 seconds. Verify the previous partition and saved
    content return. The normal image checks storage, local services and task progress before accepting a trial.
    A trial blocks mutations until validation. Neither the checksum nor the image hash authenticates the publisher.
 

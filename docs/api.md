@@ -33,6 +33,32 @@ credentials on an untrusted network.
   captured on first use otherwise. Hostname and validity dates are still checked, so the clock must be set. Each
   request logs the negotiated TLS version and cipher suite, the certificate fingerprint, the handshake time and
   memory. Status shows the latest result under `tls_probe`. One probe runs at a time.
+- **The LoRa radio is off by default.** `PUT /radio` with `{"enabled":true}` turns it on and requires administrative
+  access; a change restarts the relay, and `GET` shows the setting. Turn it on only with a LoRa antenna attached:
+  sending without one can damage the radio. While it is off the radio is held in reset, no radio code runs, status shows
+  `"radio":{"state":"off"}`, and `POST /radio-test` and `PUT /radio-links/…` answer 409. The setting is about this very
+  device, so it is not part of the settings or of a backup, and a factory reset turns it off.
+- `POST /radio-test` is a development check of the LoRa link between two relays and requires the admin token.
+  `{"respond":true,"power_dbm":22}` makes a relay answer the other one's test packets until it restarts or gets
+  `{"respond":false}`. `{"sizes":[32,128,255],"count":10,"power_dbm":22}` on the other relay sends `count` packets (1 to
+  100, default 10) of each size (up to 8 sizes, 15 to 255 bytes) and waits for an answer to each. Power is −10 to
+  22 dBm, default 22. `{"restart":true}` resets the radio and sets it up again. Test packets are neither encrypted nor
+  authenticated and carry no content. Status shows the radio, the noise level, the time on air since the start, the
+  radio's supply voltage before and after sending, and the latest results under `radio`.
+- `PUT /radio-links/<device ID>` pairs this relay with that one over LoRa, or changes their pairing, an experiment that
+  requires the admin token: `{"role":"bridge","key":"<64 hex digits>"}` on the relay whose content is to be copied, and
+  `"role":"remote"` with the same key and the bridge's device ID on the other. **A bridge has up to 8 remote relays, a
+  remote relay one bridge**; anything else answers 409. Use a different key for each remote relay, so that a stolen one
+  gives away its own only. Optional: `power_dbm` (−10 to 22, default 22), `interval_s` (10 to 86400, default 300), how
+  often the bridge checks the remote relay's content, `piece` (16 to 238, default 238), the most content bytes in a
+  packet, and `drop_percent` (0 to 90), which ignores packets to test repeats. `GET /radio-links` lists the pairings
+  without their keys and `DELETE /radio-links/<device ID>` ends one. Pairings survive a restart. They are not part of
+  the settings or of a backup, and a factory reset erases them. The key crosses the local network in plain HTTP.
+  The bridge sends its own default content whenever that changes, to one remote relay after the other, and serves its
+  own displays as usual. Each check also carries the bridge's time and UTC offset: a remote relay goes by that time
+  unless an NTP server answered it in the last three hours, and by that offset if it has no time zone of its own.
+  A remote relay stores the content as its default, over anything set there locally, unless Politburo manages it: then
+  it refuses, and it cannot be paired as a remote relay either. Status shows each link under `radio.links`.
 - Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
   A backup is everything a relay needs to carry on: the settings record (network and MQTT secrets in plain text,
   token hashes, display defaults with their Wi-Fi passwords, private key material, content and input digests),
@@ -103,7 +129,7 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 
 | Method and suffix | Meaning |
 |---|---|
-| GET `/status` | Minimal public snapshot. No content or secrets. |
+| GET `/status` | Minimal public snapshot with the device ID and hostname. No content or secrets. |
 | GET, PUT `/settings` | Sanitized settings, write-only infrastructure credentials. Omitted secrets remain unchanged. `display` holds the display defaults, see below. |
 | GET, PUT, DELETE `/content` | Read, replace or remove relay default. Removal reveals welcome or identification. |
 | POST `/content/blank` | Explicit blank, suppressing fallback |

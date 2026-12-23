@@ -1173,11 +1173,10 @@ impl<S: Store> Relay<S> {
     ) -> (LinkResponse<'static>, LinkOutcome) {
         let relay = self.id;
         // Displays without network time take the relay's clock from the greeting answer, and those that show local
-        // times its UTC offset. Without a time zone the relay is on UTC.
-        let utc_offset_min = utc_ms.filter(|_| hello.features.has(Features::LOCAL_TIME)).map(|ms| {
-            crate::timezone::Zone::parse(&self.state.settings.time_zone)
-                .map_or(0, |zone| zone.offset_min(i64::try_from(ms / 1000).unwrap_or(0)))
-        });
+        // times its UTC offset. Without a time zone the relay takes that of its LoRa bridge, or is on UTC.
+        let utc_offset_min = utc_ms
+            .filter(|_| hello.features.has(Features::LOCAL_TIME))
+            .map(|ms| self.offset_min(ms));
         let welcome = |status, settings| LinkResponse::Welcome {
             relay,
             status,

@@ -11,7 +11,7 @@ use hopaganda_proto::managed::MqttAccess;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// In internal RAM: confirming enrollment writes the relay record to flash from this thread.
+/// In internal RAM: confirming enrollment writes the relay record to flash from this task.
 const STACK: usize = 12288;
 
 pub(super) fn start(d: Arc<Device>) -> bool {
@@ -19,15 +19,12 @@ pub(super) fn start(d: Arc<Device>) -> bool {
         // The running driver picks up the new attempt.
         return true;
     }
-    let spawned = thread::Builder::new()
-        .name("enroll".into())
-        .stack_size(STACK)
-        .spawn(move || {
-            run(&d);
-            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-            println!("Enrollment: driver stopped, stack {unused} of {STACK} unused");
-            RUNNING.store(false, Relaxed);
-        });
+    let spawned = spawn_task(c"enroll", STACK, StackIn::Internal, move || {
+        run(&d);
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+        println!("Enrollment: driver stopped, stack {unused} of {STACK} unused");
+        RUNNING.store(false, Relaxed);
+    });
     if spawned.is_err() {
         RUNNING.store(false, Relaxed);
         return false;

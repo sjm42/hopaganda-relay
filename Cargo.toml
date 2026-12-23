@@ -1,6 +1,6 @@
 [package]
 name = "hopaganda-relay"
-version = "1.7.1"
+version = "1.8.0"
 authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
 resolver = "3"
@@ -14,6 +14,10 @@ serde = { version = "1", features = ["derive"] }
 # raw_value: record digests cover the stored bytes, so records from before a new field still verify.
 serde_json = { version = "1", features = ["raw_value"] }
 # Reads the build identity from the first block of a display firmware package. The renderer already uses it.
+sha2 = "0.11"
+hmac = "0.13"
+aes = "0.9"
+ccm = "0.6"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
@@ -28,11 +32,16 @@ inherits = "release"
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-sys = { version = "0.39", features = ["binstart"] }
-esp-idf-svc = "0.54"
+esp-idf-svc = { version = "0.54", features = ["embassy-time-driver"] }
+# The LoRa radio. Its driver keeps time with embassy-time, whose driver esp-idf-svc provides; the generic queue lets its
+# timers run outside an Embassy executor.
+lr2021 = { version = "0.15", default-features = false }
+embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+embedded-hal = "1"
+embedded-hal-async = "1"
 # Our console logger takes the records esp-idf-svc and esp32-nimble emit.
 log = "0.4"
 esp32-nimble = "0.14"
-sha2 = "0.11"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 http-body-util = "0.1"

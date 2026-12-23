@@ -266,7 +266,7 @@ async fn api(State(d): State<Arc<Device>>, req: HttpRequest) -> HttpResponse {
     response
 }
 
-/// Render unsaved editor content for the page on a PSRAM thread, without blocking this runtime, and keep the result
+/// Render unsaved editor content for the page on a PSRAM task, without blocking this runtime, and keep the result
 /// for `GET /content/preview`.
 async fn preview(d: &Arc<Device>, input: RenderInput) -> HttpResponse {
     if d.previewing.swap(true, Relaxed) {
@@ -277,10 +277,10 @@ async fn preview(d: &Arc<Device>, input: RenderInput) -> HttpResponse {
     }
     let (done, result) = tokio::sync::oneshot::channel();
     let job = render_job(input, 0, "Preview");
-    let result = match spawn_in_psram(move || {
+    let result = match spawn_task(c"render", RENDER_STACK, StackIn::Psram, move || {
         let _ = done.send(job());
     }) {
-        Ok(_) => result.await.unwrap_or_else(|_| Err("The render task failed.".into())),
+        Ok(()) => result.await.unwrap_or_else(|_| Err("The render task failed.".into())),
         Err(e) => Err(e),
     };
     d.previewing.store(false, Relaxed);

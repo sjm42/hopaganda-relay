@@ -20,6 +20,8 @@ struct Memory {
     staged_bonds: Option<Vec<(String, Vec<u8>)>>,
     identity: Option<DeviceId>,
     uploaded: Option<[u8; 32]>,
+    radio_links: Option<Vec<u8>>,
+    radio_enabled: bool,
 }
 
 impl Store for Memory {
@@ -76,6 +78,20 @@ impl Store for Memory {
             return Err(Error::Storage);
         }
         self.uploaded = Some(digest);
+        Ok(())
+    }
+    fn radio_enabled(&self) -> bool {
+        self.radio_enabled
+    }
+    fn set_radio_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.radio_enabled = enabled;
+        Ok(())
+    }
+    fn radio_links(&self) -> Option<Vec<u8>> {
+        self.radio_links.clone()
+    }
+    fn set_radio_links(&mut self, links: Option<&[u8]>) -> Result<()> {
+        self.radio_links = links.map(<[u8]>::to_vec);
         Ok(())
     }
 }
@@ -436,10 +452,17 @@ fn replacement_takes_over_the_original_identity() {
 fn privileges_and_local_control() {
     let mut r = boot(None);
     setup(&mut r);
-    assert_eq!(call(&mut r, "GET", "status", &[], "", false).status, 200);
+    let hostname = |r: &mut Relay<Memory>| {
+        let status = call(r, "GET", "status", &[], "", false);
+        assert_eq!(status.status, 200);
+        serde_json::from_slice::<Value>(&status.body).unwrap()["hostname"].clone()
+    };
+    assert_eq!(hostname(&mut r), "");
+    call(&mut r, "PUT", "settings", br#"{"hostname":"lobby"}"#, ADMIN, false);
+    assert_eq!(hostname(&mut r), "lobby");
     assert_eq!(call(&mut r, "GET", "content", &[], "", false).status, 401);
     assert_eq!(call(&mut r, "PUT", "content", B, EDIT, false).status, 201);
-    for path in ["ota", "self-test", "identify", "tls-probe"] {
+    for path in ["ota", "self-test", "identify", "tls-probe", "radio-test"] {
         assert_eq!(call(&mut r, "POST", path, &[], EDIT, true).status, 403);
     }
     let mut unconfigured = boot(None);
@@ -1137,6 +1160,19 @@ mod display_link {
             (report.revision, report.result),
             (1_797_724_800_000, ReportResult::Accepted)
         );
+        // As a bridge the relay passes it on over LoRa. It cannot be a remote relay: Politburo has its content.
+        call(&mut r, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+        let far = DeviceId([2, 0, 0, 0, 0, 9]);
+        for (role, status) in [("remote", 409), ("bridge", 200)] {
+            let body = json!({"role":role,"key":"5c".repeat(32)}).to_string();
+            let path = format!("radio-links/{far}");
+            assert_eq!(call(&mut r, "PUT", &path, body.as_bytes(), ADMIN, false).status, status);
+        }
+        let mut remote = Relay::open(far, Memory::default(), None).unwrap();
+        remote
+            .accept_radio_content(&r.radio_content(far).unwrap().record, 60)
+            .unwrap();
+        assert_eq!(remote.state.directive, r.state.directive);
         // A retained replay, a stale copy and a conflict leave it alone.
         r.managed_input(&root, &topic("set"), &central(1_797_724_800_000, "Central"), 61, None)
             .unwrap();
@@ -2347,6 +2383,95 @@ fn tls_probe_requests() {
     }
 }
 
+#[test]
+fn radio_test_requests() {
+    use radio::RadioTest;
+    let mut r = boot(None);
+    setup(&mut r);
+    call(&mut r, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+    let body = br#"{"sizes":[32,128],"count":5,"power_dbm":3}"#;
+    assert_eq!(call(&mut r, "POST", "radio-test", body, EDIT, false).status, 403);
+    let queued = call(&mut r, "POST", "radio-test", body, ADMIN, false);
+    assert_eq!(queued.status, 202);
+    assert_eq!(
+        queued.action,
+        Action::RadioTest(RadioTest::Send {
+            sizes: vec![32, 128],
+            count: 5,
+            power_dbm: 3,
+        })
+    );
+    assert_eq!(
+        RadioTest::parse(br#"{"respond":true}"#).ok(),
+        Some(RadioTest::Respond {
+            on: true,
+            power_dbm: 22,
+        })
+    );
+    assert_eq!(RadioTest::parse(br#"{"restart":true}"#).ok(), Some(RadioTest::Restart));
+    for bad in [
+        r#"{}"#,
+        r#"{"respond":true,"sizes":[32]}"#,
+        r#"{"respond":true,"count":3}"#,
+        r#"{"restart":true,"respond":true}"#,
+        r#"{"restart":false}"#,
+        r#"{"respond":true,"power_dbm":23}"#,
+        r#"{"sizes":[]}"#,
+        r#"{"sizes":[14]}"#,
+        r#"{"sizes":[256]}"#,
+        r#"{"sizes":[32],"count":0}"#,
+        r#"{"sizes":[32],"count":101}"#,
+        r#"{"sizes":[32],"power_dbm":-11}"#,
+    ] {
+        assert!(RadioTest::parse(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn wifi_power_drops_near_the_access_point() {
+    // From far away to right beside it and back; 0 means not measured.
+    let levels = [0, -70, -45, -40, -39, -27, -45, -49, -50, -45];
+    let mut now = 80;
+    let powers = levels.map(|rssi| {
+        now = wifi_power(rssi, now);
+        now / 4
+    });
+    assert_eq!(powers, [20, 20, 20, 20, 11, 11, 11, 11, 20, 20]);
+}
+
+#[test]
+fn radio_airtime_and_test_packets() {
+    use radio::{Signal, TestPacket, airtime_us};
+    // (16 + 4.25 + 8 + ceil((8 * 32 + 12) / 32) * 8) symbols of 4.096 ms.
+    assert_eq!(airtime_us(32), 410_624);
+    assert_eq!(airtime_us(255), 2_245_632);
+
+    let question = TestPacket {
+        from: [1, 2, 3],
+        run: 0xbeef,
+        sequence: 7,
+        answer: None,
+    };
+    let answer = TestPacket {
+        answer: Some(Signal {
+            rssi_dbm: -103,
+            snr_quarters: -21,
+        }),
+        ..question
+    };
+    for packet in [question, answer] {
+        for len in [TestPacket::LEN, 32, 255] {
+            let bytes = packet.encode(len);
+            assert_eq!(bytes.len(), len);
+            assert_eq!(TestPacket::decode(&bytes), Some(packet));
+        }
+    }
+    let mut broken = question.encode(64);
+    broken[40] ^= 1;
+    assert_eq!(TestPacket::decode(&broken), None);
+    assert_eq!(TestPacket::decode(&broken[..10]), None);
+}
+
 mod enrollment {
     use super::*;
     use crate::managed::{Mode, Outcome, Task};
@@ -2946,5 +3071,562 @@ mod enrollment {
             call(&mut r, "POST", "managed/enroll", URL.as_bytes(), EDIT, false).status,
             403
         );
+    }
+}
+
+mod lora_link {
+    use super::*;
+    use crate::{
+        lora::{Bridge, Clock, End, Heard, LinkConfig, MAX_PIECE, MAX_REMOTES, Outgoing, Remote, Schedule, Step},
+        radio::{MAX_PACKET, Signal},
+    };
+
+    const BRIDGE: DeviceId = DeviceId([2, 0, 0, 0, 0, 1]);
+    const REMOTE: DeviceId = DeviceId([2, 0, 0, 0, 0, 2]);
+    const HEARD: Signal = Signal {
+        rssi_dbm: -90,
+        snr_quarters: 20,
+    };
+
+    fn link(role: &str, peer: DeviceId, key: &str) -> LinkConfig {
+        let body = json!({"role":role,"key":key.repeat(32)});
+        LinkConfig::parse(peer, body.to_string().as_bytes()).unwrap()
+    }
+
+    /// Two relays, the air between them and everything ever sent. Chance is a fixed sequence.
+    struct World {
+        bridge: Bridge,
+        remote: Remote,
+        held: [u8; 8],
+        stored: Vec<Vec<u8>>,
+        accept: bool,
+        loss_percent: u32,
+        chance: u32,
+        sent: Vec<Vec<u8>>,
+        /// Restart the remote relay when this many packets have been sent.
+        restart_at: Option<usize>,
+        nonce: u8,
+        /// The bridge's clock.
+        clock: Option<Clock>,
+    }
+
+    impl World {
+        fn new(loss_percent: u32) -> Self {
+            World {
+                bridge: Bridge::new(BRIDGE, &link("bridge", REMOTE, "a7")).unwrap(),
+                remote: Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap(),
+                held: [0; 8],
+                stored: Vec::new(),
+                accept: true,
+                loss_percent,
+                chance: 1,
+                sent: Vec::new(),
+                restart_at: None,
+                nonce: 0,
+                clock: None,
+            }
+        }
+
+        fn arrives(&mut self, packet: &[u8]) -> bool {
+            assert!(packet.len() <= MAX_PACKET);
+            self.sent.push(packet.to_vec());
+            self.chance = self.chance.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (self.chance >> 16) % 100 >= self.loss_percent
+        }
+
+        fn random(&mut self) -> [u8; 8] {
+            self.nonce += 1;
+            [self.nonce; 8]
+        }
+
+        /// The remote relay hears a packet; its answer, if that arrives.
+        fn deliver(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+            let nonce = self.random();
+            let answer = match self.remote.packet(packet, HEARD, self.held, nonce) {
+                Heard::Nothing => None,
+                Heard::Answer(answer) => Some(answer),
+                Heard::Content(record) => {
+                    if self.accept {
+                        self.held = digest(&record);
+                    }
+                    self.stored.push(record);
+                    self.remote.stored(self.accept, HEARD)
+                }
+            }?;
+            self.arrives(&answer).then_some(answer)
+        }
+
+        fn sync(&mut self, record: &[u8]) -> End {
+            let nonce = self.random();
+            let outgoing = Outgoing {
+                record: record.to_vec(),
+                digest: digest(record),
+            };
+            self.bridge.begin(outgoing, nonce);
+            let mut answer = None;
+            for _ in 0..2000 {
+                match self.bridge.step(self.clock) {
+                    Step::Done(end) => return end,
+                    Step::Send(packet) => {
+                        if self.restart_at.is_some_and(|at| self.sent.len() >= at) {
+                            self.restart_at = None;
+                            self.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap();
+                        }
+                        answer = None;
+                        if self.arrives(&packet) {
+                            answer = self.deliver(&packet);
+                        }
+                    }
+                    Step::Listen(ms) => {
+                        assert!((400..5000).contains(&ms), "{ms}");
+                        if !answer.take().is_some_and(|a| self.bridge.packet(&a)) {
+                            self.bridge.timeout();
+                        }
+                    }
+                }
+            }
+            panic!("The exchange never ends");
+        }
+    }
+
+    fn digest(record: &[u8]) -> [u8; 8] {
+        let mut h = DefaultHasher::new();
+        record.hash(&mut h);
+        h.finish().to_le_bytes()
+    }
+
+    fn record(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 256) as u8).collect()
+    }
+
+    #[test]
+    fn content_of_any_size_arrives_once() {
+        for len in [1, 100, MAX_PIECE, MAX_PIECE + 1, 1000, 4096] {
+            let mut w = World::new(0);
+            assert_eq!(w.sync(&record(len)), End::Stored);
+            assert_eq!(w.stored, [record(len)]);
+            // Handshake and check, both answered, then the pieces with one answer.
+            assert_eq!(w.sent.len(), 4 + len.div_ceil(MAX_PIECE) + 1);
+            assert_eq!(w.bridge.heard, Some(HEARD));
+            assert_eq!((w.bridge.repeats, w.bridge.handshakes), (0, 1));
+            // Nothing new: one question and one answer.
+            let before = w.sent.len();
+            assert_eq!(w.sync(&record(len)), End::Same);
+            assert_eq!(w.sent.len(), before + 2);
+            assert_eq!(w.stored.len(), 1);
+        }
+    }
+
+    #[test]
+    fn lost_packets_are_repeated_and_nothing_is_stored_twice() {
+        let (mut ends, mut done) = ([0; 4], 0);
+        for seed in 0..200 {
+            let mut w = World::new(30);
+            w.chance = seed;
+            let end = w.sync(&record(2000));
+            ends[end as usize] += 1;
+            assert!(w.stored.len() <= 1, "stored twice");
+            if end == End::Stored {
+                done += 1;
+                assert_eq!(w.stored, [record(2000)]);
+            }
+            // Whatever happened, the next exchanges on a clear link set it right without storing again.
+            w.loss_percent = 0;
+            assert!(matches!(w.sync(&record(2000)), End::Same | End::Stored));
+            assert_eq!(w.stored, [record(2000)]);
+        }
+        assert!(done >= 180, "{done} {ends:?}");
+    }
+
+    #[test]
+    fn a_restarted_remote_relay_gets_a_new_session() {
+        for restart_at in 0..14 {
+            let mut w = World::new(0);
+            w.restart_at = Some(restart_at);
+            assert_eq!(w.sync(&record(1500)), End::Stored, "{restart_at}");
+            assert_eq!(w.stored.last(), Some(&record(1500)));
+        }
+        let mut w = World::new(0);
+        assert_eq!(w.sync(&record(50)), End::Stored);
+        w.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap();
+        assert_eq!(w.sync(&record(50)), End::Same);
+        assert_eq!(w.bridge.handshakes, 2);
+    }
+
+    #[test]
+    fn replayed_and_altered_packets_do_nothing() {
+        let mut w = World::new(0);
+        assert_eq!(w.sync(&record(600)), End::Stored);
+        let recorded = w.sent.clone();
+        for packet in &recorded {
+            let nonce = w.random();
+            match w.remote.packet(packet, HEARD, w.held, nonce) {
+                // A replayed hello is answered, with a nonce of its own, and changes nothing.
+                Heard::Answer(answer) => assert_eq!((packet[0], answer[0]), (0xa1, 0xa2)),
+                other => assert_eq!(other, Heard::Nothing),
+            }
+            assert!(!w.bridge.packet(packet));
+        }
+        // The session is still good after all that.
+        let before = w.sent.len();
+        assert_eq!(w.sync(&record(600)), End::Same);
+        assert_eq!(w.sent.len(), before + 2);
+
+        // Any flipped bit of a fresh packet, and any packet cut short.
+        let mut w = World::new(0);
+        w.sync(&record(10));
+        w.bridge.begin(
+            Outgoing {
+                record: record(20),
+                digest: digest(&record(20)),
+            },
+            [9; 8],
+        );
+        let Step::Send(packet) = w.bridge.step(None) else {
+            panic!("no packet");
+        };
+        for bit in 0..packet.len() * 8 {
+            let mut altered = packet.clone();
+            altered[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(w.remote.packet(&altered, HEARD, w.held, [1; 8]), Heard::Nothing);
+        }
+        for len in 0..packet.len() {
+            assert_eq!(w.remote.packet(&packet[..len], HEARD, w.held, [1; 8]), Heard::Nothing);
+        }
+        assert!(matches!(
+            w.remote.packet(&packet, HEARD, w.held, [1; 8]),
+            Heard::Answer(_)
+        ));
+    }
+
+    #[test]
+    fn the_bridge_sends_its_clock_with_every_check() {
+        let mut w = World::new(0);
+        // A bridge that does not know the time says nothing about it.
+        assert_eq!(w.sync(&record(300)), End::Stored);
+        assert_eq!(w.remote.clock.take(), None);
+        for (utc_ms, offset_min) in [(1_798_021_238_456, 120), (1_798_021_538_999, -570)] {
+            w.clock = Some(Clock { utc_ms, offset_min });
+            assert_eq!(w.sync(&record(300)), End::Same);
+            let clock = w.remote.clock.take().unwrap();
+            // It is the time of arrival: the packet takes a third of a second.
+            assert_eq!(clock.offset_min, offset_min);
+            assert!((300..500).contains(&(clock.utc_ms - utc_ms)), "{clock:?}");
+        }
+        // Without a time zone of its own a relay takes the bridge's offset, for itself and its displays.
+        let mut r = Relay::open(REMOTE, Memory::default(), None).unwrap();
+        setup(&mut r);
+        assert_eq!(r.offset_min(1_798_021_238_456), 0);
+        r.bridge_offset_min = 120;
+        assert_eq!(r.offset_min(1_798_021_238_456), 120);
+        call(&mut r, "PUT", "settings", br#"{"time_zone":"EST5"}"#, ADMIN, false);
+        assert_eq!(r.offset_min(1_798_021_238_456), -300);
+    }
+
+    #[test]
+    fn another_key_or_relay_gets_no_answer() {
+        let mut w = World::new(0);
+        w.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a8")).unwrap();
+        assert_eq!(w.sync(&record(10)), End::NoAnswer);
+        assert_eq!(w.sent.len(), 5);
+        w.remote = Remote::new(DeviceId([2, 0, 0, 0, 0, 3]), &link("remote", BRIDGE, "a7")).unwrap();
+        assert_eq!(w.sync(&record(10)), End::NoAnswer);
+        assert!(w.stored.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_reported() {
+        let mut w = World::new(0);
+        w.accept = false;
+        assert_eq!(w.sync(&record(300)), End::Refused);
+    }
+
+    #[test]
+    fn content_leaves_nothing_readable_on_air() {
+        let mut w = World::new(0);
+        let text = b"guest network passphrase".repeat(20);
+        assert_eq!(w.sync(&text), End::Stored);
+        for packet in &w.sent {
+            assert!(!packet.windows(8).any(|part| text.windows(8).any(|t| t == part)));
+        }
+    }
+
+    #[test]
+    fn relays_exchange_their_content() {
+        let mut bridge = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        let mut remote = Relay::open(REMOTE, Memory::default(), None).unwrap();
+        assert!(bridge.radio_content(REMOTE).is_none());
+        let body = json!({"template_id":1,"template_revision":1,"values":{"text":"Hello over the air"}}).to_string();
+        assert_eq!(
+            call(&mut bridge, "PUT", "content", body.as_bytes(), "", false).status,
+            201
+        );
+        let outgoing = bridge.radio_content(REMOTE).unwrap();
+        assert_ne!(outgoing.digest, remote.radio_digest());
+        remote.accept_radio_content(&outgoing.record, 5).unwrap();
+        assert_eq!(outgoing.digest, remote.radio_digest());
+        assert_eq!(remote.state.directive, bridge.state.directive);
+        // Again changes nothing; a record for another relay is refused.
+        let writes = remote.store.writes;
+        remote.accept_radio_content(&outgoing.record, 6).unwrap();
+        assert_eq!(remote.store.writes, writes);
+        assert_eq!(bridge.accept_radio_content(&outgoing.record, 7), Err(Error::Target));
+        assert!(remote.accept_radio_content(&outgoing.record[..5], 8).is_err());
+    }
+
+    #[test]
+    fn content_is_compressed_when_that_helps() {
+        let mut bridge = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        let mut remote = Relay::open(REMOTE, Memory::default(), None).unwrap();
+        // 120 different characters, three bytes each, leave little to compress; a repeated notice a lot.
+        let varied: String = (0..120u32).filter_map(|i| char::from_u32(0x4e00 + i * 97)).collect();
+        for (text, most) in [("x".into(), 30), (varied, 390), ("Closed today. ".repeat(250), 80)] {
+            let body = json!({"template_id":1,"template_revision":1,"values":{"text":text}}).to_string();
+            call(&mut bridge, "PUT", "content", body.as_bytes(), "", false);
+            let outgoing = bridge.radio_content(REMOTE).unwrap();
+            assert!(outgoing.record.len() <= most, "{}", outgoing.record.len());
+            remote.accept_radio_content(&outgoing.record, 5).unwrap();
+            assert_eq!(remote.state.directive, bridge.state.directive);
+        }
+        // Nothing larger than a record comes out, and nonsense is refused.
+        let bomb = [
+            &[1],
+            miniz_oxide::deflate::compress_to_vec(&[b'a'; 100_000], 9).as_slice(),
+        ]
+        .concat();
+        for bad in [bomb.as_slice(), &[], &[1], &[1, 0xff, 0xff], &[2, 1, 2]] {
+            assert_eq!(remote.accept_radio_content(bad, 6), Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn the_radio_is_off_until_the_administrator_turns_it_on() {
+        let mut r = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        setup(&mut r);
+        assert!(!r.radio_enabled());
+        let link = json!({"role":"bridge","key":"5c".repeat(32)}).to_string();
+        let pairing = format!("radio-links/{REMOTE}");
+        let test = br#"{"sizes":[32]}"#.as_slice();
+        // Nothing that could make it send gets through while it is off.
+        for (method, path, body) in [
+            ("PUT", pairing.as_str(), link.as_bytes()),
+            ("POST", "radio-test", test),
+            ("POST", "radio-test", br#"{"respond":true}"#),
+            ("POST", "radio-test", br#"{"restart":true}"#),
+        ] {
+            let refused = call(&mut r, method, path, body, ADMIN, false);
+            assert_eq!(refused.status, 409, "{path}");
+            assert!(matches!(refused.action, Action::None));
+        }
+        assert!(r.radio_links().is_empty());
+        let on = br#"{"enabled":true}"#;
+        for token in ["", EDIT] {
+            assert!(call(&mut r, "PUT", "radio", on, token, false).status >= 401);
+        }
+        for bad in [b"{}".as_slice(), br#"{"enabled":1}"#, br#"{"enabled":true,"power":1}"#] {
+            assert!(call(&mut r, "PUT", "radio", bad, ADMIN, false).status >= 400);
+        }
+        assert!(!r.radio_enabled());
+        // The relay restarts to turn it on, once.
+        assert!(matches!(
+            call(&mut r, "PUT", "radio", on, ADMIN, false).action,
+            Action::Restart
+        ));
+        assert!(matches!(
+            call(&mut r, "PUT", "radio", on, ADMIN, false).action,
+            Action::None
+        ));
+        assert!(r.radio_enabled());
+        assert_eq!(call(&mut r, "PUT", &pairing, link.as_bytes(), ADMIN, false).status, 200);
+        // A pairing outlives the radio being off, and can be ended then.
+        let off = call(&mut r, "PUT", "radio", br#"{"enabled":false}"#, ADMIN, false);
+        assert!(matches!(off.action, Action::Restart) && !r.radio_enabled() && r.radio_links().len() == 1);
+        let ended = call(&mut r, "DELETE", &pairing, b"", ADMIN, false);
+        assert!(ended.status == 200 && matches!(ended.action, Action::None) && r.radio_links().is_empty());
+    }
+
+    #[test]
+    fn a_backup_does_not_turn_the_radio_on_elsewhere() {
+        let mut r = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        setup(&mut r);
+        call(&mut r, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+        let backup = call(&mut r, "POST", "backup", b"", ADMIN, false);
+        assert_eq!(backup.status, 200);
+        for route in ["restore", "restore/replacement"] {
+            let mut other = Relay::open(REMOTE, Memory::default(), None).unwrap();
+            setup(&mut other);
+            let restored = call(&mut other, "POST", route, &backup.body, ADMIN, false);
+            assert_eq!(restored.status == 200, route == "restore/replacement");
+            assert!(!other.radio_enabled());
+        }
+    }
+
+    /// Pair with `peer`; the status and the pairings handed to the radio.
+    fn pair(r: &mut Relay<Memory>, peer: DeviceId, body: &serde_json::Value) -> (u16, Option<Vec<LinkConfig>>) {
+        let path = format!("radio-links/{peer}");
+        let answer = call(r, "PUT", &path, body.to_string().as_bytes(), ADMIN, false);
+        match answer.action {
+            Action::RadioLinks(links) => (answer.status, Some(links)),
+            _ => (answer.status, None),
+        }
+    }
+
+    fn switched_on() -> Relay<Memory> {
+        let mut r = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        setup(&mut r);
+        call(&mut r, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+        r
+    }
+
+    #[test]
+    fn links_are_set_by_the_administrator_and_their_keys_never_shown() {
+        let mut r = switched_on();
+        let good = json!({"role":"bridge","peer":REMOTE.to_string(),"key":"5c".repeat(32),"interval_s":60});
+        let path = format!("radio-links/{REMOTE}");
+        for token in ["", EDIT] {
+            for (method, path) in [("PUT", path.as_str()), ("DELETE", &path), ("GET", "radio-links")] {
+                let body = good.to_string();
+                assert!(call(&mut r, method, path, body.as_bytes(), token, false).status >= 401);
+            }
+        }
+        let (status, links) = pair(&mut r, REMOTE, &good);
+        assert!(status == 200 && links.as_ref().is_some_and(|links| links.len() == 1));
+        assert!(!format!("{links:?}").contains("5c5c"));
+        let shown = call(&mut r, "GET", "radio-links", b"", ADMIN, false);
+        let shown = String::from_utf8(shown.body).unwrap();
+        assert!(
+            shown.contains(&REMOTE.to_string()) && !shown.contains("5c5c"),
+            "{shown}"
+        );
+        let key = "5c".repeat(32);
+        for bad in [
+            json!({"role":"bridge","key":"5c"}),
+            json!({"role":"bridge","peer":"nobody","key":key}),
+            json!({"role":"bridge","peer":BRIDGE.to_string(),"key":key}),
+            json!({"role":"chief","key":key}),
+            json!({"role":"bridge","key":key,"power_dbm":23}),
+            json!({"role":"bridge","key":key,"interval_s":1}),
+            json!({"role":"bridge","key":key,"piece":239}),
+        ] {
+            assert!(pair(&mut r, REMOTE, &bad).0 >= 400, "{bad}");
+        }
+        // Not with itself, nobody or a list.
+        assert_eq!(pair(&mut r, BRIDGE, &json!({"role":"bridge","key":key})).0, 422);
+        for path in ["radio-links", "radio-links/nobody", "radio-links/"] {
+            let body = json!({"role":"bridge","key":key}).to_string();
+            assert_eq!(call(&mut r, "PUT", path, body.as_bytes(), ADMIN, false).status, 404);
+        }
+        assert_eq!(r.radio_links().len(), 1);
+        assert_eq!(call(&mut r, "DELETE", &path, b"", ADMIN, false).status, 200);
+        assert_eq!(call(&mut r, "DELETE", &path, b"", ADMIN, false).status, 404);
+        assert!(r.radio_links().is_empty() && r.store.radio_links.is_none());
+    }
+
+    #[test]
+    fn a_bridge_has_several_remote_relays_and_a_remote_relay_one_bridge() {
+        let mut r = switched_on();
+        let other = |n: usize| DeviceId([2, 0, 0, 0, 1, n as u8]);
+        let body = |role: &str, key: &str| json!({"role":role,"key":key.repeat(32)});
+        for n in 0..MAX_REMOTES {
+            let (status, links) = pair(&mut r, other(n), &body("bridge", "5c"));
+            assert_eq!((status, links.map(|links| links.len())), (200, Some(n + 1)));
+        }
+        // Full, but the pairing with a known relay can still change.
+        assert_eq!(pair(&mut r, REMOTE, &body("bridge", "5c")).0, 409);
+        assert_eq!(pair(&mut r, other(3), &body("bridge", "5d")).0, 200);
+        assert_eq!(pair(&mut r, other(3), &body("remote", "5d")).0, 409);
+        assert_eq!(r.radio_links().len(), MAX_REMOTES);
+        for n in 0..MAX_REMOTES {
+            let path = format!("radio-links/{}", other(n));
+            assert_eq!(call(&mut r, "DELETE", &path, b"", ADMIN, false).status, 200);
+        }
+        assert_eq!(pair(&mut r, REMOTE, &body("remote", "5c")).0, 200);
+        for role in ["remote", "bridge"] {
+            assert_eq!(pair(&mut r, other(0), &body(role, "5c")).0, 409);
+        }
+        // The one pairing it has may turn around.
+        assert_eq!(pair(&mut r, REMOTE, &body("bridge", "5c")).0, 200);
+        // Pairings that cannot be read count as none.
+        r.store.radio_links = Some(b"{}".to_vec());
+        assert!(r.radio_links().is_empty());
+        assert_eq!(pair(&mut r, REMOTE, &body("bridge", "5c")).0, 200);
+        assert_eq!(r.radio_links().len(), 1);
+    }
+
+    /// Several remote relays on one frequency hear each other's packets; each takes only its own.
+    #[test]
+    fn remote_relays_do_not_disturb_each_other() {
+        let mut worlds: Vec<World> = (2..6)
+            .map(|n| {
+                let mut w = World::new(0);
+                let id = DeviceId([2, 0, 0, 0, 0, n]);
+                // Even with one key for all of them.
+                w.bridge = Bridge::new(BRIDGE, &link("bridge", id, "a7")).unwrap();
+                w.remote = Remote::new(id, &link("remote", BRIDGE, "a7")).unwrap();
+                w.nonce = n * 20;
+                w
+            })
+            .collect();
+        for round in 1..4 {
+            for at in 0..worlds.len() {
+                let before = worlds[at].sent.len();
+                assert_eq!(worlds[at].sync(&record(round * 300)), End::Stored);
+                let packets = worlds[at].sent[before..].to_vec();
+                for (_, other) in worlds.iter_mut().enumerate().filter(|(n, _)| *n != at) {
+                    for packet in &packets {
+                        assert_eq!(other.remote.packet(packet, HEARD, other.held, [1; 8]), Heard::Nothing);
+                        assert!(!other.bridge.packet(packet));
+                    }
+                }
+            }
+        }
+        for w in &worlds {
+            assert_eq!((w.stored.len(), w.bridge.handshakes, w.bridge.repeats), (3, 1, 0));
+        }
+    }
+
+    /// A bridge with `silent` of its remote relays out of reach: how long the others wait for each new content, at
+    /// most. An exchange takes 3 s, one without an answer 12 s.
+    fn longest_wait(remotes: usize, silent: usize, interval_s: u32) -> (u64, Vec<u32>) {
+        let mut schedules: Vec<Schedule> = (0..remotes).map(|_| Schedule::default()).collect();
+        let mut tried = vec![0; remotes];
+        let mut holds = vec![0; remotes];
+        let (mut now, mut revision, mut changed, mut longest) = (0, 1, 0, 0);
+        while now < 4 * 3_600_000 {
+            if now >= changed + 600_000 {
+                (revision, changed) = (revision + 1, now);
+            }
+            let ranks = schedules.iter().enumerate();
+            let next = ranks.filter_map(|(at, s)| Some((s.rank(revision, now)?, at))).min();
+            let Some((_, at)) = next else {
+                now += 200;
+                continue;
+            };
+            tried[at] += 1;
+            schedules[at].begin(now);
+            let end = if at < silent { End::NoAnswer } else { End::Stored };
+            now += if at < silent { 12_000 } else { 3_000 };
+            schedules[at].finish(end, revision, now, interval_s);
+            if at >= silent && holds[at] != revision {
+                holds[at] = revision;
+                longest = longest.max(now - changed);
+            }
+        }
+        assert!(holds[silent..].iter().all(|&held| held == revision));
+        (longest, tried)
+    }
+
+    #[test]
+    fn an_unreachable_remote_relay_does_not_hold_up_the_others() {
+        // Everyone in turn.
+        assert!(longest_wait(8, 0, 300).0 <= 8 * 3_000 + 3_000);
+        // At worst one attempt with a silent relay is under way when the content changes, apart from the start.
+        let (longest, tried) = longest_wait(8, 3, 300);
+        assert!(longest <= 60_000, "{longest}");
+        // The silent ones are tried again all the time, about once per interval.
+        assert!(tried[..3].iter().all(|&n| (40..60).contains(&n)), "{tried:?}");
+        // Even when the radio cannot keep up with the interval, nobody is left out.
+        let (_, tried) = longest_wait(8, 3, 10);
+        assert!(tried.iter().all(|&n| n > 100), "{tried:?}");
     }
 }

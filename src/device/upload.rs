@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! Requests a managed relay makes on its own to Politburo's device listener, when the portable core says one is
-//! due: the revision check first, then display pairings, then the full backup. One at a time, on a thread that lives
+//! due: the revision check first, then display pairings, then the full backup. One at a time, on a task that lives
 //! only for the request.
 use super::*;
 use crate::upload::Listener;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// In internal RAM: recording an answer can write to flash from this thread.
+/// In internal RAM: recording an answer can write to flash from this task.
 const STACK: usize = 12288;
 
 enum Job {
@@ -44,38 +44,35 @@ pub(super) fn check(d: &Arc<Device>) {
     };
     RUNNING.store(true, Relaxed);
     let task = d.clone();
-    let spawned = thread::Builder::new()
-        .name("politburo".into())
-        .stack_size(STACK)
-        .spawn(move || {
-            let text = match &job {
-                Job::Revisions(c) => {
-                    let outcome = send(&c.to, "POST", "/device/v1/revisions", &c.body, None);
-                    format!("Revisions: {}", task.with(|r| r.revision_answer(outcome, seconds())))
-                }
-                Job::Pairing(p) => {
-                    let outcome = send(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
-                    let text = task.with(|r| r.pairing_answer(p, outcome, seconds()));
-                    let who = &p.request;
-                    let label = if who.name.is_empty() {
-                        who.display.to_string()
-                    } else {
-                        format!("{} ({})", who.name, who.display)
-                    };
-                    format!("Pairing: display {label} {text}")
-                }
-                Job::Backup(b) => {
-                    let digest = b.content_digest();
-                    let outcome = send(&b.to, "PUT", "/device/v1/backup", &b.bytes, Some(&digest));
-                    format!("Backup: {}", task.with(|r| r.backup_answer(b, outcome, seconds())))
-                }
-            };
-            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-            println!("{text}; stack {unused} of {STACK} unused");
-            RUNNING.store(false, Relaxed);
-        });
+    let spawned = spawn_task(c"politburo", STACK, StackIn::Internal, move || {
+        let text = match &job {
+            Job::Revisions(c) => {
+                let outcome = send(&c.to, "POST", "/device/v1/revisions", &c.body, None);
+                format!("Revisions: {}", task.with(|r| r.revision_answer(outcome, seconds())))
+            }
+            Job::Pairing(p) => {
+                let outcome = send(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
+                let text = task.with(|r| r.pairing_answer(p, outcome, seconds()));
+                let who = &p.request;
+                let label = if who.name.is_empty() {
+                    who.display.to_string()
+                } else {
+                    format!("{} ({})", who.name, who.display)
+                };
+                format!("Pairing: display {label} {text}")
+            }
+            Job::Backup(b) => {
+                let digest = b.content_digest();
+                let outcome = send(&b.to, "PUT", "/device/v1/backup", &b.bytes, Some(&digest));
+                format!("Backup: {}", task.with(|r| r.backup_answer(b, outcome, seconds())))
+            }
+        };
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+        println!("{text}; stack {unused} of {STACK} unused");
+        RUNNING.store(false, Relaxed);
+    });
     if spawned.is_err() {
-        eprintln!("Politburo: no memory for the request thread");
+        eprintln!("Politburo: no memory for the request task");
         RUNNING.store(false, Relaxed);
     }
 }

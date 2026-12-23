@@ -157,6 +157,12 @@ async function loadConfig() {
     ? "A token is set. Type a new one to replace it."
     : "None set: displays keep their own. 16–128 printable ASCII characters.";
   el("d_withdraw_row").hidden = !display.admin_token;
+  el("radioEnabled").checked = (await api("radio")).enabled;
+}
+
+async function saveRadio() {
+  const { enabled, restart } = await api("radio", "PUT", { enabled: el("radioEnabled").checked });
+  notify(`LoRa is ${enabled ? "on" : "off"}.` + (restart ? " The relay is restarting." : ""));
 }
 
 /** The Display defaults panel as a settings change. */
@@ -688,6 +694,13 @@ function showSession(status) {
   showAccess();
 }
 
+/** Which relay this is, by its hostname when it has one: on every tab, above Overview and in the browser's tab. */
+function showName({ hostname, device, firmware, system }) {
+  el("device").textContent = [`${hostname || "RELAY"} · ${device}`, `v${firmware}`, system.slot].filter(Boolean).join(" / ");
+  el("relayName").textContent = hostname || "Relay overview";
+  document.title = `${hostname || device} · Hopaganda Relay`;
+}
+
 /** Show only the tabs and panels the current access can use. A tab that was just locked away returns to Overview. */
 function showAccess() {
   for (const node of document.querySelectorAll("[data-access]")) node.hidden = !access[node.dataset.access];
@@ -704,9 +717,9 @@ async function refresh() {
     throw error;
   }
   showSession(status);
+  showName(status);
   if (active !== "overview") return;
   const system = status.system;
-  el("device").textContent = `RELAY ${status.device} / v${status.firmware}` + (system.slot ? ` / ${system.slot}` : "");
   el("cards").replaceChildren();
 
   const metrics = {
@@ -891,6 +904,7 @@ function bindControls() {
     el("packageForce").disabled = !el("packageOffer").checked;
   };
   el("packageForm").onsubmit = handle(savePackage);
+  el("radioForm").onsubmit = handle(saveRadio);
   el("packageFetch").onclick = handle(async () => {
     await api("displays/firmware/fetch", "POST");
     notify("Fetching the package again");

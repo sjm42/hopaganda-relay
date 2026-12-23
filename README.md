@@ -19,7 +19,7 @@ Use a trusted development network. Administration and development OTA use HTTP.
 | 1.4.0 | Wi-Fi address and running build reported to Politburo, which links to this web interface |
 | 1.5.0 | Display pairing from Politburo: the despot types the display's code there and the paired display is approved at once |
 | 1.7.0 checkout | Time zones by name: every tz database zone in the time zone field, saved as its POSIX rule |
-| Later | Private LoRa bridge |
+| 1.8.0 | Experimental, off by default: content over a private LoRa link to remote relays |
 
 ## First demonstration
 

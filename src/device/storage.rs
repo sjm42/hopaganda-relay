@@ -98,10 +98,36 @@ impl Store for Nvs {
         let nvs = self.0.as_mut().ok_or(Error::Storage)?;
         nvs.set_blob(UPLOADED, &digest).map_err(|_| Error::Storage)
     }
+
+    fn radio_enabled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|nvs| matches!(nvs.get_u8(RADIO_ENABLED), Ok(Some(1))))
+    }
+
+    fn set_radio_enabled(&mut self, enabled: bool) -> Result<()> {
+        let nvs = self.0.as_mut().ok_or(Error::Storage)?;
+        nvs.set_u8(RADIO_ENABLED, enabled.into()).map_err(|_| Error::Storage)
+    }
+
+    fn radio_links(&self) -> Option<Vec<u8>> {
+        read(self.0.as_ref()?, RADIO_LINKS).ok().flatten()
+    }
+
+    fn set_radio_links(&mut self, links: Option<&[u8]>) -> Result<()> {
+        let nvs = self.0.as_mut().ok_or(Error::Storage)?;
+        match links {
+            Some(links) => nvs.set_blob(RADIO_LINKS, links),
+            None => nvs.remove(RADIO_LINKS).map(|_| ()),
+        }
+        .map_err(|_| Error::Storage)
+    }
 }
 
 /// The SHA-256 of the last full backup Politburo acknowledged.
 const UPLOADED: &str = "uploaded";
+const RADIO_ENABLED: &str = "radio_on";
+const RADIO_LINKS: &str = "radio_link";
 /// Bonds from a restore, applied at the next start before the BLE stack opens its store.
 const STAGED_BONDS: &std::ffi::CStr = c"bonds";
 /// The base MAC of the relay this one replaces, in the maintenance namespace beside the reset marker.

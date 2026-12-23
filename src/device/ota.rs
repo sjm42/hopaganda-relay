@@ -7,7 +7,7 @@ use esp_idf_svc::{
 };
 use sha2::{Digest, Sha256};
 
-/// The OTA thread's stack, in internal RAM: a task that writes flash cannot have its stack in PSRAM. An update used
+/// The OTA task's stack, in internal RAM: a task that writes flash cannot have its stack in PSRAM. An update used
 /// 3.1 KiB of it over HTTP and 4.4 KiB over HTTPS, handshake included.
 const STACK: usize = 12288;
 
@@ -16,29 +16,26 @@ pub(super) fn start(d: Arc<Device>, update: OtaRequest) -> bool {
         return false;
     }
     let task = d.clone();
-    if thread::Builder::new()
-        .name("ota".into())
-        .stack_size(STACK)
-        .spawn(move || {
-            println!("OTA: fetching {}", update.url);
-            let source = Source {
-                url: &update.url,
-                pin: update.pin,
-                bearer: None,
-                expect: None,
-            };
-            let result = download(&source);
-            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-            match result {
-                Ok(_) => {
-                    println!("OTA: image verified and activated, stack {unused} of {STACK} unused; restarting into it");
-                    esp_idf_svc::hal::reset::restart()
-                }
-                Err(e) => eprintln!("OTA: update rejected or interrupted: {e:#}; stack {unused} of {STACK} unused"),
+    if spawn_task(c"ota", STACK, StackIn::Internal, move || {
+        println!("OTA: fetching {}", update.url);
+        let source = Source {
+            url: &update.url,
+            pin: update.pin,
+            bearer: None,
+            expect: None,
+        };
+        let result = download(&source);
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+        match result {
+            Ok(_) => {
+                println!("OTA: image verified and activated, stack {unused} of {STACK} unused; restarting into it");
+                esp_idf_svc::hal::reset::restart()
             }
-            task.status.ota.store(-1, Relaxed);
-        })
-        .is_err()
+            Err(e) => eprintln!("OTA: update rejected or interrupted: {e:#}; stack {unused} of {STACK} unused"),
+        }
+        task.status.ota.store(-1, Relaxed);
+    })
+    .is_err()
     {
         d.status.ota.store(-1, Relaxed);
         return false;
@@ -54,52 +51,49 @@ pub(super) fn start_central(d: Arc<Device>, fetch: crate::ImageFetch) -> bool {
         return false;
     }
     let task = d.clone();
-    let spawned = thread::Builder::new()
-        .name("ota".into())
-        .stack_size(STACK)
-        .spawn(move || {
-            let hex: String = fetch.sha256.iter().map(|b| format!("{b:02x}")).collect();
-            let url = format!("https://{}:{}/device/v1/firmware/{hex}", fetch.to.host, fetch.to.port);
-            let bearer = format!("Bearer {}", fetch.to.token);
-            println!("OTA: fetching relay image {} from Politburo", &hex[..8]);
-            let source = Source {
-                url: &url,
-                pin: Some(fetch.to.pin),
-                bearer: Some(&bearer),
-                expect: Some((fetch.sha256, fetch.bytes)),
-            };
-            let result = download(&source);
-            let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-            match result {
-                Ok(slot) => {
-                    let stored = task.with(|r| r.relay_image_written(fetch.sha256, &slot, seconds()));
-                    println!(
-                        "OTA: relay image {} verified and written to {slot}{}; stack {unused} of {STACK} unused; \
+    let spawned = spawn_task(c"ota", STACK, StackIn::Internal, move || {
+        let hex: String = fetch.sha256.iter().map(|b| format!("{b:02x}")).collect();
+        let url = format!("https://{}:{}/device/v1/firmware/{hex}", fetch.to.host, fetch.to.port);
+        let bearer = format!("Bearer {}", fetch.to.token);
+        println!("OTA: fetching relay image {} from Politburo", &hex[..8]);
+        let source = Source {
+            url: &url,
+            pin: Some(fetch.to.pin),
+            bearer: Some(&bearer),
+            expect: Some((fetch.sha256, fetch.bytes)),
+        };
+        let result = download(&source);
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+        match result {
+            Ok(slot) => {
+                let stored = task.with(|r| r.relay_image_written(fetch.sha256, &slot, seconds()));
+                println!(
+                    "OTA: relay image {} verified and written to {slot}{}; stack {unused} of {STACK} unused; \
                          restarting into it when no display is connected",
-                        &hex[..8],
-                        if stored.is_ok() {
-                            ""
-                        } else {
-                            ", but the record was not stored"
-                        }
-                    );
-                    task.status.ota.store(0, Relaxed);
-                }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                    let _ = task.with(|r| r.relay_image_invalid(fetch.sha256, seconds()));
-                    eprintln!("OTA: relay image {} refused: {e:#}; not fetched again", &hex[..8]);
-                    task.status.ota.store(-1, Relaxed);
-                }
-                Err(e) => {
-                    let wait = task.with(|r| r.relay_image_failed(seconds()));
-                    eprintln!(
-                        "OTA: relay image {} not fetched: {e:#}; trying again in {wait} s",
-                        &hex[..8]
-                    );
-                    task.status.ota.store(-1, Relaxed);
-                }
+                    &hex[..8],
+                    if stored.is_ok() {
+                        ""
+                    } else {
+                        ", but the record was not stored"
+                    }
+                );
+                task.status.ota.store(0, Relaxed);
             }
-        });
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                let _ = task.with(|r| r.relay_image_invalid(fetch.sha256, seconds()));
+                eprintln!("OTA: relay image {} refused: {e:#}; not fetched again", &hex[..8]);
+                task.status.ota.store(-1, Relaxed);
+            }
+            Err(e) => {
+                let wait = task.with(|r| r.relay_image_failed(seconds()));
+                eprintln!(
+                    "OTA: relay image {} not fetched: {e:#}; trying again in {wait} s",
+                    &hex[..8]
+                );
+                task.status.ota.store(-1, Relaxed);
+            }
+        }
+    });
     if spawned.is_err() {
         d.status.ota.store(-1, Relaxed);
         return false;

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.8.0 (2026-12-23)
+
+- The LR2021 LoRa radio can be used. It is off by default and held in reset: turn it on under Settings or with
+  `PUT /api/v1/radio`, and only with a LoRa antenna attached, as sending without one can damage it. A backup never
+  turns it on. It works on 869.43125 MHz with the EdgeFastLow settings. `POST /api/v1/radio-test` measures the
+  link between two relays.
+- Experiment: `PUT /api/v1/radio-links/<device ID>` pairs two relays, and the bridge's default content then reaches the
+  remote relay over LoRa, encrypted, acknowledged and compressed. A bridge has up to 8 remote relays, and sends
+  them its clock, so that a remote relay without Wi-Fi knows the time. See [REST](docs/api.md) and
+  [measurements](notes/hardware.md#content-between-two-relays).
+- The web page shows the relay's hostname on every tab, in the Overview heading and in the browser's tab, and
+  `GET /api/v1/status` has it as `hostname`, empty if none is set.
+- Fixed the time zone field in Firefox: typing a city such as `Helsinki` now suggests its zone.
+- A relay right next to its Wi-Fi access point lowers its transmit power. At full power one sent 15 times slower than at
+  11 dBm.
+- Fixed a memory leak: every finished thread left 176 bytes of internal RAM behind, so each rendered content and each
+  failed request to Politburo cost that much. A relay lost its Wi-Fi after some 250 contents. Work that ends now runs on
+  plain ESP-IDF tasks.
+- Network packets are kept in PSRAM. Four busy HTTP connections had taken nearly all free internal RAM.
+- Dependency updates: `uuid` 1.30 and build tools. `libc` stays at 0.2.191.
+- A new firmware image is confirmed after 15 s instead of 8, past the start of the radio.
+
 ## 1.7.1 (2026-12-22)
 
 - `libc` is pinned to `=0.2.191` in `Cargo.toml`, so `cargo update` keeps it: 0.2.192 has no `flock` for ESP-IDF

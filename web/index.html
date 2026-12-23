@@ -36,10 +36,10 @@
 
     <main>
       <p id="notice" role="status"></p>
+      <span class="device-id" id="device">RELAY</span>
 
       <section id="overview">
-        <span class="device-id" id="device">RELAY</span>
-        <h1>Relay overview</h1>
+        <h1 id="relayName">Relay overview</h1>
         <div class="grid" id="cards"></div>
 
         <article class="panel" data-access="admin" hidden>
@@ -363,6 +363,18 @@
             <small>Network and time changes restart the relay.</small>
           </div>
         </form>
+
+        <article class="panel">
+          <h2>LoRa radio</h2>
+          <p><strong>Turn this on only with a LoRa antenna attached.</strong> Sending without one can damage the radio.
+            While it is off the radio is held in reset and never sends.</p>
+          <form id="radioForm" autocomplete="off">
+            <label><input type="checkbox" id="radioEnabled"> This relay has a LoRa antenna; use the radio</label>
+            <p class="hint">Saving a change restarts the relay. Backups leave this out, so a replacement starts with the
+              radio off.</p>
+            <button type="submit" class="primary">Save</button>
+          </form>
+        </article>
       </section>
 
       <section id="tools" hidden>

@@ -19,7 +19,7 @@ pub(super) fn start(d: Arc<Device>, source: PackageSource) -> bool {
     }
     let task = d.clone();
     // A PSRAM stack: the fetch writes no flash, and the relay methods it calls are RAM-only.
-    let spawned = spawn_with_psram_stack(c"package", STACK, move || {
+    let spawned = spawn_task(c"package", STACK, StackIn::Psram, move || {
         let url = source.label();
         println!("Display firmware: fetching {url}");
         let began = millis();

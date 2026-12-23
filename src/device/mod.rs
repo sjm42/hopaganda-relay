@@ -8,6 +8,7 @@ mod https;
 mod mqtt;
 mod ota;
 mod package;
+mod radio;
 mod storage;
 mod tls;
 mod upload;
@@ -37,38 +38,81 @@ use std::{
 use storage::Nvs;
 
 /// The zlib compressor keeps a 64 KiB buffer inline and builds on the stack: over 64 KiB on Linux, more on Xtensa.
-/// Short-lived render threads therefore get a generous stack in PSRAM, never internal RAM.
+/// Short-lived render tasks therefore get a generous stack in PSRAM, never internal RAM.
 const RENDER_STACK: usize = 256 * 1024;
 
-/// Start `job` on a thread whose stack lives in PSRAM. Such a stack must never be in use while the flash cache is
-/// disabled, so the job never writes flash: no NVS or OTA, directly or through the relay lock. Render jobs take no lock
-/// at all; the package fetch calls only the relay methods marked as RAM-only.
-fn spawn_in_psram<T: Send + 'static>(
-    job: impl FnOnce() -> T + Send + 'static,
-) -> std::result::Result<thread::JoinHandle<T>, String> {
-    spawn_with_psram_stack(c"render", RENDER_STACK, job)
+/// Where a task's stack lives. A PSRAM stack must never be in use while the flash cache is disabled, so a job on one
+/// never writes flash: no NVS or OTA, directly or through the relay lock. Render jobs take no lock at all; the package
+/// fetch calls only the relay methods marked as RAM-only.
+#[derive(Clone, Copy, PartialEq)]
+enum StackIn {
+    Internal,
+    Psram,
 }
 
-/// [`spawn_in_psram`] with its own name and stack size.
-fn spawn_with_psram_stack<T: Send + 'static>(
+/// The priority of a Rust thread on ESP-IDF, for the tasks started here as well.
+const TASK_PRIORITY: u32 = 5;
+/// FreeRTOS's `tskNO_AFFINITY`, a macro the bindings leave out: the task may run on either core.
+const ANY_CORE: i32 = i32::MAX;
+
+/// Run `job` once on a task of its own. Use this instead of `std::thread` for work that ends: Rust 1.100 on ESP-IDF 6.1
+/// never frees the handle of a finished thread, 176 bytes of internal RAM each time. Rust releases it one round late
+/// in the thread's cleanup, when ESP-IDF has already dropped the pointer to it. A task started here has no such
+/// handle, as long as the job neither asks for `thread::current()` nor blocks on a channel, which does.
+fn spawn_task<F: FnOnce() + Send + 'static>(
     name: &'static std::ffi::CStr,
     stack: usize,
-    job: impl FnOnce() -> T + Send + 'static,
-) -> std::result::Result<thread::JoinHandle<T>, String> {
-    unsafe {
-        let mut cfg = sys::esp_pthread_get_default_config();
-        cfg.stack_size = stack;
-        cfg.thread_name = name.as_ptr();
-        cfg.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
-        // The configuration belongs to the calling thread: set it for this spawn only.
-        if sys::esp_pthread_set_cfg(&cfg) != sys::ESP_OK {
-            return Err("The relay could not configure its render task.".into());
-        }
-        let spawned = thread::Builder::new().stack_size(stack).spawn(job);
-        let default = sys::esp_pthread_get_default_config();
-        sys::esp_pthread_set_cfg(&default);
-        spawned.map_err(|_| "The relay could not start its render task.".into())
+    place: StackIn,
+    job: F,
+) -> std::result::Result<(), String> {
+    unsafe extern "C" fn run<F: FnOnce()>(job: *mut std::ffi::c_void) {
+        // Consumes the job, so everything it owns is dropped before the task ends.
+        unsafe { Box::from_raw(job.cast::<F>())() };
     }
+    unsafe extern "C" fn internal<F: FnOnce()>(job: *mut std::ffi::c_void) {
+        unsafe {
+            run::<F>(job);
+            sys::vTaskDelete(std::ptr::null_mut());
+        }
+    }
+    unsafe extern "C" fn psram<F: FnOnce()>(job: *mut std::ffi::c_void) {
+        unsafe {
+            run::<F>(job);
+            sys::vTaskDeleteWithCaps(std::ptr::null_mut());
+        }
+    }
+    let job = Box::into_raw(Box::new(job));
+    let (name, data) = (name.as_ptr(), job.cast());
+    let mut task = std::ptr::null_mut();
+    let created = unsafe {
+        match place {
+            StackIn::Internal => sys::xTaskCreatePinnedToCore(
+                Some(internal::<F>),
+                name,
+                stack as u32,
+                data,
+                TASK_PRIORITY,
+                &mut task,
+                ANY_CORE,
+            ),
+            StackIn::Psram => sys::xTaskCreatePinnedToCoreWithCaps(
+                Some(psram::<F>),
+                name,
+                stack as u32,
+                data,
+                TASK_PRIORITY,
+                &mut task,
+                ANY_CORE,
+                sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT,
+            ),
+        }
+    };
+    if created != 1 {
+        // The task never ran, so the job is still ours.
+        drop(unsafe { Box::from_raw(job) });
+        return Err("The relay has no memory for another task.".into());
+    }
+    Ok(())
 }
 
 /// Render and compress `input` in PSRAM; `who` labels the stack report on the console.
@@ -83,11 +127,14 @@ fn render_job(input: RenderInput, revision: u64, who: &'static str) -> impl FnOn
 
 type RenderResult = std::result::Result<Rendering, String>;
 
-/// Render on a PSRAM thread and wait for it. For threads that may block.
+/// Render on a task with its stack in PSRAM and wait for it. For threads that may block.
 fn render_in_psram(input: RenderInput, revision: u64, who: &'static str) -> RenderResult {
-    spawn_in_psram(render_job(input, revision, who))?
-        .join()
-        .map_err(|_| String::from("The render task failed."))?
+    let (done, result) = sync_channel(1);
+    let job = render_job(input, revision, who);
+    spawn_task(c"render", RENDER_STACK, StackIn::Psram, move || {
+        let _ = done.send(job());
+    })?;
+    result.recv().map_err(|_| String::from("The render task failed."))?
 }
 
 #[derive(Default)]
@@ -109,6 +156,18 @@ struct Status {
     ap: OnceLock<(String, String)>,
     /// The latest development TLS probe result.
     tls_probe: Mutex<serde_json::Value>,
+    /// The LoRa radio's state and latest link test, and the way to start one.
+    radio: Mutex<radio::Report>,
+    /// Ask the board task to reset the radio.
+    radio_reset: AtomicBool,
+    /// Uptime of the latest answer from an NTP server, in seconds; 0 before the first.
+    ntp_at: AtomicU32,
+    radio_commands: OnceLock<SyncSender<crate::radio::RadioTest>>,
+    /// Changed LoRa pairings, for the radio task to take over.
+    radio_links: Mutex<Option<Vec<crate::lora::LinkConfig>>>,
+    /// Content that came over LoRa, for the main task to store: the radio task's stack is in PSRAM, which is out of
+    /// reach during a flash write.
+    radio_inbox: Mutex<radio::Inbox>,
     /// Lowest unused stack seen on the ESP-MQTT task and the broker thread, in bytes; 0 until measured.
     mqtt_stack: AtomicU32,
     broker_stack: AtomicU32,
@@ -136,6 +195,10 @@ struct Device {
     package_retry_at: AtomicU32,
 }
 
+/// How long a new image must run before it is confirmed. Past the start of the LoRa radio, so that a crash there still
+/// goes back to the previous image.
+const TRIAL_S: u64 = 15;
+
 fn millis() -> u64 {
     unsafe { sys::esp_timer_get_time() as u64 / 1000 }
 }
@@ -160,7 +223,7 @@ fn download_quiet(d: &Device, start: u64) -> bool {
 fn utc() -> Option<u64> {
     utc_ms().map(|ms| ms / 1000)
 }
-/// Calendar time in milliseconds, once NTP has set the clock.
+/// Calendar time in milliseconds, once NTP or a LoRa bridge has set the clock.
 fn utc_ms() -> Option<u64> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
     (now > 1_700_000_000_000).then_some(now)
@@ -201,7 +264,8 @@ impl Device {
             "ble":s.ble.load(Relaxed) as u8,"ble_links":s.ble_links.load(Relaxed),
             "commit":env!("RELAY_COMMIT"),"build":self.built,
             "mqtt_stack_min":s.mqtt_stack.load(Relaxed),"broker_stack_min":s.broker_stack.load(Relaxed),
-            "tls_probe":s.tls_probe.lock().map(|v| v.clone()).unwrap_or_default()
+            "tls_probe":s.tls_probe.lock().map(|v| v.clone()).unwrap_or_default(),
+            "radio":s.radio.lock().map(|v| v.json()).unwrap_or_default()
         })
     }
 
@@ -213,6 +277,16 @@ impl Device {
             Action::Ota(update) => return ota::start(self.clone(), update),
             Action::TlsProbe(probe) => return tls::start(self.clone(), probe),
             Action::Enroll => return enroll::start(self.clone()),
+            Action::RadioLinks(links) => {
+                *self.status.radio_links.lock().unwrap_or_else(|e| e.into_inner()) = Some(links);
+            }
+            Action::RadioTest(test) => {
+                return self
+                    .status
+                    .radio_commands
+                    .get()
+                    .is_some_and(|c| c.try_send(test).is_ok());
+            }
             job => return self.commands.try_send(job).is_ok(),
         }
         true
@@ -281,6 +355,13 @@ pub fn run() -> anyhow::Result<()> {
     )
     .ok();
     let started = bus.as_mut().and_then(board::starting);
+    // Its chip select first: left floating, the radio took noise for a command while it started.
+    let mut select = PinDriver::output(peripherals.pins.gpio40)?;
+    select.set_high()?;
+    // The radio stays in reset unless the configuration asks for LoRa: most relays have no antenna for it.
+    if !bus.as_mut().is_some_and(|bus| board::hold_radio(bus).is_ok()) {
+        eprintln!("Radio: cannot be held in reset");
+    }
     let mut mac = [0; 6];
     let mut flash_size = 0;
     sys::esp!(unsafe { sys::esp_efuse_mac_get_default(mac.as_mut_ptr()) })?;
@@ -346,7 +427,7 @@ pub fn run() -> anyhow::Result<()> {
     let s = &device.status;
     s.pending.store(slot.state == SlotState::Unverified, Relaxed);
     if slot.state == SlotState::Unverified {
-        println!("Firmware image on trial: confirming in 8 s if healthy, else rolling back");
+        println!("Firmware image on trial: confirming in {TRIAL_S} s if healthy, else rolling back");
     }
     // An image from Politburo that did not confirm itself left the bootloader here.
     let on_trial = slot.state == SlotState::Unverified;
@@ -360,6 +441,22 @@ pub fn run() -> anyhow::Result<()> {
     // Displays are only served with readable settings; a restricted relay could not tell its displays apart.
     if !restricted && let Err(e) = ble::start(device.clone()) {
         eprintln!("BLE unavailable: {e:#}");
+    }
+    let pins = radio::Pins {
+        spi: peripherals.spi2,
+        sclk: peripherals.pins.gpio4,
+        miso: peripherals.pins.gpio5,
+        mosi: peripherals.pins.gpio6,
+        busy: peripherals.pins.gpio7,
+        select,
+        interrupt: peripherals.pins.gpio45,
+    };
+    if !restricted && device.with(|r| r.radio_enabled()) {
+        let links = device.with(|r| r.radio_links());
+        *s.radio_links.lock().unwrap_or_else(|e| e.into_inner()) = Some(links);
+        radio::start(device.clone(), pins);
+    } else {
+        println!("Radio: off");
     }
     let ready = !restricted && wifi.is_ok() && broker.is_ok() && server.is_ok();
     if !ready {
@@ -394,6 +491,7 @@ pub fn run() -> anyhow::Result<()> {
                 device.reboot.store(true, Relaxed);
             }
         }
+        radio::store_content(&device);
         // Fetch display firmware once the network is up, after a URL change or on request from the page.
         if seconds() >= package_check {
             package_check = seconds() + 1;
@@ -433,7 +531,7 @@ pub fn run() -> anyhow::Result<()> {
             server.join().map_err(|_| anyhow::anyhow!("HTTP service panicked"))??;
             anyhow::bail!("HTTP service stopped");
         }
-        if s.pending.load(Relaxed) && seconds() - start >= 8 {
+        if s.pending.load(Relaxed) && seconds() - start >= TRIAL_S {
             let mut ota = EspOta::new()?;
             if cfg!(rollback_probe)
                 || !ready

@@ -24,6 +24,10 @@ pub enum Action {
     Enroll,
     /// Development: TLS handshakes and requests against an HTTPS endpoint, measuring memory.
     TlsProbe(TlsProbe),
+    /// Development: a LoRa link test.
+    RadioTest(crate::radio::RadioTest),
+    /// The LoRa pairings changed: these are all of them.
+    RadioLinks(Vec<crate::lora::LinkConfig>),
     /// Render unsaved content for the page; the device layer answers the request when it is done.
     Preview(Box<crate::RenderInput>),
 }
@@ -147,7 +151,7 @@ impl Error {
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::NotFound | Self::Target => 404,
-            Self::Integrity | Self::Version | Self::Managed => 409,
+            Self::Integrity | Self::Version | Self::Managed | Self::RadioOff | Self::Paired => 409,
             Self::TooLarge => 413,
             Self::Settings | Self::Unsupported => 422,
             Self::Storage => 500,
@@ -226,9 +230,45 @@ impl<S: Store> Relay<S> {
                 action,
             });
         }
+        if let Some(rest) = path
+            .strip_prefix("radio-links")
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            if !authenticated {
+                return Err(Error::Forbidden);
+            }
+            let peer = rest.trim_start_matches('/');
+            let peer = || peer.parse::<DeviceId>().map_err(|_| Error::NotFound);
+            let enabled = self.radio_enabled();
+            match (r.method, rest) {
+                ("GET", "") => (),
+                ("PUT", _) => {
+                    let link = crate::lora::LinkConfig::parse(peer()?, r.body)?;
+                    if !enabled {
+                        return Err(Error::RadioOff);
+                    }
+                    self.add_radio_link(link)?;
+                }
+                ("DELETE", _) => self.remove_radio_link(peer()?)?,
+                _ => return Err(Error::NotFound),
+            }
+            let links = self.radio_links();
+            let shown = links.iter().map(|link| link.sanitized()).collect::<Result<Vec<_>>>()?;
+            if r.method != "GET" {
+                self.event(r.uptime, "LoRa pairings changed");
+                if enabled {
+                    action = Action::RadioLinks(links);
+                }
+            }
+            return Ok(Response {
+                status,
+                body: serde_json::to_vec(&json!({"links":shown}))?,
+                action,
+            });
+        }
         let value = match route {
             ("GET", "status") | ("GET", "diagnostics") => json!({
-                "firmware":VERSION,"device":self.id.to_string(),"wire":wire::VERSION,"uptime_s":r.uptime,
+                "firmware":VERSION,"device":self.id.to_string(),"hostname":s.hostname,"wire":wire::VERSION,"uptime_s":r.uptime,
                 "time_known":r.utc.is_some(),"utc":r.utc,"revision":self.state.revision,"displays":self.display_count(),
                 "mode":self.mode(),
                 "limit":wire::MAX_RECORD_BYTES,
@@ -374,6 +414,36 @@ impl<S: Store> Relay<S> {
                     return Err(Error::Forbidden);
                 }
                 action = Action::TlsProbe(TlsProbe::parse(r.body)?);
+                status = 202;
+                json!({"queued":true})
+            }
+            ("GET" | "PUT", "radio") => {
+                let mut restart = false;
+                if r.method == "PUT" {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Radio {
+                        enabled: bool,
+                    }
+                    let Radio { enabled } = serde_json::from_slice(r.body)?;
+                    if enabled != self.radio_enabled() {
+                        self.store.set_radio_enabled(enabled)?;
+                        self.event(r.uptime, if enabled { "LoRa turned on" } else { "LoRa turned off" });
+                        // The radio's task exists only when the relay starts with LoRa on.
+                        action = Action::Restart;
+                        restart = true;
+                    }
+                }
+                json!({"enabled":self.radio_enabled(),"restart":restart})
+            }
+            ("POST", "radio-test") => {
+                if !authenticated {
+                    return Err(Error::Forbidden);
+                }
+                if !self.radio_enabled() {
+                    return Err(Error::RadioOff);
+                }
+                action = Action::RadioTest(crate::radio::RadioTest::parse(r.body)?);
                 status = 202;
                 json!({"queued":true})
             }

@@ -134,7 +134,7 @@ pub(super) fn start(d: Arc<Device>, probe: TlsProbe) -> bool {
         return false;
     }
     // The probe never writes flash, so its stack can live in PSRAM.
-    let spawned = spawn_with_psram_stack(c"tls-probe", STACK, move || {
+    let spawned = spawn_task(c"tls-probe", STACK, StackIn::Psram, move || {
         run(&d, &probe);
         BUSY.store(false, Relaxed);
     });

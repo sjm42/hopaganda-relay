@@ -9,6 +9,8 @@ const OLED: u8 = 0x3d;
 const LED: u8 = 1 << 6;
 const RESET: u8 = 1 << 5;
 const POWER: u8 = 1 << 3;
+/// The LR2021's reset, active low, on the expander's second port.
+const RADIO_RESET: u8 = 1 << 3;
 const UNUSED: u8 = (1 << 1) | (1 << 2) | (1 << 4);
 /// I2C transaction timeout in ticks (1 ms). The I2C interrupt is not IRAM-safe, so a flash erase or write elsewhere
 /// (OTA, NVS) delays it: at 80 ms an OLED write timed out during such a write and the OLED had to be started again. A
@@ -155,6 +157,12 @@ impl Board {
             return false;
         }
         self.restart_oled(now, &d.status);
+        if d.status.radio_reset.swap(false, Relaxed)
+            && let Some(bus) = &mut self.bus
+            && let Err(e) = reset_radio(bus)
+        {
+            eprintln!("Radio: reset failed ({e})");
+        }
         let screen = &mut self.state;
         screen.last = now;
         if let Some(bus) = &mut self.bus {
@@ -194,6 +202,27 @@ impl Board {
         }
         false
     }
+}
+
+/// Hold the LoRa radio in reset, where it can neither send nor listen.
+pub(super) fn hold_radio(bus: &mut I2cDriver<'_>) -> BusResult {
+    let mut output = [0];
+    let mut direction = [0];
+    bus.write_read(EXPANDER, &[3], &mut output, BUS_TIMEOUT)?;
+    bus.write_read(EXPANDER, &[7], &mut direction, BUS_TIMEOUT)?;
+    bus.write(EXPANDER, &[3, output[0] & !RADIO_RESET], BUS_TIMEOUT)?;
+    bus.write(EXPANDER, &[7, direction[0] & !RADIO_RESET], BUS_TIMEOUT)
+}
+
+/// Reset the LoRa radio and let it start.
+pub(super) fn reset_radio(bus: &mut I2cDriver<'_>) -> BusResult {
+    hold_radio(bus)?;
+    wait(10);
+    let mut output = [0];
+    bus.write_read(EXPANDER, &[3], &mut output, BUS_TIMEOUT)?;
+    bus.write(EXPANDER, &[3, output[0] | RADIO_RESET], BUS_TIMEOUT)?;
+    wait(50);
+    Ok(())
 }
 
 fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResult {
