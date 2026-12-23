@@ -90,7 +90,7 @@ pub(super) fn start_central(d: Arc<Device>, fetch: crate::ImageFetch) -> bool {
             Err(e) => {
                 let wait = task.with(|r| r.relay_image_failed(seconds()));
                 task.status.download_failed.store(true, Relaxed);
-                eprintln!(
+                warnln!(
                     "OTA: relay image {} not fetched: {e:#}; trying again in {wait} s",
                     &hex[..8]
                 );

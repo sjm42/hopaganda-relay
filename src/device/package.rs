@@ -115,7 +115,7 @@ fn store(room: &'static Room, bytes: Vec<u8>, kept: &Kept) -> std::result::Resul
 /// takes about a second; a fetch waits for it.
 pub(super) fn load(d: Arc<Device>) {
     let Some(room) = d.package_room else {
-        println!("Display firmware: no flash partition for it. Flash this relay over USB once to add one");
+        warnln!("Display firmware: no flash partition for it. Flash this relay over USB once to add one");
         d.with(|r| r.set_no_package_room());
         return;
     };
@@ -212,7 +212,7 @@ pub(super) fn start(d: Arc<Device>, source: PackageSource) -> bool {
                 } else {
                     RETRY_S
                 };
-                eprintln!("Display firmware: {message}; trying again in {wait} s");
+                warnln!("Display firmware: {message}; trying again in {wait} s");
                 task.package_retry_at.store((seconds() + wait) as u32, Relaxed);
             }
         }

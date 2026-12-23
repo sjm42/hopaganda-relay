@@ -486,6 +486,14 @@ impl<S: Store> Relay<S> {
             .collect()
     }
 
+    /// A display for people: its name, if it has one, and its ID.
+    fn display_label(&self, id: &str) -> String {
+        match self.displays.list.iter().find(|d| d.id == id) {
+            Some(d) if !d.name.is_empty() => format!("{} ({id})", d.name),
+            _ => id.to_owned(),
+        }
+    }
+
     /// The passkey of an open enrollment window. Closes an expired window.
     pub fn enrolling(&mut self, uptime: u64) -> Option<u32> {
         if self.displays.enrollment.as_ref().is_some_and(|e| uptime >= e.until) {
@@ -787,13 +795,14 @@ impl<S: Store> Relay<S> {
                 });
                 list.push(r);
                 self.displays.failure = None;
-                self.event(uptime, "Content rendered for displays");
+                self.event(uptime, format!("Content revision {revision} drawn for the displays"));
             }
             Ok(_) => {}
             Err(message) if input == current => {
                 self.displays.renderings.clear();
+                let event = format!("Content revision {revision} cannot be drawn: {message}");
                 self.displays.failure = Some((input, revision, message));
-                self.event(uptime, "Content cannot be rendered for displays");
+                self.event(uptime, event);
             }
             Err(_) => {}
         }
@@ -919,13 +928,21 @@ impl<S: Store> Relay<S> {
                     }
                 }
                 self.displays.status_pending.insert(id.clone());
-                self.event(uptime, "Display stored a frame");
+                let label = self.display_label(&id);
+                self.event(
+                    uptime,
+                    format!("Display {label} stored content revision {}", state.revision),
+                );
                 reply(LinkResponse::Ack)
             }
             LinkRequest::Firmware => {
                 if self.firmware_for(&association, &seen).is_some() && self.firmware_busy(&id, uptime) {
                     // The display asks again at its next check-in.
-                    self.event(uptime, "Display firmware waits for another display's transfer");
+                    let label = self.display_label(&id);
+                    self.event(
+                        uptime,
+                        format!("Display {label} waits for firmware: another one is being updated"),
+                    );
                     self.displays.firmware_waited = true;
                     return reply(LinkResponse::Current);
                 }
@@ -1193,7 +1210,7 @@ impl<S: Store> Relay<S> {
             Some(_) => "Display firmware fetched",
             None => "Display firmware loaded",
         };
-        self.event(uptime, event);
+        self.event(uptime, format!("{event}: {text}"));
         Ok(text)
     }
 
@@ -1281,8 +1298,8 @@ impl<S: Store> Relay<S> {
     /// RAM-only, like [`Self::check_display_firmware`].
     pub fn display_firmware_failed(&mut self, message: String, uptime: u64) {
         self.displays.refetch = false;
+        self.event(uptime, format!("Display firmware not fetched: {message}"));
         self.displays.package_error = Some(message);
-        self.event(uptime, "Display firmware fetch failed");
     }
 
     fn hello(
@@ -1343,12 +1360,15 @@ impl<S: Store> Relay<S> {
                 self.command_report(request, state, None, enrollment.failures, Some(display));
             }
             self.saw(&hello, rssi_dbm, uptime, utc);
-            self.event(uptime, "Display enrolled");
+            self.event(
+                uptime,
+                format!("Display {id} paired, {} {}", hello.model, hello.firmware),
+            );
             return (welcome(link::Status::Enrolled, offer), LinkOutcome::Continue);
         }
         if let Some(index) = self.known(address) {
             if self.displays.list[index].id != id {
-                self.event(uptime, "Display claimed another identity");
+                self.event(uptime, format!("Display at {address} claimed to be {id}: refused"));
                 return (LinkResponse::Rejected(Reject::Unknown), LinkOutcome::Continue);
             }
             self.saw(&hello, rssi_dbm, uptime, utc);
@@ -1361,16 +1381,19 @@ impl<S: Store> Relay<S> {
                 }
             {
                 update.installed = true;
-                self.event(uptime, "Display firmware updated");
+                let version = update.version.clone();
+                let label = self.display_label(&id);
+                self.event(uptime, format!("Display {label} now runs firmware {version}"));
             }
             if self.displays.list[index].removing {
+                let label = self.display_label(&id);
                 let mut list = self.displays.list.clone();
                 list.remove(index);
                 if self.commit_displays(list).is_err() {
                     return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
                 }
                 self.displays.seen.remove(&id);
-                self.event(uptime, "Display removed");
+                self.event(uptime, format!("Display {label} removed"));
                 return (
                     welcome(link::Status::Removed, None),
                     LinkOutcome::ForgetOnDisconnect(address),
@@ -1395,14 +1418,15 @@ impl<S: Store> Relay<S> {
                 // sent, so it is not repeated at every check-in.
                 match self.commit_displays(list) {
                     Ok(()) => {
+                        let label = self.display_label(&id);
                         if capabilities {
-                            self.event(uptime, "Display capabilities updated");
+                            self.event(uptime, format!("Display {label} has new capabilities or firmware"));
                         }
                         if reset {
-                            self.event(uptime, "Display told to drop its local settings");
+                            self.event(uptime, format!("Display {label} told to drop its own settings"));
                         }
                         if maintenance {
-                            self.event(uptime, "Display told to enter maintenance");
+                            self.event(uptime, format!("Display {label} told to enter maintenance"));
                         }
                     }
                     Err(_) => {
@@ -1486,7 +1510,8 @@ impl<S: Store> Relay<S> {
         let mut list = self.displays.list.clone();
         list[index].removing = true;
         self.commit_displays(list)?;
-        self.event(uptime, "Display rejected in Politburo: removing it");
+        let label = self.display_label(id);
+        self.event(uptime, format!("Display {label} rejected in Politburo: removing it"));
         Ok(())
     }
 
@@ -1562,6 +1587,25 @@ impl<S: Store> Relay<S> {
     /// `relay/R/display/D/status` for an approved display seen since start. Its frames count as central content
     /// only when they match the frame the relay offers for the central revision it holds; an older frame counts as
     /// none, and Politburo keeps the last confirmed one.
+    /// This relay's own displays in the shape of [`Self::fleet_json`].
+    pub(crate) fn fleet_displays(&self, uptime: u64) -> Vec<Value> {
+        let show = |d: &Association| {
+            let wanted = self.rendering_for(d).map(|r| r.fingerprint);
+            let holds = |state: Option<FrameState>| wanted.zip(state).is_some_and(|(f, s)| s.fingerprint == f);
+            let seen = self.displays.seen.get(&d.id);
+            json!({
+                "id":d.id,"name":d.name,"model":d.model,"firmware":d.firmware,"approved":self.display_approved(&d.id),
+                "build":seen.and_then(|s| s.build.as_ref()).map(short_build),
+                "seen":seen.map(|s| json!({
+                    "ago_s":uptime.saturating_sub(s.uptime_s),"utc":s.utc,"rssi_dbm":s.rssi_dbm,
+                    "battery_mv":s.battery_mv,"power":s.power.map(power_name),
+                    "stored_current":holds(s.stored),"applied_current":holds(s.applied),
+                })),
+            })
+        };
+        self.displays.list.iter().map(show).collect()
+    }
+
     fn display_status(&self, id: &str) -> Option<Vec<u8>> {
         use hopaganda_proto::managed::{DisplayContent, DisplaySettingsState, DisplayStatus, Fingerprint};
         if !self.display_approved(id) {
@@ -1572,8 +1616,8 @@ impl<S: Store> Relay<S> {
         let central = |frame: Option<FrameState>| {
             let revision = self.state.managed.as_ref()?.content?;
             let offered = self.rendering_for(display)?;
-            let frame = frame?;
-            (frame.revision == offered.revision && frame.fingerprint == offered.fingerprint).then_some(revision)
+            // The same picture may have come under another number, as after a new pairing. It is not drawn again.
+            (frame?.fingerprint == offered.fingerprint).then_some(revision)
         };
         let status = DisplayStatus {
             v: hopaganda_proto::managed::VERSION,
@@ -1799,7 +1843,8 @@ impl<S: Store> Relay<S> {
                         }
                         list[index].reset_local = true;
                         self.commit_displays(list)?;
-                        self.event(uptime, "Display asked to drop local settings");
+                        let label = self.display_label(id);
+                        self.event(uptime, format!("Display {label} is to drop its own settings"));
                     }
                     ("POST" | "DELETE", "maintenance") => {
                         if !supported {
@@ -1829,7 +1874,8 @@ impl<S: Store> Relay<S> {
                         }
                         list[index].name = name;
                         self.commit_displays(list)?;
-                        self.event(uptime, "Display renamed");
+                        let label = self.display_label(id);
+                        self.event(uptime, format!("Display renamed: {label}"));
                     }
                     _ => return Err(Error::NotFound),
                 }
@@ -1850,16 +1896,17 @@ impl<S: Store> Relay<S> {
                     .position(|d| d.id == id)
                     .ok_or(Error::NotFound)?;
                 let mut list = self.displays.list.clone();
+                let label = self.display_label(id);
                 if force {
                     let removed = list.remove(index);
                     self.commit_displays(list)?;
                     self.displays.seen.remove(id);
                     self.displays.forget.push(removed.address);
-                    self.event(uptime, "Display forgotten");
+                    self.event(uptime, format!("Display {label} forgotten"));
                 } else {
                     list[index].removing = true;
                     self.commit_displays(list)?;
-                    self.event(uptime, "Display marked for removal");
+                    self.event(uptime, format!("Display {label} is removed at its next check-in"));
                 }
                 Ok((200, json!({"ok":true,"forgotten":force})))
             }

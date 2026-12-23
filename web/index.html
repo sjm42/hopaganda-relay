@@ -27,11 +27,11 @@
     </header>
 
     <nav class="tabs" aria-label="Relay sections">
-      <button type="button" data-tab="overview" aria-current="true">Overview</button>
-      <button type="button" data-tab="content" data-access="content" hidden>Content</button>
-      <button type="button" data-tab="displays" data-access="admin" hidden>Displays</button>
-      <button type="button" data-tab="settings" data-access="admin" hidden>Settings</button>
-      <button type="button" data-tab="tools" data-access="admin" hidden>Maintenance</button>
+      <a href="/" data-tab="overview">Overview</a>
+      <a href="/content" data-tab="content" data-access="content" hidden>Content</a>
+      <a href="/displays" data-tab="displays" data-access="admin" hidden>Displays</a>
+      <a href="/settings" data-tab="settings" data-access="admin" hidden>Settings</a>
+      <a href="/maintenance" data-tab="tools" data-access="admin" hidden>Maintenance</a>
     </nav>
 
     <main>
@@ -43,12 +43,8 @@
         <div class="grid" id="cards"></div>
 
         <article class="panel" data-access="admin" hidden>
-          <h2>Local display</h2>
-          <p>The OLED shows the relay's status, and the code while a display or the relay enrolls.</p>
-          <div class="row">
-            <button type="button" data-job="identify">Identify relay</button>
-            <button type="button" data-job="self-test">Test screen</button>
-          </div>
+          <h2>Relays and displays</h2>
+          <div id="fleet"></div>
         </article>
 
         <article class="panel" data-access="admin" hidden>
@@ -56,6 +52,7 @@
           <p id="managedState"></p>
           <p id="managedCode" class="enroll-code" hidden></p>
           <p id="managedDetail" class="hint"></p>
+          <ul id="managedChain" class="hint" hidden></ul>
           <form class="row" id="managedEnroll" autocomplete="off" hidden>
             <input id="managedUrl" type="url" placeholder="https://politburo.example.net:63749" required
               aria-label="Politburo device address">
@@ -73,6 +70,47 @@
           </form>
         </article>
 
+        <article class="panel" id="lora" data-access="admin" hidden>
+          <h2>LoRa</h2>
+          <p id="loraState"></p>
+          <ul id="radioLinks" hidden></ul>
+          <div class="row">
+            <button type="button" id="pairBridge" class="primary" hidden>Pair a remote relay</button>
+            <button type="button" id="pairRemote" hidden>Make this the remote relay</button>
+            <button type="button" id="pairStop" hidden>Stop</button>
+          </div>
+          <p id="pairState" role="status" hidden></p>
+          <p id="pairOwnCode" class="enroll-code" hidden></p>
+          <form id="pairForm" autocomplete="off" hidden>
+            <label>Relay <select id="pairRelay" required></select></label>
+            <label>Code on its screen
+              <input id="pairCode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
+            <button type="submit" class="primary">Pair</button>
+          </form>
+          <p id="pairHint" class="hint" hidden>On the other relay, hold BOOT for 3 seconds and press it once more. It needs
+            a LoRa antenna, nothing else. Its screen shows the code once it hears this relay.</p>
+          <details id="radioDetails">
+            <summary>Radio</summary>
+            <form id="radioForm" autocomplete="off">
+              <p><strong>Turn this on only with a LoRa antenna attached.</strong> Sending without one can damage the
+                radio. While it is off the radio is held in reset and never sends.</p>
+              <label><input type="checkbox" id="radioEnabled"> This relay has a LoRa antenna; use the radio</label>
+              <p class="hint">Saving a change restarts the relay. Backups leave this out, so a replacement starts with
+                the radio off.</p>
+              <button type="submit">Save</button>
+            </form>
+          </details>
+        </article>
+
+        <article class="panel" data-access="admin" hidden>
+          <h2>Local display</h2>
+          <p>The OLED shows the relay's status, and the code while a display or the relay enrolls.</p>
+          <div class="row">
+            <button type="button" data-job="identify">Identify relay</button>
+            <button type="button" data-job="self-test">Test screen</button>
+          </div>
+        </article>
+
         <article class="panel" data-access="admin" hidden>
           <h2>Recent events</h2>
           <pre id="events"></pre>
@@ -81,6 +119,8 @@
 
       <section id="content" hidden>
         <h1>Default message</h1>
+        <p class="panel notice" id="contentLocked" hidden>Politburo decides what the displays show. You can still preview
+          here.</p>
 
         <article class="panel">
           <label>
@@ -224,8 +264,16 @@
           for the same network or broker.</p>
 
         <form id="config" autocomplete="off">
-          <div id="networks"></div>
+          <p class="panel notice" id="settingsLocked" hidden></p>
+          <article class="panel" id="wifiSource" hidden>
+            <h2>Wi-Fi networks</h2>
+            <label><input type="radio" name="wifi_source" id="wifiCentral" checked> From Politburo</label>
+            <label><input type="radio" name="wifi_source" id="wifiOverride"> Local override</label>
+            <p id="wifiSourceNote"></p>
+          </article>
+          <fieldset id="wifiFields"><div id="networks"></div></fieldset>
 
+          <fieldset id="otherFields">
           <article class="panel">
             <h2>Device</h2>
             <div class="grid">
@@ -358,23 +406,14 @@
             </label>
           </article>
 
+          </fieldset>
+
           <div class="row">
-            <button class="primary" type="submit">Save settings</button>
+            <button class="primary" type="submit" id="saveSettings">Save settings</button>
             <small>Network and time changes restart the relay.</small>
           </div>
         </form>
 
-        <article class="panel">
-          <h2>LoRa radio</h2>
-          <p><strong>Turn this on only with a LoRa antenna attached.</strong> Sending without one can damage the radio.
-            While it is off the radio is held in reset and never sends.</p>
-          <form id="radioForm" autocomplete="off">
-            <label><input type="checkbox" id="radioEnabled"> This relay has a LoRa antenna; use the radio</label>
-            <p class="hint">Saving a change restarts the relay. Backups leave this out, so a replacement starts with the
-              radio off.</p>
-            <button type="submit" class="primary">Save</button>
-          </form>
-        </article>
       </section>
 
       <section id="tools" hidden>

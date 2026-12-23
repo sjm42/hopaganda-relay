@@ -3,7 +3,7 @@
 //! the administrator started here, or to answer one after being told to. The task never touches flash: its stack is in
 //! PSRAM.
 use super::*;
-use crate::{Exchange, lora::*, radio::*};
+use crate::{Exchange, lora::*, pairing::is_pairing_packet, radio::*};
 use embedded_hal::{
     digital::{ErrorType, InputPin, OutputPin},
     spi::SpiBus,
@@ -864,7 +864,7 @@ impl Radio {
             End::NoAnswer => {
                 report.failed += 1;
                 report.state = "no answer";
-                eprintln!("Radio: relay {peer}: no answer after {took} ms");
+                warnln!("Radio: relay {peer}: no answer after {took} ms");
             }
         }
         let Side::Bridge(bridge) = &mut link.end else {
@@ -892,7 +892,7 @@ impl Radio {
             heard,
             bundle,
         };
-        d.with(|r| r.remote_heard(remote, exchange, utc_ms()));
+        d.with(|r| r.remote_heard(remote, exchange, seconds(), utc_ms()));
         Ok(true)
     }
 
@@ -929,7 +929,7 @@ impl Radio {
                             }
                             None if millis() >= end => {
                                 bridge.timeout();
-                                println!("Radio: no answer from relay {} within {ms} ms", link.config.peer);
+                                warnln!("Radio: no answer from relay {} within {ms} ms", link.config.peer);
                                 break;
                             }
                             None => (),
@@ -1020,6 +1020,7 @@ fn run(d: &Device, mut radio: Radio, commands: &Receiver<RadioTest>) {
         return fail(d, "No device ID");
     };
     loop {
+        rest(d, &mut radio);
         // Setting up can fail once in a while, so try until it works. The board task resets the chip meanwhile.
         match block_on(configure(&mut radio.chip)) {
             Ok(firmware) => radio.report.firmware = firmware,
@@ -1033,8 +1034,9 @@ fn run(d: &Device, mut radio: Radio, commands: &Receiver<RadioTest>) {
         }
         println!("Radio: listening on {FREQUENCY_HZ} Hz");
         let error = match block_on(serve(d, &mut radio, commands, id)) {
-            Ok(true) => "Restart asked for".into(),
-            Ok(false) => return,
+            Ok(Left::Restart) => "Restart asked for".into(),
+            Ok(Left::Rest) => continue,
+            Ok(Left::End) => return,
             Err(e) => format!("{e:?}"),
         };
         // Writing flash stalls this task for longer than the driver waits for some answers, so errors do happen: set
@@ -1051,8 +1053,31 @@ fn run(d: &Device, mut radio: Radio, commands: &Receiver<RadioTest>) {
     }
 }
 
-/// Listen, answer and test. Returns whether a restart was asked for.
-async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me: DeviceId) -> RadioResult<bool> {
+/// Wait while nobody wants the radio, with it in reset.
+fn rest(d: &Device, radio: &mut Radio) {
+    if d.status.radio_wanted.load(Relaxed) {
+        return;
+    }
+    println!("Radio: off");
+    d.status.radio_rest.store(true, Relaxed);
+    radio.publish(d, "off");
+    while !d.status.radio_wanted.load(Relaxed) {
+        wait(200);
+    }
+    // The board task releases it within this second.
+    d.status.radio_reset.store(true, Relaxed);
+    wait(1000);
+}
+
+/// Why the radio stopped listening.
+enum Left {
+    Restart,
+    Rest,
+    End,
+}
+
+/// Listen, answer and test.
+async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me: DeviceId) -> RadioResult<Left> {
     let DeviceId([.., a, b, c]) = me;
     let id = [a, b, c];
     let mut reported = 0;
@@ -1074,9 +1099,12 @@ async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me
                 measure(d, radio, id, (&sizes, count, power_dbm)).await?;
                 reported = 0;
             }
-            Ok(RadioTest::Restart) => return Ok(true),
+            Ok(RadioTest::Restart) => return Ok(Left::Restart),
             Err(TryRecvError::Empty) => (),
-            Err(TryRecvError::Disconnected) => return Ok(false),
+            Err(TryRecvError::Disconnected) => return Ok(Left::End),
+        }
+        if !d.status.radio_wanted.load(Relaxed) {
+            return Ok(Left::Rest);
         }
         let links = d.status.radio_links.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(links) = links {
@@ -1090,6 +1118,13 @@ async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me
             radio.levels.clear();
             let (rssi, snr) = (packet.signal.rssi_dbm, f32::from(packet.signal.snr_quarters) / 4.0);
             match TestPacket::decode(&packet.bytes) {
+                _ if is_pairing_packet(&packet.bytes) => {
+                    let now = millis();
+                    if let Some(answer) = d.with(|r| r.radio_pairing_packet(&packet.bytes, rssi, now)) {
+                        wait(ANSWER_DELAY_MS);
+                        radio.send(&answer, *POWER_DBM.end()).await?;
+                    }
+                }
                 Some(question) if question.answer.is_none() => {
                     let from = question.from.map(|b| format!("{b:02x}")).concat();
                     println!(
@@ -1123,6 +1158,13 @@ async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me
             {
                 radio.report.noise.add(noise);
             }
+        }
+        if let Some(packet) = d.with(|r| r.radio_pairing_poll(millis())) {
+            radio.send(&packet, *POWER_DBM.end()).await?;
+        }
+        // The other relay waits for the next step of the pairing.
+        if d.with(|r| r.radio_pairing_busy()) {
+            continue;
         }
         if radio.exchange(d).await? {
             reported = 0;

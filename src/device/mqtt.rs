@@ -55,10 +55,10 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                 if d.broker_changed.swap(false, Relaxed) {
                     backoff = 1;
                 }
-                // A central Wi-Fi set on trial that has not reached the broker: back to the last working set.
+                // A Wi-Fi set on trial that has not reached the broker: back to the last working set.
                 if d.with(|r| r.wifi_revert_due(seconds())) {
-                    println!(
-                        "Wi-Fi: the central profiles did not reach the broker in {} min; restarting on the last \
+                    warnln!(
+                        "Wi-Fi: the new networks did not reach the broker in {} min; restarting on the last \
                          working set",
                         crate::managed::WIFI_TRIAL_S / 60
                     );
@@ -93,7 +93,7 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                 if d.broker_changed.load(Relaxed) {
                     println!("MQTT: {what} ({reason}); connecting again");
                 } else {
-                    println!(
+                    warnln!(
                         "MQTT: {what} ({reason}); next attempt in {:.1} s",
                         delay as f32 / 1000.0
                     );
@@ -224,7 +224,7 @@ unsafe extern "C" fn packet(context: *mut c_void, _: sys::esp_event_base_t, id: 
             retained: rx.retained,
         };
         if rx.inbound.try_send(message).is_err() {
-            println!("MQTT: input queue full, publication dropped");
+            warnln!("MQTT: input queue full, publication dropped");
         }
     }
 }
@@ -364,7 +364,7 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
             if !d.status.online.load(Relaxed) {
                 let granted = optional.is_some() && !state.optional_refused.load(Acquire);
                 if optional.is_some() && !granted {
-                    println!("MQTT: the broker refused relay commands; pairing from Politburo needs Politburo 1.4.0");
+                    warnln!("MQTT: the broker refused relay commands; pairing from Politburo needs Politburo 1.4.0");
                 }
                 d.with(|r| r.remote_pairing = granted);
             }

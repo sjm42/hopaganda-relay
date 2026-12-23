@@ -184,7 +184,7 @@ fn run(d: &Device, p: &TlsProbe) {
             }
             Err(e) => {
                 failed += 1;
-                println!("TLS probe {i}/{}: {target} failed: {e:#}", p.count);
+                warnln!("TLS probe {i}/{}: {target} failed: {e:#}", p.count);
                 last = json!({"error":format!("{e:#}")});
             }
         }

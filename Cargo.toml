@@ -1,6 +1,6 @@
 [package]
 name = "hopaganda-relay"
-version = "2.0.0"
+version = "2.1.0"
 authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
 resolver = "3"
@@ -18,6 +18,8 @@ sha2 = "0.11"
 hmac = "0.13"
 aes = "0.9"
 ccm = "0.6"
+# The password-authenticated key exchange for pairing relays over LoRa with a six-digit code.
+spake2 = "0.4"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]

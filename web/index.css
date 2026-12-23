@@ -129,20 +129,22 @@ body {
   overflow: auto;
 }
 
-.tabs button {
-  background: none;
-  color: inherit;
-  border: 0;
+.tabs a {
+  padding: 10px 13px;
   border-bottom: 3px solid transparent;
+  color: inherit;
+  font-size: 15px;
+  font-weight: 650;
+  text-decoration: none;
   white-space: nowrap;
 }
 
-.tabs button[aria-current="true"] {
+.tabs a[aria-current="page"] {
   border-color: var(--accent);
   color: var(--accent);
 }
 
-.tabs button:hover {
+.tabs a:hover {
   background: #e8e1d7;
 }
 
@@ -232,7 +234,8 @@ textarea {
   font-weight: 400;
 }
 
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="radio"] {
   display: inline;
   width: auto;
   accent-color: var(--accent);
@@ -403,4 +406,62 @@ table.markup td {
   padding-left: 20px;
   color: var(--warning, #9a5b00);
   font-size: 14px;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+fieldset:disabled {
+  opacity: 0.7;
+}
+
+fieldset:disabled :disabled {
+  background: var(--background);
+  opacity: 1;
+}
+
+.panel.notice {
+  border-color: #ecd3a6;
+  background: #fdf5e6;
+}
+
+#fleet section {
+  margin-top: 18px;
+}
+
+h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table.fleet {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+table.fleet th,
+table.fleet td {
+  padding: 8px 14px 8px 0;
+  border-top: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+table.fleet tr:first-child th {
+  border-top: 0;
+  color: var(--muted);
 }

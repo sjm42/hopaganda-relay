@@ -167,6 +167,10 @@ struct Status {
     radio: Mutex<radio::Report>,
     /// Ask the board task to reset the radio.
     radio_reset: AtomicBool,
+    /// Ask the board task to hold the radio in reset.
+    radio_rest: AtomicBool,
+    /// Whether the radio may run: the configuration asks for it, or somebody is pairing this relay over LoRa.
+    radio_wanted: AtomicBool,
     /// Uptime of the latest answer from an NTP server, in seconds; 0 before the first.
     ntp_at: AtomicU32,
     /// This remote relay has been in touch with its bridge since the start.
@@ -466,7 +470,9 @@ pub fn run() -> anyhow::Result<()> {
     drop(ota);
     package::load(device.clone());
     let user = PinDriver::input(peripherals.pins.gpio46, Pull::Floating)?;
-    let mut board = board::Board::new(user, bus, s, started);
+    // BOOT too is an ordinary button once the chip has started.
+    let boot = PinDriver::input(peripherals.pins.gpio0, Pull::Up)?;
+    let mut board = board::Board::new((user, boot), bus, s, started);
     // The bridge this relay is paired with, by the mark of the pairing, and whether an earlier run reached it.
     let mut bridge = device.with(|r| r.bridge_mark());
     let reached = bridge.is_some() && maintenance.as_ref().and_then(storage::reached_bridge) == bridge;
@@ -478,7 +484,7 @@ pub fn run() -> anyhow::Result<()> {
     if !restricted && let Err(e) = ble::start(device.clone()) {
         eprintln!("BLE unavailable: {e:#}");
     }
-    let pins = radio::Pins {
+    let mut pins = Some(radio::Pins {
         spi: peripherals.spi2,
         sclk: peripherals.pins.gpio4,
         miso: peripherals.pins.gpio5,
@@ -486,11 +492,11 @@ pub fn run() -> anyhow::Result<()> {
         busy: peripherals.pins.gpio7,
         select,
         interrupt: peripherals.pins.gpio45,
-    };
-    if !restricted && device.with(|r| r.radio_enabled()) {
+    });
+    let mut radio_enabled = !restricted && device.with(|r| r.radio_enabled());
+    if radio_enabled {
         let links = device.with(|r| r.radio_links());
         *s.radio_links.lock().unwrap_or_else(|e| e.into_inner()) = Some(links);
-        radio::start(device.clone(), pins);
     } else {
         println!("Radio: off");
     }
@@ -531,6 +537,16 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
         radio::store_record(&device);
+        if let Some(links) = device.with(|r| r.store_radio_pairing(millis())) {
+            println!("Radio: paired over LoRa");
+            radio_enabled = true;
+            *s.radio_links.lock().unwrap_or_else(|e| e.into_inner()) = Some(links);
+        }
+        let wanted = !restricted && (radio_enabled || device.with(|r| r.radio_pairing_open(millis())));
+        s.radio_wanted.store(wanted, Relaxed);
+        if wanted && let Some(pins) = pins.take() {
+            radio::start(device.clone(), pins);
+        }
         // Settings that came over LoRa and need a restart. Give the bridge time to send the rest and hear about them.
         if device.with(|r| r.via_bridge() && std::mem::take(&mut r.intake.restart_wanted)) {
             settings_restart = Some(seconds() + 20);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use crate::managed::Mode;
+use crate::{lora::Role, managed::Mode};
 use esp_idf_svc::hal::gpio::Input;
 use sys::EspError;
 
@@ -27,6 +27,7 @@ const SLOW_RETRY_MS: u64 = 60_000;
 
 pub(super) struct Board {
     user: PinDriver<'static, Input>,
+    boot: PinDriver<'static, Input>,
     bus: Option<I2cDriver<'static>>,
     outputs: u8,
     state: Screen,
@@ -35,12 +36,47 @@ pub(super) struct Board {
     failures: u32,
 }
 
+/// How long BOOT must be held to ask for pairing over LoRa, and how long the question about the antenna waits.
+const BOOT_HOLD_MS: u64 = 3000;
+const ANTENNA_MS: u64 = 15_000;
+
+/// A button without its bounces.
 #[derive(Default)]
-struct Screen {
+struct Button {
     raw: bool,
     pressed: bool,
     edge: u64,
     began: u64,
+}
+
+impl Button {
+    /// Whether it was just pressed or let go.
+    fn changed(&mut self, down: bool, now: u64) -> bool {
+        if self.raw != down {
+            self.raw = down;
+            self.edge = now;
+        }
+        if now - self.edge < 50 || down == self.pressed {
+            return false;
+        }
+        self.pressed = down;
+        if down {
+            self.began = now;
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Screen {
+    user: Button,
+    boot: Button,
+    /// This press of BOOT has had its effect.
+    boot_done: bool,
+    /// Until then another press of BOOT says that there is a LoRa antenna.
+    antenna: u64,
+    /// Why BOOT did nothing, and until when that is shown.
+    refused: (&'static str, u64),
     confirm: u64,
     awake: u64,
     identify: u64,
@@ -76,7 +112,7 @@ pub(super) fn starting(bus: &mut I2cDriver<'_>) -> Option<u8> {
 impl Board {
     /// `started` holds the expander outputs when [`starting`] brought the OLED up already.
     pub fn new(
-        user: PinDriver<'static, Input>,
+        (user, boot): (PinDriver<'static, Input>, PinDriver<'static, Input>),
         mut bus: Option<I2cDriver<'static>>,
         s: &Status,
         started: Option<u8>,
@@ -92,12 +128,13 @@ impl Board {
                 Ok(()) => s.oled.store(true, Relaxed),
                 Err(e) => {
                     failures = 1;
-                    eprintln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
+                    warnln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
                 }
             }
         }
         Self {
             user,
+            boot,
             bus,
             outputs,
             state: Screen::default(),
@@ -130,7 +167,7 @@ impl Board {
             }
             Err(e) => {
                 if self.failures == 0 {
-                    eprintln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
+                    warnln!("OLED: start failed ({e}); trying again every {} s", RETRY_MS / 1000);
                 }
                 self.failures += 1;
             }
@@ -144,6 +181,9 @@ impl Board {
         // sheet 9). BOOT on GPIO0 is the opposite.
         if screen.button(self.user.is_high(), now, d) {
             return true;
+        }
+        if !d.restricted {
+            screen.boot(self.boot.is_low(), now, d);
         }
         if let Some(action) = action {
             screen.awake = now;
@@ -162,6 +202,12 @@ impl Board {
             && let Err(e) = reset_radio(bus)
         {
             eprintln!("Radio: reset failed ({e})");
+        }
+        if d.status.radio_rest.swap(false, Relaxed)
+            && let Some(bus) = &mut self.bus
+            && let Err(e) = hold_radio(bus)
+        {
+            eprintln!("Radio: cannot be held in reset ({e})");
         }
         let screen = &mut self.state;
         screen.last = now;
@@ -193,7 +239,7 @@ impl Board {
             if s.oled.load(Relaxed)
                 && let Err(e) = screen.show(bus, d, now, timeout)
             {
-                eprintln!("OLED: write failed ({e}); starting it again");
+                warnln!("OLED: write failed ({e}); starting it again");
                 s.oled.store(false, Relaxed);
                 if s.recovery.load(Relaxed) {
                     d.print_setup();
@@ -256,26 +302,66 @@ fn initialize(bus: &mut I2cDriver<'_>, outputs: &mut u8, s: &Status) -> BusResul
 
 impl Screen {
     fn button(&mut self, down: bool, now: u64, d: &Device) -> bool {
-        if self.raw != down {
-            self.raw = down;
-            self.edge = now;
-        }
-        if now - self.edge < 50 || down == self.pressed {
+        if !self.user.changed(down, now) {
             return false;
         }
-        self.pressed = down;
         self.awake = now;
+        let held = now - self.user.began;
         if down {
-            self.began = now;
+            // Nothing yet: what it means depends on how long it is held.
         } else if self.confirm > now {
             self.confirm = 0;
             return true;
-        } else if now - self.began >= 10000 {
+        } else if held >= 10000 {
             self.confirm = now + 8000;
-        } else if now - self.began >= 3000 {
+        } else if held >= 3000 {
             d.request_ap.store(true, Relaxed);
         }
         false
+    }
+
+    /// BOOT pairs this relay with a bridge over LoRa: hold it for three seconds, then press it once more to say that an
+    /// antenna is attached. Held during the pairing it ends that. Shorter presses do nothing at all.
+    fn boot(&mut self, down: bool, now: u64, d: &Device) {
+        let changed = self.boot.changed(down, now);
+        if changed && self.boot.pressed {
+            self.boot_done = self.antenna > now;
+            if self.boot_done {
+                self.antenna = 0;
+                self.awake = now;
+                println!("BOOT: LoRa antenna confirmed, pairing");
+                if let Err(e) = d.with(|r| r.start_radio_pairing(Role::Remote, now)) {
+                    self.refuse(e, now);
+                }
+            }
+        }
+        if !self.boot.pressed || self.boot_done || now - self.boot.began < BOOT_HOLD_MS {
+            return;
+        }
+        self.boot_done = true;
+        self.awake = now;
+        let refused = d.with(|r| {
+            if r.radio_pairing_open(now) {
+                r.stop_radio_pairing();
+                return None;
+            }
+            Some(r.can_pair_radio(Role::Remote))
+        });
+        match refused {
+            None => println!("BOOT: pairing over LoRa ended"),
+            Some(Ok(())) => self.antenna = now + ANTENNA_MS,
+            Some(Err(e)) => self.refuse(e, now),
+        }
+    }
+
+    fn refuse(&mut self, e: Error, now: u64) {
+        let why = match e {
+            Error::Paired => "This relay is paired\nover LoRa already.\nEnd that on its page.",
+            Error::Managed => "Politburo manages\nthis relay.",
+            _ => "It cannot start.",
+        };
+        warnln!("BOOT: no pairing over LoRa: {e:?}");
+        self.refused = (why, now + 8000);
     }
 
     fn show(&mut self, bus: &mut I2cDriver<'_>, d: &Device, now: u64, timeout: u32) -> BusResult {
@@ -285,13 +371,16 @@ impl Screen {
         // An enrollment wakes the screen: its code is for whoever stands at the relay.
         let (enrollment, enrolling) = d.with(|r| (r.enrollment_screen(suffix, seconds()), r.enrolling(seconds())));
         let visit = d.visit_screen();
-        if enrollment.is_some() || enrolling.is_some() || visit.is_some() {
+        let pairing = d.with(|r| r.radio_pairing_screen(now));
+        if enrollment.is_some() || enrolling.is_some() || visit.is_some() || pairing.is_some() {
             self.awake = now;
         }
         let sleep = timeout > 0
             && now - self.awake >= u64::from(timeout) * 1000
             && !recovery
-            && [self.confirm, self.identify, self.check].iter().all(|&end| end <= now);
+            && [self.confirm, self.identify, self.check, self.antenna, self.refused.1]
+                .iter()
+                .all(|&end| end <= now);
         if sleep != self.sleeping {
             bus.write(OLED, &[0, if sleep { 0xae } else { 0xaf }], BUS_TIMEOUT)?;
             self.sleeping = sleep;
@@ -301,6 +390,12 @@ impl Screen {
         }
         let status = if self.confirm > now {
             "FACTORY RESET?\nPress USER again\nor wait to cancel".into()
+        } else if self.antenna > now {
+            "PAIR OVER LORA?\n\nPress BOOT again if a\nLoRa ANTENNA is\nattached.\n\nOr wait to cancel".into()
+        } else if self.refused.1 > now {
+            format!("PAIR OVER LORA\n\n{}", self.refused.0)
+        } else if let Some(screen) = pairing {
+            screen
         } else if d.restricted || recovery && self.identify <= now {
             let heading = if d.restricted {
                 "Storage error\nHold USER 10s\nfor reset"

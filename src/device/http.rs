@@ -114,9 +114,15 @@ async fn serve(d: Arc<Device>) -> anyhow::Result<()> {
     }
 }
 
+/// The page's tabs have addresses of their own, so that a reload or a bookmark returns to one. The page is the same.
+const TABS: [&str; 4] = ["/content", "/displays", "/settings", "/maintenance"];
+
 fn router(d: Arc<Device>) -> Router {
     let mut app = Router::new();
-    for &(path, mime, gzip) in ASSETS {
+    let tabs = ASSETS[..1]
+        .iter()
+        .flat_map(|&(_, mime, page)| TABS.map(|path| (path, mime, page)));
+    for (path, mime, gzip) in ASSETS.iter().copied().chain(tabs) {
         app = app.route(
             path,
             get(move |headers: HeaderMap| async move {

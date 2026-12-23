@@ -45,8 +45,18 @@ credentials on an untrusted network.
   22 dBm, default 22. `{"restart":true}` resets the radio and sets it up again. Test packets are neither encrypted nor
   authenticated and carry no content. Status shows the radio, the noise level, the time on air since the start, the
   radio's supply voltage before and after sending, and the latest results under `radio`.
-- `PUT /radio-links/<device ID>` pairs this relay with that one over LoRa, or changes their pairing, an experiment that
-  requires the admin token: `{"role":"bridge","key":"<64 hex digits>"}` on the relay that has the network, and
+- **Pairing two relays over LoRa** takes a code, on the page under Overview or here, with the admin token.
+  `POST /radio-pairing` with `{"role":"bridge"}` makes this relay call for 5 minutes; its radio must be on. The other relay
+  listens after BOOT was held for 3 seconds and pressed again within 15, or after `{"role":"remote"}` on it. Either says
+  that a LoRa antenna is attached, and starts the radio for the time being. Once it hears a call it shows a six-digit
+  code. `PUT /radio-pairing` with `{"relay":"<device ID>","code":"012345"}` on the bridge pairs them, and the remote
+  relay's radio stays on from then on. A wrong code brings a new one, three in all.
+  `GET /radio-pairing` has the `state` (`calling`, `listening`, `code`, `checking`, `paired`, `ended`), the relays `found`
+  or the `code`, and the last `trouble`; `DELETE` stops. BOOT and `"role":"remote"` answer to a relay that is neither
+  paired over LoRa nor managed, else 409. The code is the password of a key exchange (SPAKE2): the key itself is new,
+  random and never sent, and a recording does not reveal the code. `src/pairing.rs` has the packets.
+- `PUT /radio-links/<device ID>` pairs this relay with that one over LoRa with a key of your own, or changes their pairing.
+  It is for development and requires the admin token: `{"role":"bridge","key":"<64 hex digits>"}` on the relay that has the network, and
   `"role":"remote"` with the same key and the bridge's device ID on the other. **A bridge has up to 8 remote relays, a
   remote relay one bridge**; anything else answers 409. Use a different key for each remote relay, so that a stolen one
   gives away its own only. Optional: `power_dbm` (−10 to 22, default 22), `interval_s` (10 to 86400, default 300), how
@@ -135,7 +145,8 @@ takes effect at the next check-in, without a restart.
 2. **Content** edits the welcome fallback and relay default separately. Select a supported template, enter text, inspect encoded Postcard size and warnings and submit. Acknowledge persistence immediately after success.
 3. **Displays** lists bound displays with their last check-in and opens the enrollment window. Later show desired, transferred and applied revisions, error, power and refresh reason. Do not list the OLED. Framebuffer previews are deferred.
 4. **Settings** includes Wi-Fi priority, IP, hostname, time, optional MQTT, authentication, local input enablement, OLED timeout, welcome and development OTA. Reconnect or reboot after network changes. Restart MQTT within its service. Apply content and display settings live where practical.
-5. **Recent events** shows up to 64 events with uptime in seconds. Keep network credentials and key material out of diagnostics.
+5. **Recent events** shows up to 64 events since the start, with their time. The page works that out from the uptime, so
+   it is right for events from before the clock was set too. Keep network credentials and key material out of diagnostics.
 
 ## Routes
 
@@ -163,12 +174,14 @@ Prefix `/api/v1`. JSON unless explicitly transferring an archive. The following 
 | GET `/displays/{id}` | Later, desired state and delivery progress |
 | GET, PUT, DELETE `/displays/{id}/content` | Later, individual override. Delete restores inheritance. |
 | POST `/displays/{id}/content/blank` | Later, deliberately blank one sign |
-| GET `/events`, GET `/diagnostics` | Local events and downloadable sanitized report |
+| PUT `/wifi-override` | On a managed relay, other Wi-Fi networks than Politburo's: `{"profiles":[…]}` as in `/settings`, at least one. Restarts the relay. Undone unless it reaches Politburo within 10 minutes |
+| GET `/events`, GET `/diagnostics` | Local events as `[uptime in seconds, text]`, and downloadable sanitized report |
+| GET `/fleet` | This relay (`own`) and those behind it over LoRa (`remotes`), each with its displays: name, approval, firmware, the last check-in and whether it shows the current content. `displays` is null for a remote relay not heard from since the start |
 | POST `/identify`, POST `/self-test` | Identify relay or start a bounded hardware check |
 | POST `/ota` | Start authorized URL-based update |
 | POST `/backup`, POST `/restore` | Download a full backup or restore it to the original relay. |
 | POST `/restore/replacement` | Take over the identity, displays and configuration of the relay in the archive. |
-| GET `/managed` | Mode, Politburo device URL and pinned fingerprint, the enrollment attempt (URL, code, step, reason, retry trouble, expiry) and `backup`: whether Politburo holds the current archive or refused it, and the last upload result |
+| GET `/managed` | Mode, Politburo device URL and pinned fingerprint, the enrollment attempt (URL, code, step, reason, retry trouble, expiry) and `backup`: whether Politburo holds the current archive or refused it, and the last upload result. `remotes` lists the relays that enroll along with this one over LoRa: `relay`, `hostname` and the names of its `displays`, both null until it has been heard from |
 | POST `/managed/enroll` | Start enrolling with `{"url":"https://host:port"}`; 409 while managed and not revoked |
 | POST `/managed/cancel` | End a running enrollment attempt |
 | POST `/managed/decommission` | Leave managed mode with `{"confirm":"<relay ID>"}`; 422 on a mismatch |
@@ -227,8 +240,16 @@ record whose BLE settings would not fit the link for an approved display's name,
 publishing. Display firmware then comes only from Politburo, so the local package URL is cleared. Hostname,
 NTP and Wi-Fi changes restart the relay after it has reported them and published `offline`. A new Wi-Fi set is on
 trial: if the relay has not reached the broker within 10 minutes of starting, it restarts on the last working set
-and reports `"wifi":"reverted"` until a new settings revision arrives. A Wi-Fi repair through the recovery AP
-reports `"wifi":"override"` until the next revision. The display package the record names is fetched from
+and reports `"wifi":"reverted"` until a new settings revision arrives.
+
+A local Wi-Fi override, `PUT /wifi-override` or the profiles saved through the recovery AP, replaces Politburo's
+networks and nothing else. It is on the same trial: an override that has not reached the broker 10 minutes after the
+restart is undone, and the relay reports what it did before. One that has reports `"wifi":"override"` and stays until
+the next settings revision. `/status` shows this as `wifi`: its `source` (`central`, `override` or `reverted`), whether
+the networks are on `trial`, and whether the last override `failed`. It is null where the networks are the relay's own,
+as on a standalone or remote relay.
+
+The display package the record names is fetched from
 `GET /device/v1/firmware/{sha256}` with the pinned certificate and device token into RAM, checked against the size
 and digest the record gives and against its header, then offered to approved displays running an older version; the
 local offer and force switches do not apply. A display that does not announce the managed feature (128) is also

@@ -16,6 +16,7 @@ pub mod lora;
 pub use device::run;
 pub mod managed;
 pub mod package;
+pub mod pairing;
 pub mod radio;
 mod remotes;
 pub use remotes::{Exchange, RemotePublication, RemotesJob};
@@ -29,7 +30,10 @@ use hopaganda_proto::{
 };
 use serde::{Deserialize, Serialize};
 use settings::Settings;
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+};
 
 pub use api::{Action, OtaRequest, Request, Response, TlsProbe, ota_allowed};
 pub use displays::{
@@ -203,7 +207,8 @@ pub struct Relay<S> {
     store: S,
     id: DeviceId,
     state: Snapshot,
-    events: VecDeque<(u64, &'static str)>,
+    /// What happened lately and at which uptime. In RAM only.
+    events: VecDeque<(u64, Cow<'static, str>)>,
     displays: displays::Displays,
     /// Tokens already checked against the settings, by SHA-256: whether each is the admin and the content token.
     /// Hashed tokens take a tenth of a second to check. Cleared when settings change.
@@ -231,6 +236,8 @@ pub struct Relay<S> {
     remotes: remotes::Remotes,
     /// Remote relay: what its bridge has heard. In RAM only.
     reports: remotes::Reports,
+    /// A pairing over LoRa under way or just ended. In RAM only.
+    pairing: Option<pairing::Pairing>,
 }
 
 impl<S: Store> Relay<S> {
@@ -265,6 +272,7 @@ impl<S: Store> Relay<S> {
             build: None,
             remotes: remotes::Remotes::default(),
             reports: remotes::Reports::default(),
+            pairing: None,
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;
@@ -274,11 +282,11 @@ impl<S: Store> Relay<S> {
         Ok(relay)
     }
 
-    fn event(&mut self, uptime: u64, detail: &'static str) {
+    fn event(&mut self, uptime: u64, detail: impl Into<Cow<'static, str>>) {
         if self.events.len() == 64 {
             self.events.pop_front();
         }
-        self.events.push_back((uptime, detail));
+        self.events.push_back((uptime, detail.into()));
     }
 
     fn record(&self, state: &Snapshot) -> Result<Vec<u8>> {
@@ -474,7 +482,7 @@ impl<S: Store> Relay<S> {
         self.commit(next)?;
         if decision == Decision::Replace {
             self.content_changed = true;
-            self.event(uptime, "Default persisted");
+            self.event(uptime, format!("New content stored, revision {}", self.state.revision));
         }
         self.report_pending = true;
         Ok(decision)

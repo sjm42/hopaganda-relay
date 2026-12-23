@@ -145,6 +145,18 @@ impl fmt::Debug for LinkConfig {
 }
 
 impl LinkConfig {
+    pub fn new(role: Role, peer: DeviceId, key: &[u8; 32]) -> Self {
+        LinkConfig {
+            role,
+            peer: peer.to_string(),
+            key: crate::backup::hex(key),
+            power_dbm: full_power(),
+            interval_s: default_interval(),
+            piece: default_piece(),
+            drop_percent: 0,
+        }
+    }
+
     /// The pairing with `peer` that `body` asks for. The body may leave the peer out.
     pub fn parse(peer: DeviceId, body: &[u8]) -> Result<Self> {
         let mut config: Self = serde_json::from_slice(body)?;
@@ -286,7 +298,7 @@ pub fn is_link_packet(packet: &[u8]) -> bool {
 }
 
 /// Compare without revealing by the time taken how much matched.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 

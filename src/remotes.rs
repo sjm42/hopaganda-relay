@@ -18,9 +18,10 @@ use hopaganda_proto::{
     managed::{
         self as central, Availability, Decision, DisplayStatus, ErrorCode, ErrorReply, Fingerprint, LinkStatus,
         PairingReply, PairingRequest, RelayCommand, RelayStatus, RemoteDetails, RemoteEnrollment, RemoteLink,
-        RemoteList, RemotePairing, RemoteReply, RemoteState,
+        RemoteList, RemoteOffer, RemotePairing, RemoteReply, RemoteState,
     },
 };
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
@@ -128,6 +129,14 @@ impl RemoteRelay {
             failures: 0,
             online: None,
             online_published: None,
+        }
+    }
+
+    /// The relay for people: its hostname, once known, and its ID.
+    fn label(&self) -> String {
+        match self.details.as_ref().map(|details| details.import.hostname.as_str()) {
+            Some(name) if !name.is_empty() => format!("{name} ({})", self.link.relay),
+            _ => self.link.relay.to_string(),
         }
     }
 
@@ -288,6 +297,12 @@ pub(crate) struct Remotes {
     retry_at: u64,
 }
 
+impl Remotes {
+    pub(crate) fn any(&self) -> bool {
+        !self.relays.is_empty()
+    }
+}
+
 /// A request about remote relays, to run off the relay lock.
 pub struct RemotesJob {
     pub to: Listener,
@@ -360,6 +375,80 @@ impl<S: Store> Relay<S> {
             None if self.remotes.unsupported => Footing::Mirror,
             None | Some(RemoteState::Unknown | RemoteState::Elsewhere) => Footing::Hold,
         }
+    }
+
+    /// The remote relays as they go into this relay's enrollment request.
+    pub(crate) fn remote_offers(&self) -> Vec<RemoteOffer> {
+        let offers = self.remotes.relays.iter().map(|remote| RemoteOffer {
+            link: remote.link,
+            details: remote.details.clone(),
+        });
+        offers.collect()
+    }
+
+    /// The same for the administrator, before and while this relay enrolls. A remote relay without `displays` has not
+    /// been heard from since the start.
+    pub(crate) fn remote_chain(&self) -> Vec<Value> {
+        let remotes = self.remotes.relays.iter().map(|remote| {
+            let import = remote.details.as_ref().map(|details| &details.import);
+            json!({
+                "relay": remote.link.relay.to_string(),
+                "hostname": import.map(|i| &i.hostname),
+                "displays": import.map(|i| i.displays.iter().map(|d| match d.name.as_str() {
+                    "" => d.display.to_string(),
+                    name => name.to_owned(),
+                }).collect::<Vec<_>>()),
+            })
+        });
+        remotes.collect()
+    }
+
+    /// This relay and its remote ones with their displays, as far as this relay knows, for the administrator.
+    pub(crate) fn fleet_json(&mut self, uptime: u64) -> Value {
+        let displays = self.fleet_displays(uptime);
+        let own = json!({
+            "relay":self.id,"hostname":self.state.settings.hostname,"firmware":crate::VERSION,"build":self.build,
+            "mode":self.mode(),"displays":displays,
+        });
+        let remotes = self.remotes.relays.iter().map(|remote| {
+            let import = remote.details.as_ref().map(|details| &details.import);
+            let record = remote.down.get(&Stream::Displays);
+            let approved = record.and_then(|r| central::decode::<central::RelayDisplays>(&r.record).ok());
+            let serves = remote.status.as_ref().and_then(|status| status.content_revision);
+            let displays = import.map(|import| {
+                let show = |display: &central::DisplayImport| {
+                    let id = display.display;
+                    let report = remote.reports.get(&format!("display/{id}/status"));
+                    let seen = report.and_then(|(status, _)| central::decode::<DisplayStatus>(status).ok());
+                    let listed = approved
+                        .as_ref()
+                        .map(|list| list.displays.iter().find(|a| a.display == id));
+                    let name = listed.flatten().map_or(&display.name, |a| &a.name);
+                    let current = |held: Option<u64>| held.is_some() && held == serves;
+                    json!({
+                        "id":id,"name":name,"model":display.model,"approved":listed.is_none_or(|a| a.is_some()),
+                        "firmware":seen.as_ref().map_or(&display.firmware, |s| &s.firmware),
+                        "build":seen.as_ref().and_then(|s| s.build.as_ref()),
+                        "seen":seen.as_ref().map(|s| json!({
+                            "utc":s.observed_ms.map(|ms| ms / 1000),"rssi_dbm":s.rssi_dbm,"battery_mv":s.battery_mv,
+                            "power":s.power,"stored_current":current(s.content.stored),
+                            "applied_current":current(s.content.applied),
+                        })),
+                    })
+                };
+                import.displays.iter().map(show).collect::<Vec<_>>()
+            });
+            let details = remote.details.as_ref();
+            let status = remote.status.as_ref();
+            json!({
+                "relay":remote.link.relay,"hostname":import.map(|i| &i.hostname),
+                "firmware":status.map(|s| &s.firmware).or(details.map(|d| &d.firmware)),
+                "build":status.map_or(details.and_then(|d| d.build.as_ref()), |s| s.build.as_ref()),
+                "address":status.and_then(|s| s.address),"online":remote.online,"displays":displays,
+                "standing":self.remote_standing(remote.link.relay),
+            })
+        });
+        json!({"own":own,"remotes":remotes.collect::<Vec<_>>()})
     }
 
     /// How a paired remote relay is served, for the administrator.
@@ -446,8 +535,9 @@ impl<S: Store> Relay<S> {
     }
 
     /// Record an exchange with a remote relay.
-    pub fn remote_heard(&mut self, relay: DeviceId, exchange: Exchange, utc_ms: Option<u64>) {
+    pub fn remote_heard(&mut self, relay: DeviceId, exchange: Exchange, uptime: u64, utc_ms: Option<u64>) {
         let Some(remote) = self.remote(relay) else { return };
+        let before = remote.online;
         if exchange.end == End::NoAnswer {
             remote.failures += 1;
             if remote.failures >= OFFLINE_AFTER {
@@ -463,6 +553,19 @@ impl<S: Store> Relay<S> {
         if let Some(bundle) = exchange.bundle {
             remote.take_reports(&bundle);
         }
+        let label = remote.label();
+        let event = match remote.online.filter(|online| before != Some(*online)) {
+            Some(true) => {
+                let signal = remote
+                    .heard
+                    .map(|heard| format!(", {} dBm", heard.rssi_dbm))
+                    .unwrap_or_default();
+                format!("Relay {label} answers over LoRa{signal}")
+            }
+            Some(false) => format!("Relay {label} does not answer over LoRa"),
+            None => return,
+        };
+        self.event(uptime, event);
     }
 
     /// The broker session came up or ended. Politburo's word is asked for anew: a relay may have been removed
@@ -680,7 +783,7 @@ impl<S: Store> Relay<S> {
                 if let Some(remote) = self.remote(*relay) {
                     remote.refused = true;
                 }
-                self.event(uptime, "Remote relay refused by Politburo");
+                self.event(uptime, format!("Politburo refused relay {relay}: {reason}"));
                 return format!("relay {relay}: {reason}");
             }
             (Ask::Pairing(relay, request), Some(ErrorCode::Invalid)) => {
@@ -746,15 +849,14 @@ impl<S: Store> Relay<S> {
             remote.stand(standing.state);
             told.push(format!("relay {} {}", standing.relay, name(standing.state)));
             if before != Some(standing.state) {
-                self.event(
-                    uptime,
-                    match standing.state {
-                        RemoteState::Unknown => "Remote relay to be enrolled",
-                        RemoteState::Enrolled => "Remote relay enrolled",
-                        RemoteState::Removed => "Remote relay removed in Politburo",
-                        RemoteState::Elsewhere => "Remote relay is enrolled elsewhere",
-                    },
-                );
+                let what = match standing.state {
+                    RemoteState::Unknown => "is to be enrolled with Politburo",
+                    RemoteState::Enrolled => "is managed by Politburo",
+                    RemoteState::Removed => "was removed in Politburo",
+                    RemoteState::Elsewhere => "is enrolled elsewhere",
+                };
+                let label = remote.label();
+                self.event(uptime, format!("Relay {label} {what}"));
             }
         }
         Some(if told.is_empty() {

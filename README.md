@@ -21,6 +21,7 @@ Use a trusted development network. Administration and development OTA use HTTP.
 | 1.7.0 checkout | Time zones by name: every tz database zone in the time zone field, saved as its POSIX rule |
 | 1.8.0 | Experimental, off by default: content over a private LoRa link to remote relays |
 | 2.0.0 | New flash layout, once over USB; display firmware kept in flash. Remote relays over LoRa are enrolled through their bridge, send backups over it and fetch firmware over a Service Wi-Fi |
+| 2.1.0 | LoRa pairing with BOOT and a six-digit code, one approval for a bridge and everything behind it, local override of the Wi-Fi, relays and displays on Overview |
 
 ## First demonstration
 

@@ -29,6 +29,8 @@ pub struct Intake {
     /// Accepted settings need a restart: Wi-Fi profiles, hostname or NTP server changed. The device layer publishes
     /// the reports, says it goes offline and restarts.
     pub restart_wanted: bool,
+    /// The stored Wi-Fi set takes effect at the next start, so its trial has not begun.
+    pub(crate) wifi_waits: bool,
 }
 
 impl<S: Store> Relay<S> {
@@ -85,7 +87,7 @@ impl<S: Store> Relay<S> {
         let incoming = match wire::decode_content(payload, Target::Relay(self.id)) {
             Ok(content) => content,
             Err(e) => {
-                self.event(uptime, "Central content refused");
+                self.event(uptime, format!("Content from Politburo refused: {e:?}"));
                 return Err(e.into());
             }
         };
@@ -114,7 +116,10 @@ impl<S: Store> Relay<S> {
                 self.commit(next)?;
                 self.content_changed = true;
                 self.report_pending = true;
-                self.event(uptime, "Central content persisted");
+                self.event(
+                    uptime,
+                    format!("Content from Politburo stored, its revision {}", incoming.revision),
+                );
                 Ok(())
             }
             Ok(Decision::Unchanged) => {
@@ -123,7 +128,7 @@ impl<S: Store> Relay<S> {
             }
             Ok(Decision::Ignore) => Ok(()),
             Err(e) => {
-                self.event(uptime, "Central content refused: revision conflict");
+                self.event(uptime, "Politburo's content refused: revision conflict");
                 Err(e.into())
             }
         }
@@ -149,12 +154,12 @@ impl<S: Store> Relay<S> {
                     revision: record.revision,
                     reason: Refusal::WrongTarget,
                 });
-                self.event(uptime, "Central display list refused: another relay");
+                self.event(uptime, "Politburo's display list refused: another relay");
                 return Err(Error::Target);
             }
             Err(e) => {
                 self.intake.displays = self.refusal(payload).or(self.intake.displays);
-                self.event(uptime, "Central display list refused: invalid");
+                self.event(uptime, "Politburo's display list refused: invalid");
                 return Err(e);
             }
         };
@@ -179,12 +184,13 @@ impl<S: Store> Relay<S> {
                         revision: record.revision,
                         reason: Refusal::Storage,
                     });
-                    self.event(uptime, "Central display list could not be stored");
+                    self.event(uptime, "Politburo's display list could not be stored");
                     return Err(e);
                 }
                 self.intake.displays = None;
                 self.name_displays();
-                self.event(uptime, "Central display list accepted");
+                let count = self.state.managed.as_ref().map_or(0, |m| m.approved.len());
+                self.event(uptime, format!("Display list from Politburo stored, {count} approved"));
                 Ok(())
             }
             Ok(Decision::Unchanged | Decision::Ignore) => Ok(()),
@@ -193,7 +199,7 @@ impl<S: Store> Relay<S> {
                     revision: record.revision,
                     reason: Refusal::RevisionConflict,
                 });
-                self.event(uptime, "Central display list refused: revision conflict");
+                self.event(uptime, "Politburo's display list refused: revision conflict");
                 Err(e.into())
             }
         }
@@ -208,13 +214,13 @@ impl<S: Store> Relay<S> {
         let mut record = match guard_json(payload, true).and_then(|_| Ok(managed::decode::<RelayConfig>(payload)?)) {
             Ok(record) if record.relay == self.id => record,
             Ok(record) => {
-                let event = "Central settings refused: another relay";
+                let event = "Politburo's settings refused: another relay";
                 self.refuse_settings(record.revision, Refusal::WrongTarget, uptime, event);
                 return Err(Error::Target);
             }
             Err(e) => {
                 self.intake.settings = self.refusal(payload).or(self.intake.settings);
-                self.event(uptime, "Central settings refused: invalid");
+                self.event(uptime, "Politburo's settings refused: invalid");
                 return Err(e);
             }
         };
@@ -228,7 +234,7 @@ impl<S: Store> Relay<S> {
             Ok(Decision::Replace) => {}
             Ok(Decision::Unchanged | Decision::Ignore) => return Ok(()),
             Err(e) => {
-                let event = "Central settings refused: revision conflict";
+                let event = "Politburo's settings refused: revision conflict";
                 self.refuse_settings(record.revision, Refusal::RevisionConflict, uptime, event);
                 return Err(e.into());
             }
@@ -267,7 +273,7 @@ impl<S: Store> Relay<S> {
             .chain(names)
             .all(|n| record.display_record(n).encode_completed().is_ok());
         if !fits || next.settings.validate().is_err() {
-            let event = "Central settings refused: invalid for this relay";
+            let event = "Politburo's settings refused: invalid for this relay";
             self.refuse_settings(record.revision, Refusal::Invalid, uptime, event);
             return Err(Error::Settings);
         }
@@ -285,6 +291,7 @@ impl<S: Store> Relay<S> {
             // The despot adopted or replaced a local repair. A new set goes on trial against the last working one,
             // kept from before any trial still running.
             m.wifi = WifiSource::Central;
+            m.wifi_failed = false;
             if wifi_changed && m.wifi_previous.is_none() && !previous.is_empty() {
                 m.wifi_previous = Some(previous);
             }
@@ -294,7 +301,7 @@ impl<S: Store> Relay<S> {
                 record.revision,
                 Refusal::Storage,
                 uptime,
-                "Central settings could not be stored",
+                "Politburo's settings could not be stored",
             );
             return Err(e);
         }
@@ -307,26 +314,43 @@ impl<S: Store> Relay<S> {
             self.drop_display_firmware();
         }
         self.intake.restart_wanted |= restart;
-        self.event(uptime, "Central settings accepted");
+        self.intake.wifi_waits |= wifi_changed;
+        let mut event = String::from("Settings from Politburo stored");
+        if wifi_changed {
+            event += ", with other Wi-Fi networks";
+        }
+        if restart {
+            event += "; restarting for them";
+        }
+        self.event(uptime, event);
         Ok(())
     }
 
     /// The managed broker session is up: a Wi-Fi set on trial works and becomes the last working set.
     pub fn wifi_works(&mut self, uptime: u64) {
+        if self.intake.wifi_waits {
+            return;
+        }
         let mut next = self.state.clone();
         let Some(m) = next.managed.as_mut().filter(|m| m.wifi_previous.is_some()) else {
             return;
         };
         m.wifi_previous = None;
+        m.wifi_before = WifiSource::Central;
+        let event = match m.wifi {
+            WifiSource::Override => "The local Wi-Fi override reached Politburo and stays",
+            _ => "Politburo's Wi-Fi works",
+        };
         if self.commit(next).is_ok() {
-            self.event(uptime, "Central Wi-Fi works");
+            self.event(uptime, event);
         }
     }
 
-    /// Whether to restart on the last working Wi-Fi: a central set on trial has not reached the broker within
-    /// [`WIFI_TRIAL_S`] of starting. Switches the profiles back and reports `reverted`.
+    /// Whether to restart on the last working Wi-Fi: a set on trial has not reached the broker within
+    /// [`WIFI_TRIAL_S`] of starting. Switches the profiles back. After a central set it reports `reverted`, after a
+    /// local override what it reported before.
     pub fn wifi_revert_due(&mut self, uptime: u64) -> bool {
-        if uptime < WIFI_TRIAL_S || !self.managed() {
+        if uptime < WIFI_TRIAL_S || self.intake.wifi_waits || !self.managed() {
             return false;
         }
         let mut next = self.state.clone();
@@ -336,15 +360,33 @@ impl<S: Store> Relay<S> {
         let Some(previous) = m.wifi_previous.take() else {
             return false;
         };
-        m.wifi = WifiSource::Reverted;
+        m.wifi_failed = m.wifi == WifiSource::Override;
+        let before = std::mem::take(&mut m.wifi_before);
+        let event = if m.wifi_failed {
+            m.wifi = before;
+            "The local Wi-Fi override did not reach Politburo; back on the networks before it"
+        } else {
+            m.wifi = WifiSource::Reverted;
+            "Politburo's Wi-Fi did not reach the broker; reverted"
+        };
         next.settings.profiles = previous.iter().map(Profile::from_managed).collect();
         if self.commit(next).is_err() {
             return false;
         }
-        self.event(uptime, "Central Wi-Fi did not reach the broker; reverted");
+        self.event(uptime, event);
+        self.intake.wifi_waits = true;
         self.intake.changed_ms = None;
         self.intake.report_pending = true;
         true
+    }
+
+    /// Politburo's Wi-Fi or a local override of it, for the page. Null where the networks are the relay's own.
+    pub(crate) fn wifi_json(&self) -> serde_json::Value {
+        let m = self.state.managed.as_ref();
+        m.filter(|_| self.managed() && !self.via_bridge()).map_or_else(
+            || serde_json::Value::Null,
+            |m| serde_json::json!({"source":m.wifi,"trial":m.wifi_previous.is_some(),"failed":m.wifi_failed}),
+        )
     }
 
     /// `relay/R/reported`: the central content revision the relay durably holds.

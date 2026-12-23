@@ -369,7 +369,7 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
         let peer = address(desc.id_address());
         if !d.with(|r| r.ble_peer_allowed(peer, seconds())) {
             // Unknown peers get no pairing attempt outside an enrollment window.
-            println!("BLE: refused {peer}: not a known display and no enrollment window");
+            warnln!("BLE: refused {peer}: not a known display and no enrollment window");
             let _ = server.disconnect(desc.conn_handle());
             return;
         }

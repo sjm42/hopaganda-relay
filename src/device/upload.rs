@@ -47,13 +47,19 @@ pub(super) fn check(d: &Arc<Device>) {
     RUNNING.store(true, Relaxed);
     let task = d.clone();
     let spawned = spawn_task(c"politburo", STACK, StackIn::Internal, move || {
+        let mut done = false;
+        let mut ask = |to: &Listener, method: &str, path: &str, body: &[u8], digest: Option<&str>| {
+            let outcome = send(to, method, path, body, digest);
+            done = matches!(outcome, crate::managed::Outcome::Answer { status: 200..=299, .. });
+            outcome
+        };
         let text = match &job {
             Job::Revisions(c) => {
-                let outcome = send(&c.to, "POST", "/device/v1/revisions", &c.body, None);
+                let outcome = ask(&c.to, "POST", "/device/v1/revisions", &c.body, None);
                 format!("Revisions: {}", task.with(|r| r.revision_answer(outcome, seconds())))
             }
             Job::Pairing(p) => {
-                let outcome = send(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
+                let outcome = ask(&p.to, "POST", "/device/v1/displays/pending", &p.body, None);
                 let text = task.with(|r| r.pairing_answer(p, outcome, seconds()));
                 let who = &p.request;
                 let label = if who.name.is_empty() {
@@ -64,7 +70,7 @@ pub(super) fn check(d: &Arc<Device>) {
                 format!("Pairing: display {label} {text}")
             }
             Job::Remotes(job) => {
-                let outcome = send(&job.to, job.method, &job.path, &job.body, job.digest.as_deref());
+                let outcome = ask(&job.to, job.method, &job.path, &job.body, job.digest.as_deref());
                 format!(
                     "Remote relays: {}",
                     task.with(|r| r.remotes_answer(job, outcome, seconds()))
@@ -72,12 +78,16 @@ pub(super) fn check(d: &Arc<Device>) {
             }
             Job::Backup(b) => {
                 let digest = b.content_digest();
-                let outcome = send(&b.to, "PUT", "/device/v1/backup", &b.bytes, Some(&digest));
+                let outcome = ask(&b.to, "PUT", "/device/v1/backup", &b.bytes, Some(&digest));
                 format!("Backup: {}", task.with(|r| r.backup_answer(b, outcome, seconds())))
             }
         };
         let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
-        println!("{text}; stack {unused} of {STACK} unused");
+        if done {
+            println!("{text}; stack {unused} of {STACK} unused");
+        } else {
+            warnln!("{text}; stack {unused} of {STACK} unused");
+        }
         RUNNING.store(false, Relaxed);
     });
     if spawned.is_err() {

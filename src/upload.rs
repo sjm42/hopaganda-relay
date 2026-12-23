@@ -341,7 +341,7 @@ impl<S: Store> Relay<S> {
                     "; the acknowledgement was not saved, so it is sent again after a restart"
                 };
                 let what = if status == 201 { "stored" } else { "already held" };
-                self.event(uptime, "Backup sent to Politburo");
+                self.event(uptime, format!("Politburo {what} the backup, {size} bytes"));
                 format!("Politburo {what} the backup, {size} bytes{kept}")
             }
             Outcome::Answer {

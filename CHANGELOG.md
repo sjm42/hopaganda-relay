@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.1.0 (2026-12-23)
+
+- **Two relays pair over LoRa with a six-digit code**, from the page and a button instead of with `curl`. Start it under
+  **Overview → LoRa** on the bridge, hold BOOT for 3 seconds on the other relay and press it once more to confirm
+  its LoRa antenna. Type the code from its screen. The remote relay needs no page, network or token for this. The page
+  also lists the pairings and ends them. BOOT does nothing on a relay that is paired over LoRa or managed.
+- **Overview shows the relays and displays under this relay**, also those behind it over LoRa, with content, last
+  check-in, power and firmware of each display.
+- The page's tabs have addresses, such as `/settings`, so that a reload stays where it was and bookmarks work.
+- Settings and content that Politburo manages are greyed out, instead of being refused after saving. A remote relay's
+  Wi-Fi networks can still be changed.
+- **Local override** of a managed relay's Wi-Fi, on its page under **Settings**, for when the networks from Politburo do
+  not reach it. An override that does not reach Politburo within 10 minutes is undone, now also one saved in the setup
+  network. One that does stays until the next settings from Politburo.
+- Wi-Fi networks from Politburo get their 10 minutes also on a relay that has been up for longer. It could go back to
+  the old ones just before restarting into the new.
+- A display that already shows the same picture under an earlier revision counts as up to date in Politburo. After a
+  relay was paired or enrolled anew, it stayed "pending" there until the next change of content.
+- Every console line starts with a letter for its level, `I`, `W` or `E`, as those from ESP-IDF do. Something that failed
+  and is retried, worked around or skipped is a `W`.
+- Recent events show the time instead of the uptime, and which display, relay, revision or setting they are about.
+- A relay with remote relays over LoRa names them and their displays when it asks to be enrolled, so that one approval in
+  Politburo 2.1.0 covers them all. Its page lists them, and says which it has not heard from yet. With an older Politburo
+  they are enrolled one after the other as before. The remote relays need no update.
+
 ## 2.0.0 (2026-12-23)
 
 Relays on Wi-Fi and their displays go on working with earlier versions of each other and of Politburo. LoRa is still

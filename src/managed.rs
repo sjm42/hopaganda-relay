@@ -70,10 +70,16 @@ pub(crate) struct Managed {
     /// Where the Wi-Fi profiles came from, as reported in `config/reported`.
     #[serde(default, skip_serializing_if = "is_central")]
     pub(crate) wifi: WifiSource,
-    /// The last working profiles while a new central set is on trial: restored when the new set has not reached the
-    /// broker within [`WIFI_TRIAL_S`] of starting.
+    /// The last working profiles while a new set, central or a local override, is on trial: restored when the new set
+    /// has not reached the broker within [`WIFI_TRIAL_S`] of starting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wifi_previous: Option<Vec<WifiProfile>>,
+    /// Where `wifi_previous` came from, while a local override is on trial.
+    #[serde(default, skip_serializing_if = "is_central")]
+    pub(crate) wifi_before: WifiSource,
+    /// The last local override did not reach the broker and was undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) wifi_failed: bool,
 }
 
 impl Managed {
@@ -96,6 +102,8 @@ impl Managed {
             downloads: None,
             wifi: WifiSource::Central,
             wifi_previous: None,
+            wifi_before: WifiSource::Central,
+            wifi_failed: false,
         }
     }
 }
@@ -104,7 +112,7 @@ fn is_central(source: &WifiSource) -> bool {
     *source == WifiSource::Central
 }
 
-/// How long a new central Wi-Fi set has to reach the broker before the relay goes back to the last working set.
+/// How long a new Wi-Fi set has to reach the broker before the relay goes back to the last working set.
 pub const WIFI_TRIAL_S: u64 = 600;
 
 /// An accepted revision of a settings or display list stream and the SHA-256 of its exact bytes, to tell a retained
@@ -158,9 +166,11 @@ pub struct Attempt {
     /// When the pending request or the collected credentials expire, from Politburo: Unix milliseconds.
     expires_ms: Option<u64>,
     failures: u32,
-    /// Why the last request did not get through, while retrying.
     /// Whether it has asked anything yet. An answer before that was for the attempt it replaced.
     asked: bool,
+    /// Leave out the remote relays: a Politburo from before 2.1.0 refuses a request with them.
+    alone: bool,
+    /// Why the last request did not get through, while retrying.
     trouble: Option<String>,
 }
 
@@ -342,9 +352,10 @@ impl<S: Store> Relay<S> {
             expires_ms: None,
             failures: 0,
             asked: false,
+            alone: false,
             trouble: None,
         });
-        self.event(uptime, "Enrollment started");
+        self.event(uptime, format!("Enrollment started with {url}"));
         Ok(())
     }
 
@@ -388,6 +399,11 @@ impl<S: Store> Relay<S> {
                     code: attempt.code.clone(),
                     session: attempt.session.clone(),
                     import: self.import(),
+                    remotes: if attempt.alone {
+                        Vec::new()
+                    } else {
+                        self.remote_offers()
+                    },
                 };
                 match managed::encode(&request) {
                     Ok(body) => Task::Request { body },
@@ -431,7 +447,7 @@ impl<S: Store> Relay<S> {
             attempt.trouble = None;
             attempt.ended_s = uptime;
         }
-        self.event(uptime, "Enrollment ended");
+        self.event(uptime, format!("Enrollment with Politburo ended: {reason}"));
     }
 
     /// Record what the last task came to. A retry delay from the listener's `Retry-After` is returned.
@@ -511,6 +527,14 @@ impl<S: Store> Relay<S> {
                 }
             }
             (Step::Confirming(credentials), 204) => self.commit_enrollment(*credentials, uptime),
+            // They are enrolled one by one later then, as after a new pairing.
+            (Step::Requesting, _)
+                if matches!(error, Some(ErrorCode::Invalid | ErrorCode::TooLarge))
+                    && !attempt.alone
+                    && self.remotes.any() =>
+            {
+                attempt.alone = true;
+            }
             (_, _) => {
                 let reason = match error {
                     Some(ErrorCode::EnrollmentClosed) => "enrollment is closed in Politburo",
@@ -547,6 +571,7 @@ impl<S: Store> Relay<S> {
             return;
         };
         let mut next = self.state.clone();
+        let event = format!("Managed by Politburo at {}", attempt.url);
         next.managed = Some(Managed::new(
             attempt.url.clone(),
             Some(Fingerprint(pin)),
@@ -555,7 +580,7 @@ impl<S: Store> Relay<S> {
         match self.commit(next) {
             Ok(()) => {
                 self.attempt = None;
-                self.event(uptime, "Managed by Politburo");
+                self.event(uptime, event);
             }
             Err(_) => self.fail_enrollment("the managed record could not be stored", uptime),
         }
@@ -608,6 +633,8 @@ impl<S: Store> Relay<S> {
             "enrollment":attempt,
             "backup":self.backup_json(),
             "standing":self.standing(),
+            // The relays that enroll along with this one.
+            "remotes":self.remote_chain(),
             // The relay that enrolls and serves this one over LoRa.
             "bridge":self.radio_bridge().map(|link| link.peer),
         })

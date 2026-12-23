@@ -860,6 +860,28 @@ mod display_link {
         assert_eq!(status.content.stored, Some(1_797_724_800_000));
         // A connect republishes every approved display seen.
         assert_eq!(statuses(&mut r, true).len(), 1);
+
+        // The same picture under an earlier number, as after a new pairing: it is shown, so it counts.
+        let request = hello(DISPLAY, "1.1.0");
+        let LinkRequest::Hello(mut greeting) = link::decode_request(&request).unwrap() else {
+            unreachable!()
+        };
+        let mut earlier = |fingerprint| {
+            greeting.applied = Some(link::FrameState {
+                revision: state.revision + 5,
+                fingerprint,
+            });
+            exchange(
+                &mut r,
+                PEER,
+                &link::encode_request(&LinkRequest::Hello(greeting.clone())).unwrap(),
+                70,
+            );
+            let [status] = statuses(&mut r, false).try_into().unwrap();
+            status.content.applied
+        };
+        assert_eq!(earlier(state.fingerprint), Some(1_797_724_800_000));
+        assert_eq!(earlier([9; 32]), None);
     }
 
     #[test]
@@ -2921,6 +2943,10 @@ mod enrollment {
             (Some(1_797_724_800_000), WifiSource::Central)
         );
 
+        // Its trial begins with the restart into it, however long the relay has been up.
+        assert!(!r.wifi_revert_due(5000));
+        r.wifi_works(5000);
+        r.intake.wifi_waits = false;
         // It did not reach the broker in ten minutes: back to the last working set, reported as reverted.
         assert!(!r.wifi_revert_due(599));
         assert!(r.wifi_revert_due(600));
@@ -2940,6 +2966,7 @@ mod enrollment {
             (ssids(&r), config_report(&mut r).wifi),
             (vec!["Example-Infra".into()], WifiSource::Central)
         );
+        r.intake.wifi_waits = false;
         r.wifi_works(710);
         assert!(!r.wifi_revert_due(1400));
         assert_eq!(ssids(&r), ["Example-Infra"]);
@@ -2968,6 +2995,85 @@ mod enrollment {
         let third = central_config("001122334455", 1_797_725_200_000, "Example-Infra", 60);
         r.managed_input(&root, &topic, &third, 730, None).unwrap();
         assert_eq!(config_report(&mut r).wifi, WifiSource::Central);
+
+        // The page asks for an override by name. It needs a network and changes nothing else.
+        let put =
+            |r: &mut Relay<Memory>, path, body: Value| call(r, "PUT", path, body.to_string().as_bytes(), ADMIN, false);
+        let wifi = |r: &mut Relay<Memory>| -> Value {
+            serde_json::from_slice::<Value>(&call(r, "GET", "status", b"", ADMIN, false).body).unwrap()["wifi"].clone()
+        };
+        let networks = |ssid: &str| json!({"profiles":[{"ssid":ssid,"password":"repair-secret"}]});
+        // This record brought no admin token, which would leave the setup network only.
+        r.state.settings.admin_token = started().state.settings.admin_token.clone();
+        r.intake.wifi_waits = false;
+        r.wifi_works(740);
+        assert_eq!(wifi(&mut r), json!({"source":"central","trial":false,"failed":false}));
+        assert_eq!(put(&mut r, "settings", networks("Local")).status, 409);
+        assert_eq!(put(&mut r, "wifi-override", json!({"profiles":[]})).status, 422);
+        assert_eq!(put(&mut r, "wifi-override", json!({"hostname":"local"})).status, 409);
+        let same = json!({"profiles":[{"ssid":"Example-Infra"}]});
+        let same = put(&mut r, "wifi-override", same);
+        assert_eq!((same.status, same.action), (200, Action::None));
+        assert_eq!(
+            call(
+                &mut r,
+                "PUT",
+                "wifi-override",
+                networks("Local").to_string().as_bytes(),
+                EDIT,
+                false
+            )
+            .status,
+            403
+        );
+        let saved = put(&mut r, "wifi-override", networks("Mistyped"));
+        assert_eq!((saved.status, saved.action), (200, Action::Restart));
+        assert_eq!(wifi(&mut r), json!({"source":"override","trial":true,"failed":false}));
+
+        // It never reached Politburo: back to the central set, which is what the relay reports again.
+        assert!(!r.wifi_revert_due(5000), "not before the restart");
+        let mut r = boot(Some(&r.store.bytes));
+        assert!(!r.wifi_revert_due(599) && r.wifi_revert_due(600));
+        assert_eq!(
+            (ssids(&r), config_report(&mut r).wifi),
+            (vec!["Example-Infra".into()], WifiSource::Central)
+        );
+        let mut r = boot(Some(&r.store.bytes));
+        assert_eq!(wifi(&mut r), json!({"source":"central","trial":false,"failed":true}));
+
+        // One that works stays. A second one that does not leads back to it.
+        assert_eq!(put(&mut r, "wifi-override", networks("Local")).status, 200);
+        let mut r = boot(Some(&r.store.bytes));
+        r.wifi_works(20);
+        assert!(!r.wifi_revert_due(700));
+        assert_eq!(wifi(&mut r), json!({"source":"override","trial":false,"failed":false}));
+        assert_eq!(put(&mut r, "wifi-override", networks("Mistyped")).status, 200);
+        let mut r = boot(Some(&r.store.bytes));
+        assert!(r.wifi_revert_due(600));
+        assert_eq!(
+            (ssids(&r), config_report(&mut r).wifi),
+            (vec!["Local".into()], WifiSource::Override)
+        );
+
+        // Politburo's next settings end it, on trial against the networks that worked.
+        let mut r = boot(Some(&r.store.bytes));
+        let fourth = central_config("001122334455", 1_797_725_300_000, "Example-Infra", 60);
+        r.managed_input(&root, &topic, &fourth, 30, None).unwrap();
+        assert_eq!(
+            (ssids(&r), config_report(&mut r).wifi),
+            (vec!["Example-Infra".into()], WifiSource::Central)
+        );
+        // An override of a central set still on trial goes back past it.
+        r.state.settings.admin_token = started().state.settings.admin_token.clone();
+        assert_eq!(put(&mut r, "wifi-override", networks("Mistyped")).status, 200);
+        let mut r = boot(Some(&r.store.bytes));
+        assert!(r.wifi_revert_due(600));
+        assert_eq!(
+            (ssids(&r), config_report(&mut r).wifi),
+            (vec!["Local".into()], WifiSource::Reverted)
+        );
+        // Not something a standalone relay has.
+        assert_eq!(put(&mut started(), "wifi-override", networks("Local")).status, 404);
 
         // Accepted settings survive a restart.
         let r = boot(Some(&r.store.bytes));
@@ -3940,8 +4046,8 @@ mod remote_relays {
         radio::Signal,
     };
     use hopaganda_proto::managed::{
-        self as central, ConfigReported, DisplayStatus, LinkStatus, RelayStatus, RemoteEnrollment, RemoteList,
-        RemotePairing,
+        self as central, ConfigReported, DisplayStatus, EnrollmentRequest, LinkStatus, RelayStatus, RemoteEnrollment,
+        RemoteList, RemotePairing,
     };
 
     const REMOTE: DeviceId = DeviceId([2, 0, 0, 0, 0, 2]);
@@ -4071,7 +4177,7 @@ mod remote_relays {
                             heard: Some(heard),
                             bundle,
                         };
-                        self.bridge.remote_heard(REMOTE, exchange, Some(utc_ms));
+                        self.bridge.remote_heard(REMOTE, exchange, self.now, Some(utc_ms));
                         if more == Some(true) {
                             self.talk();
                         }
@@ -4179,6 +4285,134 @@ mod remote_relays {
     fn report<T: central::Validate + serde::de::DeserializeOwned>(all: &[(String, Vec<u8>)], topic: &str) -> T {
         let (_, payload) = all.iter().rfind(|(t, _)| t == topic).expect(topic);
         central::decode(payload).unwrap()
+    }
+
+    #[test]
+    fn the_page_shows_the_relays_behind_a_bridge() {
+        const SIGN: DeviceId = DeviceId([0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x73]);
+        let get = |relay: &mut Relay<Memory>, path| -> Value {
+            serde_json::from_slice(&call(relay, "GET", path, b"", ADMIN, false).body).unwrap()
+        };
+        let mut site = Site::new();
+        assert_eq!(call(&mut site.bridge, "GET", "fleet", b"", EDIT, false).status, 403);
+        let fleet = get(&mut site.bridge, "fleet");
+        assert_eq!(
+            (&fleet["own"]["relay"], &fleet["remotes"][0]["relay"]),
+            (&json!(ID), &json!(REMOTE))
+        );
+        // Not heard from yet: that is not the same as having no displays.
+        assert_eq!(
+            (&fleet["remotes"][0]["displays"], &fleet["remotes"][0]["online"]),
+            (&Value::Null, &Value::Null)
+        );
+
+        let mut site = Site::enrolled();
+        super::display_link::enroll_remote_display(&mut site.remote, SIGN);
+        site.talk();
+        let relay = &get(&mut site.bridge, "fleet")["remotes"][0];
+        assert_eq!(
+            (&relay["hostname"], &relay["online"]),
+            (&json!("harbour"), &json!(true))
+        );
+        assert_eq!(
+            (&relay["standing"], &relay["firmware"]),
+            (&json!("managed"), &json!(crate::VERSION))
+        );
+        let sign = &relay["displays"][0];
+        assert_eq!((&sign["id"], &sign["approved"]), (&json!(SIGN), &json!(false)));
+
+        // Approved and checked in, it has a name and says how it does.
+        site.input("displays", &displays(1_797_724_800_001, &[(SIGN, "quay")]));
+        site.talk();
+        super::display_link::check_in(&mut site.remote, SIGN, 500);
+        site.talk();
+        let sign = &get(&mut site.bridge, "fleet")["remotes"][0]["displays"][0];
+        assert_eq!((&sign["name"], &sign["approved"]), (&json!("quay"), &json!(true)));
+        assert!(
+            sign["seen"].is_object() && sign["seen"]["applied_current"] == false,
+            "{sign}"
+        );
+        // On the remote relay itself it is an own display.
+        let own = &get(&mut site.remote, "fleet")["own"]["displays"][0];
+        assert_eq!((&own["name"], own["seen"].is_object()), (&json!("quay"), true));
+
+        // Politburo owns both relays' settings, but not the remote relay's Wi-Fi.
+        let locks = |status: Value| (status["locked"].clone(), status["wifi_open"].clone());
+        assert_eq!(locks(get(&mut site.bridge, "status")), (json!(true), json!(false)));
+        assert_eq!(locks(get(&mut site.remote, "status")), (json!(true), json!(true)));
+        assert_eq!(locks(get(&mut boot(None), "status")), (json!(false), json!(true)));
+        // Events say who and what.
+        let events = get(&mut site.bridge, "events").to_string();
+        assert!(
+            events.contains(&format!("Relay pier ({REMOTE}) is managed by Politburo")),
+            "{events}"
+        );
+        assert!(
+            events.contains(&format!("({REMOTE}) answers over LoRa, -97 dBm"))
+                || events.contains(&format!("Relay {REMOTE} answers over LoRa, -97 dBm")),
+            "{events}"
+        );
+        let events = get(&mut site.remote, "events").to_string();
+        assert!(
+            events.contains("Content from Politburo stored, its revision 1797724800000"),
+            "{events}"
+        );
+        assert!(events.contains(&format!("Display {SIGN} paired")), "{events}");
+    }
+
+    #[test]
+    fn a_bridge_names_its_whole_chain_when_it_enrolls() {
+        use crate::managed::Task;
+        const SIGN: DeviceId = DeviceId([0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x72]);
+        let asked = |bridge: &mut Relay<Memory>, now| {
+            let Task::Request { body } = bridge.enrollment_next(now).unwrap().task else {
+                panic!("expected the enrollment request")
+            };
+            central::decode::<EnrollmentRequest>(&body).unwrap()
+        };
+        let page = |bridge: &mut Relay<Memory>| -> Value {
+            serde_json::from_slice(&call(bridge, "GET", "managed", b"", ADMIN, false).body).unwrap()
+        };
+        let mut site = Site::new();
+        let confirm = format!(r#"{{"confirm":"{ID}"}}"#);
+        call(
+            &mut site.bridge,
+            "POST",
+            "managed/decommission",
+            confirm.as_bytes(),
+            ADMIN,
+            false,
+        );
+        let url = super::enrollment::URL.as_bytes();
+
+        // Not heard from yet: named all the same.
+        assert_eq!(page(&mut site.bridge)["remotes"][0]["displays"], Value::Null);
+        call(&mut site.bridge, "POST", "managed/enroll", url, ADMIN, false);
+        let request = asked(&mut site.bridge, site.now);
+        assert_eq!((request.remotes.len(), request.remotes[0].link.relay), (1, REMOTE));
+        assert!(request.remotes[0].details.is_none());
+
+        // Heard: with its settings and displays, without its Wi-Fi, before anybody is enrolled.
+        super::display_link::enroll_remote_display(&mut site.remote, SIGN);
+        site.talk();
+        call(&mut site.bridge, "POST", "managed/enroll", url, ADMIN, false);
+        let request = asked(&mut site.bridge, site.now);
+        let details = request.remotes[0].details.as_ref().unwrap();
+        assert_eq!(details.import.hostname, "pier");
+        assert_eq!(details.import.displays[0].display, SIGN);
+        assert!(details.import.wifi.is_empty());
+        let shown = &page(&mut site.bridge)["remotes"][0];
+        assert_eq!(
+            (&shown["hostname"], &shown["displays"]),
+            (&json!("pier"), &json!([SIGN.to_string()]))
+        );
+
+        // An older Politburo refuses that. The bridge asks for itself alone, once.
+        let refused = || answer(400, r#"{"error":"invalid"}"#);
+        site.bridge.enrollment_outcome(refused(), site.now);
+        assert!(asked(&mut site.bridge, site.now).remotes.is_empty());
+        site.bridge.enrollment_outcome(refused(), site.now);
+        assert!(site.bridge.enrollment_next(site.now).is_none());
     }
 
     #[test]
@@ -4635,10 +4869,10 @@ mod remote_relays {
             bundle: None,
         };
         for _ in 0..2 {
-            site.bridge.remote_heard(REMOTE, silent(), None);
+            site.bridge.remote_heard(REMOTE, silent(), 100, None);
             assert!(site.topics().is_empty());
         }
-        site.bridge.remote_heard(REMOTE, silent(), None);
+        site.bridge.remote_heard(REMOTE, silent(), 100, None);
         assert_eq!(site.published(), [("availability".into(), b"offline".to_vec())]);
         site.now += 100;
         // An old status is not passed off as a new one.
@@ -4695,5 +4929,293 @@ mod remote_relays {
         super::enrollment::enroll(&mut ordinary);
         ordinary.remotes_session(true);
         assert!(ordinary.remotes_due(100).is_none());
+    }
+}
+
+mod radio_pairing {
+    use super::*;
+    use crate::lora::{Role, is_link_packet};
+    use crate::pairing::{ATTEMPTS, WINDOW_MS, is_pairing_packet};
+
+    const REMOTE: DeviceId = DeviceId([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x99]);
+
+    /// A bridge, a relay that was never set up, and the air between them.
+    struct Air {
+        bridge: Relay<Memory>,
+        remote: Relay<Memory>,
+        now: u64,
+        /// Every packet sent so far, and which of them get lost.
+        sent: Vec<Vec<u8>>,
+        lose: fn(usize, &[u8]) -> bool,
+    }
+
+    impl Air {
+        fn new() -> Self {
+            let mut bridge = boot(None);
+            setup(&mut bridge);
+            call(&mut bridge, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+            let mut air = Air {
+                bridge,
+                remote: Relay::open(REMOTE, Memory::default(), None).unwrap(),
+                now: 42_000,
+                sent: Vec::new(),
+                lose: |_, _| false,
+            };
+            let started = call(
+                &mut air.bridge,
+                "POST",
+                "radio-pairing",
+                br#"{"role":"bridge"}"#,
+                ADMIN,
+                false,
+            );
+            assert_eq!(started.status, 200);
+            air.remote.start_radio_pairing(Role::Remote, air.now).unwrap();
+            air
+        }
+
+        /// Both relays' radio and main tasks for `ms`.
+        fn run(&mut self, ms: u64) {
+            let end = self.now + ms;
+            while self.now < end {
+                self.now += 200;
+                let now = self.now;
+                for from_bridge in [true, false] {
+                    let (from, to) = if from_bridge {
+                        (&mut self.bridge, &mut self.remote)
+                    } else {
+                        (&mut self.remote, &mut self.bridge)
+                    };
+                    let mut packet = from.radio_pairing_poll(now);
+                    let mut ends = [to, from];
+                    while let Some(bytes) = packet.take() {
+                        assert!(is_pairing_packet(&bytes) && !is_link_packet(&bytes));
+                        self.sent.push(bytes.clone());
+                        if !(self.lose)(self.sent.len(), &bytes) {
+                            packet = ends[0].radio_pairing_packet(&bytes, -80, now);
+                        }
+                        ends.reverse();
+                    }
+                }
+                self.bridge.store_radio_pairing(now);
+                self.remote.store_radio_pairing(now);
+            }
+        }
+
+        fn page(&mut self) -> Value {
+            self.bridge.radio_pairing_json(self.now)
+        }
+
+        fn code(&self) -> String {
+            let page = self.remote.radio_pairing_json(self.now);
+            let code = page["code"].as_str().unwrap().to_owned();
+            assert!(self.remote.radio_pairing_screen(self.now).unwrap().contains(&code));
+            code
+        }
+
+        fn enter(&mut self, code: &str) -> Result<()> {
+            self.bridge.enter_radio_code(REMOTE, code, self.now)
+        }
+
+        fn wrong(&self) -> String {
+            format!("{:06}", (self.code().parse::<u32>().unwrap() + 1) % 1_000_000)
+        }
+
+        /// Whether both have the same key, by the mark derived from it.
+        fn paired(&self) -> bool {
+            let mark = |relay: &Relay<Memory>, id| relay.radio_links().first().map(|link| link.mark(id).unwrap());
+            let marks = (mark(&self.bridge, ID), mark(&self.remote, REMOTE));
+            marks.0.is_some() && marks.0 == marks.1
+        }
+    }
+
+    #[test]
+    fn a_code_pairs_two_relays() {
+        let mut air = Air::new();
+        // The remote relay is silent and shows no code until it hears a call.
+        assert_eq!(air.remote.radio_pairing_json(air.now)["state"], "listening");
+        assert!(air.remote.radio_pairing_poll(air.now).is_none());
+        assert_eq!(air.enter("123456"), Err(Error::NotFound));
+        air.run(3000);
+        let page = air.page();
+        assert_eq!(
+            (&page["state"], &page["found"][0]["relay"]),
+            (&json!("calling"), &json!(REMOTE))
+        );
+        assert_eq!(air.enter("12345"), Err(Error::Settings));
+        let code = air.code();
+        let body = json!({"relay":REMOTE,"code":code}).to_string();
+        air.now = air.now.next_multiple_of(1000);
+        assert_eq!(
+            call(&mut air.bridge, "PUT", "radio-pairing", body.as_bytes(), ADMIN, false).status,
+            200
+        );
+        air.run(2000);
+        assert!(air.paired());
+        assert!(air.remote.radio_enabled());
+        assert_eq!(air.remote.radio_links()[0].role, Role::Remote);
+        let page = air.page();
+        assert_eq!((&page["state"], &page["confirmed"]), (&json!("paired"), &json!(true)));
+        assert!(air.remote.radio_pairing_screen(air.now).unwrap().starts_with("PAIRED"));
+        // Neither the code nor the key went over the air.
+        let key = crate::backup::unhex(
+            serde_json::to_value(&air.bridge.radio_links()[0]).unwrap()["key"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        for packet in &air.sent {
+            assert!(!packet.windows(6).any(|part| part == code.as_bytes()));
+            assert!(!packet.windows(8).any(|part| part == &key[..8]));
+        }
+        // Then it is over, and the screen returns.
+        air.run(61_000);
+        assert_eq!(air.page(), Value::Null);
+        assert!(air.remote.radio_pairing_screen(air.now).is_none());
+    }
+
+    #[test]
+    fn lost_packets_are_repeated() {
+        // About a third of the packets, others each time.
+        for lose in [
+            (|n, _| n * 7919 % 101 < 33) as fn(usize, &[u8]) -> bool,
+            |n, _| n * 6151 % 97 < 33,
+            |n, _| n * 3571 % 89 < 33,
+        ] {
+            let mut air = Air::new();
+            air.lose = lose;
+            air.run(30_000);
+            let code = air.code();
+            air.enter(&code).unwrap();
+            air.run(30_000);
+            assert!(air.paired(), "{:?}", air.page());
+        }
+        // The remote relay is paired, but the bridge never hears so.
+        let mut air = Air::new();
+        air.lose = |_, packet| packet[0] == 0xb6;
+        air.run(3000);
+        let code = air.code();
+        air.enter(&code).unwrap();
+        air.run(30_000);
+        assert!(air.paired());
+        assert_eq!(air.page()["confirmed"], false);
+    }
+
+    #[test]
+    fn a_wrong_code_uses_it_up() {
+        let mut air = Air::new();
+        for attempt in 1..=ATTEMPTS {
+            air.run(4000);
+            let (code, wrong) = (air.code(), air.wrong());
+            air.enter(&wrong).unwrap();
+            air.run(400);
+            assert_eq!(air.page()["trouble"], "wrong_code");
+            if attempt < ATTEMPTS {
+                assert_ne!(air.code(), code);
+            }
+        }
+        assert!(!air.remote.radio_pairing_open(air.now));
+        assert!(
+            air.remote
+                .radio_pairing_screen(air.now)
+                .unwrap()
+                .contains("Three wrong")
+        );
+        air.run(5000);
+        assert_eq!(air.page()["found"], json!([]));
+        assert!(air.bridge.radio_links().is_empty() && air.remote.radio_links().is_empty());
+        assert!(!air.remote.radio_enabled());
+
+        // After one wrong code the next one works.
+        let mut air = Air::new();
+        air.run(4000);
+        let wrong = air.wrong();
+        air.enter(&wrong).unwrap();
+        air.run(4000);
+        let code = air.code();
+        air.enter(&code).unwrap();
+        air.run(3000);
+        assert!(air.paired());
+    }
+
+    #[test]
+    fn a_stranger_has_one_guess_at_each_code() {
+        // Another bridge starts with a guess: whatever it learns, the code is used up.
+        let mut air = Air::new();
+        air.run(4000);
+        let (code, wrong) = (air.code(), air.wrong());
+        air.enter(&wrong).unwrap();
+        air.lose = |_, packet| packet[0] == 0xb5;
+        air.run(400);
+        let start = air.sent.iter().rfind(|packet| packet[0] == 0xb3).unwrap().clone();
+        let mut other = start.clone();
+        other[20] ^= 1;
+        // The same packet gets the same answer, another one none.
+        let share = air.remote.radio_pairing_packet(&start, -80, air.now).unwrap();
+        assert_eq!(air.remote.radio_pairing_packet(&start, -80, air.now), Some(share));
+        assert_eq!(air.remote.radio_pairing_packet(&other, -80, air.now), None);
+        assert!(air.remote.radio_pairing_json(air.now)["code"].is_null());
+        air.lose = |_, _| true;
+        air.run(31_000);
+        assert_ne!(air.code(), code);
+        // A made-up end does not pair either.
+        let mut finish = start[..14].to_vec();
+        finish[0] = 0xb5;
+        finish.extend([0; 16]);
+        assert_eq!(air.remote.radio_pairing_packet(&finish, -80, air.now), None);
+        air.remote.store_radio_pairing(air.now);
+        assert!(air.remote.radio_links().is_empty());
+    }
+
+    #[test]
+    fn pairing_ends_and_keeps_to_unpaired_relays() {
+        let mut air = Air::new();
+        air.lose = |_, _| true;
+        air.run(WINDOW_MS + 1000);
+        assert!(!air.remote.radio_pairing_open(air.now) && !air.bridge.radio_pairing_open(air.now));
+        assert_eq!(air.page()["state"], "ended");
+        assert!(
+            air.remote
+                .radio_pairing_screen(air.now)
+                .unwrap()
+                .contains("No relay called")
+        );
+        air.run(61_000);
+        assert!(air.remote.radio_pairing_screen(air.now).is_none());
+
+        // Whoever is paired does not start over.
+        let mut air = Air::new();
+        air.run(4000);
+        let code = air.code();
+        air.enter(&code).unwrap();
+        air.run(3000);
+        assert!(air.paired());
+        for relay in [&mut air.remote, &mut air.bridge] {
+            assert_eq!(relay.start_radio_pairing(Role::Remote, air.now), Err(Error::Paired));
+        }
+        assert_eq!(
+            air.remote.start_radio_pairing(Role::Bridge, air.now),
+            Err(Error::Paired)
+        );
+        // The bridge takes more relays, but only with its radio on and an administrator.
+        assert_eq!(air.bridge.start_radio_pairing(Role::Bridge, air.now), Ok(()));
+        let start = br#"{"role":"bridge"}"#;
+        assert_eq!(
+            call(&mut air.bridge, "POST", "radio-pairing", start, EDIT, false).status,
+            403
+        );
+        assert_eq!(
+            call(&mut air.bridge, "DELETE", "radio-pairing", b"", ADMIN, false).status,
+            200
+        );
+        assert_eq!(air.page(), Value::Null);
+        let mut off = boot(None);
+        setup(&mut off);
+        assert_eq!(off.start_radio_pairing(Role::Bridge, air.now), Err(Error::RadioOff));
+        // A managed relay does not leave Politburo this way.
+        let url = super::enrollment::URL.as_bytes();
+        call(&mut off, "POST", "managed/enroll", url, ADMIN, false);
+        super::enrollment::enroll(&mut off);
+        assert_eq!(off.start_radio_pairing(Role::Remote, air.now), Err(Error::Managed));
     }
 }

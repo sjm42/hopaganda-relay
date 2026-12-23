@@ -42,7 +42,15 @@ const DISPLAY_FIELD_NAMES = {
 let token = loadToken();
 /** What the relay's last status said the presented token grants. */
 let access = { admin: false, content: false };
-let active = "overview";
+/** The tabs and their addresses. */
+const PATHS = { overview: "/", content: "/content", displays: "/displays", settings: "/settings", tools: "/maintenance" };
+const tabAtAddress = () => Object.keys(PATHS).find((id) => PATHS[id] === location.pathname) ?? "overview";
+let active = tabAtAddress();
+/** Politburo manages the settings, but the Wi-Fi networks may be changed here. */
+let wifiOnly = false;
+/** Politburo's Wi-Fi as the relay last reported it, and whether to override it here. */
+let wifiState = null;
+let overriding = false;
 let first = true;
 let noticeTimer;
 let typingTimer;
@@ -157,12 +165,237 @@ async function loadConfig() {
     ? "A token is set. Type a new one to replace it."
     : "None set: displays keep their own. 16–128 printable ASCII characters.";
   el("d_withdraw_row").hidden = !display.admin_token;
-  el("radioEnabled").checked = (await api("radio")).enabled;
+  // Resetting the form reset the choice as well.
+  showWifiSource();
 }
 
 async function saveRadio() {
   const { enabled, restart } = await api("radio", "PUT", { enabled: el("radioEnabled").checked });
   notify(`LoRa is ${enabled ? "on" : "off"}.` + (restart ? " The relay is restarting." : ""));
+}
+
+const PAIR_TROUBLE = {
+  wrong_code: "That code was wrong. The other relay shows a new one, three in all.",
+  no_answer: "The other relay stopped answering. Try again with the code it shows now.",
+  storage: "The pairing could not be stored.",
+};
+/** What was last heard of the LoRa pairing under way, and whether the radio is on. */
+let pairing = null;
+let radioOn = null;
+
+/** How the link with another relay does, in words. */
+function linkText(link, state) {
+  if (!state) return "the radio is starting";
+  const signal = state.heard_dbm_db ? `, ${state.heard_dbm_db[0]} dBm` : "";
+  if (state.last_s_ago == null) return state.failed ? "does not answer" : "not heard since this relay started";
+  const heard = `heard ${ago(state.last_s_ago)}${signal}`;
+  if (state.state === "no answer") return `does not answer now, ${heard}`;
+  return state.state === "refused" ? `refused the last records, ${heard}` : heard;
+}
+
+/** The LoRa panel: what this relay is to others, and a pairing under way. */
+async function loadRadio(status) {
+  const { enabled } = await api("radio");
+  const { links } = await api("radio-links");
+  ({ pairing } = await api("radio-pairing"));
+  if (enabled !== radioOn) {
+    radioOn = enabled;
+    el("radioEnabled").checked = enabled;
+    el("radioDetails").open = !enabled && !links.length;
+  }
+  if (status) {
+    const states = status.system.radio?.links ?? [];
+    const stateOf = (link) => states.find((state) => state.peer === link.peer);
+    const bridge = links.find((link) => link.role === "remote");
+    const count = links.length === 1 ? "one relay" : `${links.length} relays`;
+    el("loraState").textContent = !enabled ? "Off. LoRa connects a relay without a network through one that has it."
+      : bridge ? `This is a remote relay: its content and settings come over LoRa from relay ${bridge.peer}, `
+        + `${linkText(bridge, stateOf(bridge))}.`
+      : links.length ? `This relay is the bridge: it connects ${count} over LoRa and can serve up to 8.`
+      : "On, but not paired with another relay yet.";
+    el("radioLinks").hidden = !links.length;
+    el("radioLinks").replaceChildren(...links.map((link) => {
+      const item = document.createElement("li");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "End pairing";
+      remove.onclick = handle(async () => {
+        if (!confirm(`End the LoRa pairing with relay ${link.peer}?`)) return;
+        await api(`radio-links/${link.peer}`, "DELETE");
+        await refresh();
+      });
+      const text = bridge ? `Paired with relay ${link.peer} ` : `Relay ${link.peer}: ${linkText(link, stateOf(link))} `;
+      item.append(text, remove);
+      return item;
+    }));
+  }
+  const open = Boolean(pairing) && !["paired", "ended"].includes(pairing.state);
+  const remote = links.some((link) => link.role === "remote");
+  el("pairBridge").hidden = open || remote || !enabled;
+  el("pairRemote").hidden = open || links.length > 0;
+  el("pairStop").hidden = !open;
+  el("pairHint").hidden = !(open && pairing.role === "bridge");
+  const minutes = pairing ? `${Math.ceil(pairing.left_s / 60)} min left` : "";
+  const found = pairing?.found ?? [];
+  const text = {
+    calling: found.length
+      ? `Found ${found.length === 1 ? "a relay" : `${found.length} relays`} · ${minutes}`
+      : `Calling. Now hold BOOT on the other relay · ${minutes}`,
+    listening: `Listening for the other relay's call · ${minutes}`,
+    code: `Type this code on the other relay's page · ${minutes}`,
+    checking: "Checking the code.",
+    paired: `Paired with relay ${pairing?.peer}.`
+      + (pairing?.confirmed === false ? " It has not confirmed that. If its screen shows a new code, pair again." : ""),
+    ended: "Pairing ended.",
+  };
+  const parts = pairing ? [PAIR_TROUBLE[pairing.trouble], text[pairing.state]].filter(Boolean) : [];
+  el("pairState").hidden = !parts.length;
+  el("pairState").textContent = parts.join(" ");
+  el("pairOwnCode").hidden = !pairing?.code;
+  el("pairOwnCode").textContent = pairing?.code ?? "";
+  el("pairForm").hidden = !(pairing?.state === "calling" && found.length);
+  const chosen = el("pairRelay").value;
+  const known = [...el("pairRelay").options].map((option) => option.value);
+  if (known.join() !== found.map((relay) => relay.relay).join()) {
+    el("pairRelay").replaceChildren(
+      ...found.map((relay) => new Option(`${relay.relay}, ${relay.rssi_dbm} dBm`, relay.relay)));
+    if (found.some((relay) => relay.relay === chosen)) el("pairRelay").value = chosen;
+  }
+}
+
+/** A table cell or other element with text and, below it, smaller text. */
+function cell(text, detail, kind = "td") {
+  const node = document.createElement(kind);
+  node.append(text);
+  if (detail) node.append(Object.assign(document.createElement("small"), { textContent: detail }));
+  return node;
+}
+
+function displayRow(display) {
+  const row = document.createElement("tr");
+  const { seen } = display;
+  const age = seen?.ago_s ?? (seen?.utc ? Math.max(0, Math.round(Date.now() / 1000 - seen.utc)) : null);
+  const content = display.approved === false ? "Awaits approval"
+    : !seen ? "Unknown" : seen.applied_current ? "Up to date" : seen.stored_current ? "Refreshing" : "Pending";
+  const volts = seen?.battery_mv != null ? `${(seen.battery_mv / 1000).toFixed(2)} V` : "";
+  row.append(
+    cell(display.name || display.id, display.name ? `${display.id} · ${display.model}` : display.model, "th"),
+    cell(content),
+    cell(age == null ? "Not since the relay started" : ago(age), seen?.rssi_dbm != null ? `${seen.rssi_dbm} dBm` : ""),
+    cell(POWER[seen?.power] ?? "Unknown", volts),
+    cell(display.firmware, display.build ? `Build ${shortBuild(display.build)}` : ""),
+  );
+  return row;
+}
+
+function relayBlock(relay, facts, address) {
+  const block = document.createElement("section");
+  const title = document.createElement("h3");
+  title.append(relay.hostname || relay.relay);
+  const line = document.createElement("p");
+  line.className = "hint";
+  line.append([relay.hostname && relay.relay, `${relay.firmware ?? "firmware unknown"}`,
+    relay.build && `build ${shortBuild(relay.build)}`, ...facts].filter(Boolean).join(" · "));
+  if (address) {
+    line.append(" · ", Object.assign(document.createElement("a"), { href: `http://${address}/`, textContent: address }));
+  }
+  block.append(title, line);
+  if (!relay.displays?.length) {
+    block.append(cell(relay.displays ? "No displays." : "Its displays are not known yet.", "", "p"));
+    return block;
+  }
+  const scroll = Object.assign(document.createElement("div"), { className: "table-scroll", tabIndex: 0 });
+  const table = Object.assign(document.createElement("table"), { className: "fleet" });
+  const head = document.createElement("tr");
+  head.append(...["Display", "Content", "Last check-in", "Power", "Firmware"].map((name) => cell(name, "", "th")));
+  table.append(head, ...relay.displays.map(displayRow));
+  scroll.append(table);
+  block.append(scroll);
+  return block;
+}
+
+/** This relay and those behind it, each with its displays. */
+async function loadFleet(status) {
+  const { own, remotes } = await api("fleet");
+  const links = status.system.radio?.links ?? [];
+  el("fleet").replaceChildren(relayBlock(own, ["this relay"]), ...remotes.map((relay) => {
+    const link = links.find((other) => other.peer === relay.relay);
+    return relayBlock(relay, [`over LoRa, ${linkText(null, link)}`, relay.standing], relay.address);
+  }));
+}
+
+/** Politburo owns the settings of a relay it manages. Show them, but do not offer what the relay would refuse. */
+function showLocks(status) {
+  const { locked } = status;
+  if (status.wifi?.source !== wifiState?.source) {
+    overriding = status.wifi?.source === "override";
+    // The relay changed networks while the page was open.
+    if (wifiState && active === "settings") loadConfig().catch(() => {});
+  }
+  wifiState = status.wifi;
+  showWifiSource();
+  const wifi = status.wifi_open || overriding;
+  wifiOnly = locked && wifi;
+  el("otherFields").disabled = locked;
+  el("wifiFields").disabled = locked && !wifi;
+  el("saveSettings").disabled = locked && !wifi;
+  el("settingsLocked").hidden = !locked;
+  el("settingsLocked").textContent = "Politburo manages these settings. Change them there. "
+    + (status.wifi_open ? "Only the Wi-Fi networks can be changed here." : "Only its Wi-Fi networks can be overridden here.");
+  el("contentLocked").hidden = !locked;
+  for (const id of ["publish", "remove", "blank", "welcome", "saveWelcome"]) el(id).disabled = locked;
+  for (const field of el("packageForm").elements) field.disabled = locked;
+  if (!locked) el("packageForce").disabled = !el("packageOffer").checked;
+}
+
+/** Whose Wi-Fi networks the relay uses, and what choosing the other means. */
+function showWifiSource() {
+  el("wifiSource").hidden = !wifiState;
+  if (!wifiState) return;
+  const { source, trial, failed } = wifiState;
+  const active = source === "override";
+  el("wifiCentral").checked = !overriding;
+  el("wifiOverride").checked = overriding;
+  el("wifiCentral").disabled = active;
+  let note = "Choose Local override if the relay needs other networks to reach Politburo.";
+  if (active && trial) {
+    note = "The override is on trial. If the relay does not reach Politburo within 10 minutes of starting, it goes back to "
+      + "the networks before it.";
+  } else if (active) {
+    note = "The relay uses the networks set here. They stay until Politburo sends settings: save this relay's settings "
+      + "there to end the override.";
+  } else if (overriding) {
+    note = "Saving restarts the relay. If it does not reach Politburo within 10 minutes, it goes back to the networks it "
+      + "has now. The next settings from Politburo end the override.";
+  } else if (failed) {
+    note = "The last local override did not reach Politburo within 10 minutes, so the relay went back to these networks.";
+  } else if (source === "reverted") {
+    note = "The newest networks from Politburo did not reach it within 10 minutes, so the relay went back to these.";
+  } else if (trial) {
+    note = "These networks are on trial. If the relay does not reach Politburo within 10 minutes of starting, it goes back "
+      + "to the ones before them.";
+  }
+  el("wifiSourceNote").textContent = note;
+}
+
+/** Choose between Politburo's networks and an override. Nothing changes before saving. */
+async function chooseWifi(override) {
+  overriding = override;
+  // Going back drops what was typed.
+  if (!override) await loadConfig();
+  await refresh();
+}
+
+async function startPairing(role) {
+  if (role === "remote" && !confirm("Is a LoRa antenna attached to this relay? Sending without one can damage it.")) return;
+  await api("radio-pairing", "POST", { role });
+  await loadRadio();
+}
+
+async function enterPairCode() {
+  await api("radio-pairing", "PUT", { relay: el("pairRelay").value, code: el("pairCode").value });
+  el("pairCode").value = "";
+  await loadRadio();
 }
 
 /** The Display defaults panel as a settings change. */
@@ -185,6 +418,11 @@ async function saveConfig() {
   config.profiles = [0, 1, 2]
     .map((index) => readFields(Object.keys(profileFields), String(index)))
     .filter((profile) => profile.ssid);
+  if (wifiOnly) {
+    const { restart } = await api(wifiState ? "wifi-override" : "settings", "PUT", { profiles: config.profiles });
+    notify(restart ? "Saved. The relay restarts on these networks, perhaps at another address." : "Nothing changed.");
+    return;
+  }
   config.mqtt = readFields(["uri", "username", "password", "root", "ca", "allow_plaintext"]);
   config.display = readDisplayDefaults();
   const resetAll = el("d_reset_all").checked;
@@ -394,13 +632,16 @@ async function loadContent() {
   await measure();
 }
 
-async function show(id) {
+/** Open a tab. Its address goes into the history unless it stays or is there already. */
+async function show(id, address = true) {
   active = id;
+  if (address && location.pathname !== PATHS[id]) history.pushState(null, "", PATHS[id]);
   for (const section of document.querySelectorAll("main > section")) {
     section.hidden = section.id !== id;
   }
   for (const button of document.querySelectorAll("[data-tab]")) {
-    button.setAttribute("aria-current", button.dataset.tab === id);
+    if (button.dataset.tab === id) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   }
   if (id === "settings") await loadConfig();
   if (id === "content") await loadContent();
@@ -413,6 +654,12 @@ function clockText(utc) {
   const skew = Math.round(utc - Date.now() / 1000);
   const text = new Date(utc * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
   return Math.abs(skew) >= 5 ? `${text} (${skew > 0 ? "+" : ""}${skew} s)` : text;
+}
+
+/** When something happened that the relay noted at uptime `at`. Works for events from before it knew the time. */
+function eventTime(at, { utc, uptime_s: uptime }) {
+  if (!utc) return `${ago(uptime - at)}`;
+  return new Date((utc - uptime + at) * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
 }
 
 function ago(seconds) {
@@ -703,11 +950,12 @@ function showName({ hostname, device, firmware, system }) {
   document.title = `${hostname || device} · Hopaganda Relay`;
 }
 
-/** Show only the tabs and panels the current access can use. A tab that was just locked away returns to Overview. */
+/** Show only the tabs and panels the current access can use. A locked tab gives way to Overview, but
+ * keeps its address, so that unlocking or a reload returns to it. */
 function showAccess() {
   for (const node of document.querySelectorAll("[data-access]")) node.hidden = !access[node.dataset.access];
   const tab = document.querySelector(`[data-tab="${active}"]`);
-  if (tab?.hidden) show("overview").catch(() => {});
+  if (tab?.hidden) show("overview", false).catch(() => {});
 }
 
 async function refresh() {
@@ -720,6 +968,7 @@ async function refresh() {
   }
   showSession(status);
   showName(status);
+  showLocks(status);
   if (active !== "overview") return;
   const system = status.system;
   el("cards").replaceChildren();
@@ -756,9 +1005,11 @@ async function refresh() {
     if (status.maintenance && !status.admin_required) await show("settings");
   }
   if (status.admin) {
+    await loadFleet(status);
     await loadManaged(status);
+    await loadRadio(status);
     const events = await api("events");
-    el("events").textContent = events.reverse().map(([uptime, text]) => `${uptime}s  ${text}`).join("\n");
+    el("events").textContent = events.reverse().map(([at, text]) => `${eventTime(at, status)}  ${text}`).join("\n");
   }
 }
 
@@ -801,6 +1052,17 @@ async function loadManaged(status) {
   }
   el("managedDetail").textContent = detail.join(" · ");
   const local = ["standalone", "decommissioned", "revoked"].includes(managed.mode);
+  const chain = local || managed.mode === "pending" ? managed.remotes || [] : [];
+  el("managedChain").hidden = !chain.length;
+  el("managedChain").replaceChildren(...chain.map((remote) => {
+    const item = document.createElement("li");
+    const name = remote.hostname ? `${remote.hostname} (${remote.relay})` : remote.relay;
+    const displays = remote.displays?.length ? `with ${remote.displays.join(", ")}` : "without displays";
+    item.textContent = remote.displays
+      ? `Relay ${name} joins with this one over LoRa, ${displays}.`
+      : `Relay ${name} has not been heard from yet. Wait for it, or it joins later and its displays need approval.`;
+    return item;
+  }));
   el("managedEnroll").hidden = !local;
   if (local && !el("managedUrl").value && attempt?.url) el("managedUrl").value = attempt.url;
   el("managedCancel").hidden = !running;
@@ -836,8 +1098,12 @@ async function updateFirmware() {
 }
 
 function bindControls() {
-  for (const button of document.querySelectorAll("[data-tab]")) {
-    button.onclick = handle(() => show(button.dataset.tab));
+  for (const link of document.querySelectorAll("[data-tab]")) {
+    link.onclick = (event) => {
+      // A new browser tab is the browser's business.
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      handle(() => show(link.dataset.tab))(event);
+    };
   }
   for (const button of document.querySelectorAll("[data-job]")) {
     button.onclick = handle(async () => {
@@ -852,7 +1118,7 @@ function bindControls() {
     await refresh();
     if (!token) return;
     notify("Unlocked");
-    await show(active);
+    await show(tabAtAddress());
   });
   el("lock").onclick = () => {
     setToken("");
@@ -864,6 +1130,8 @@ function bindControls() {
     clearTimeout(typingTimer);
     typingTimer = setTimeout(measure, 300);
   };
+  el("wifiCentral").onchange = handle(() => chooseWifi(false));
+  el("wifiOverride").onchange = handle(() => chooseWifi(true));
   el("template").onchange = () => {
     showTemplate();
     measure();
@@ -909,6 +1177,13 @@ function bindControls() {
   };
   el("packageForm").onsubmit = handle(savePackage);
   el("radioForm").onsubmit = handle(saveRadio);
+  el("pairBridge").onclick = handle(() => startPairing("bridge"));
+  el("pairRemote").onclick = handle(() => startPairing("remote"));
+  el("pairStop").onclick = handle(async () => {
+    await api("radio-pairing", "DELETE");
+    await loadRadio();
+  });
+  el("pairForm").onsubmit = handle(enterPairCode);
   el("packageFetch").onclick = handle(async () => {
     await api("displays/firmware/fetch", "POST");
     notify("Fetching the package again");
@@ -936,10 +1211,26 @@ function bindControls() {
 
 for (let index = 0; index < 3; index++) addNetworkProfile(index);
 bindControls();
-handle(() => show("overview"))();
+addEventListener("popstate", handle(async () => {
+  active = tabAtAddress();
+  await show(active, false);
+  showAccess();
+}));
+handle(async () => {
+  const wanted = active;
+  for (const section of document.querySelectorAll("main > section")) section.hidden = section.id !== wanted;
+  // What this visitor may see comes first; a locked tab turns into Overview there.
+  if (wanted !== "overview") await refresh();
+  if (active === wanted) await show(wanted, false);
+})();
 setInterval(() => {
   if (document.hidden) return;
   // Status polls keep the masthead current on every tab.
   refresh().catch(() => {});
   if (active === "displays") loadDisplays().catch(() => {});
 }, 5000);
+setInterval(() => {
+  // A pairing moves faster than the rest.
+  const pairs = pairing && !["paired", "ended"].includes(pairing.state);
+  if (!document.hidden && active === "overview" && access.admin && pairs) loadRadio().catch(() => {});
+}, 2000);

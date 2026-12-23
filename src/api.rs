@@ -1,4 +1,5 @@
 use super::*;
+use hopaganda_proto::managed::WifiSource;
 use serde_json::{Value, json};
 
 pub struct Request<'a> {
@@ -264,7 +265,11 @@ impl<S: Store> Relay<S> {
                 }
             }
             if r.method != "GET" {
-                self.event(r.uptime, "LoRa pairings changed");
+                let what = if r.method == "DELETE" { "ended" } else { "set" };
+                self.event(
+                    r.uptime,
+                    format!("LoRa pairing with relay {} {what}", rest.trim_start_matches('/')),
+                );
                 if enabled {
                     action = Action::RadioLinks(links);
                 }
@@ -275,26 +280,71 @@ impl<S: Store> Relay<S> {
                 action,
             });
         }
+        if path == "radio-pairing" {
+            if !authenticated {
+                return Err(Error::Forbidden);
+            }
+            let now = r.uptime * 1000;
+            match r.method {
+                "GET" => (),
+                "POST" => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Start {
+                        role: crate::lora::Role,
+                    }
+                    let Start { role } = serde_json::from_slice(r.body)?;
+                    self.start_radio_pairing(role, now)?;
+                }
+                "PUT" => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Code {
+                        relay: DeviceId,
+                        code: String,
+                    }
+                    let Code { relay, code } = serde_json::from_slice(r.body)?;
+                    self.enter_radio_code(relay, &code, now)?;
+                }
+                "DELETE" => self.stop_radio_pairing(),
+                _ => return Err(Error::NotFound),
+            }
+            return Ok(Response {
+                status,
+                body: serde_json::to_vec(&json!({"pairing":self.radio_pairing_json(now)}))?,
+                action,
+            });
+        }
         let value = match route {
             ("GET", "status") | ("GET", "diagnostics") => json!({
                 "firmware":VERSION,"device":self.id.to_string(),"hostname":s.hostname,"wire":wire::VERSION,"uptime_s":r.uptime,
                 "time_known":r.utc.is_some(),"utc":r.utc,"revision":self.state.revision,"displays":self.display_count(),
                 "mode":self.mode(),
+                // Politburo owns the settings and the content, but perhaps not the Wi-Fi networks.
+                "locked":self.managed(),"wifi_open":!self.managed() || self.via_bridge(),"wifi":self.wifi_json(),
                 "limit":wire::MAX_RECORD_BYTES,
                 "admin_required":s.admin_token.is_set(),"maintenance":r.maintenance_ap,"system":r.metrics,
                 // What the presented token grants, so the page can show real access and drop a rejected token.
                 "admin":admin,"editor":writer && s.content_enabled,"token_valid":authenticated || content_token
             }),
             ("GET", "events") => json!(self.events),
+            ("GET", "fleet") => self.fleet_json(r.uptime),
             ("GET", "settings") => s.sanitized()?,
-            ("PUT", "settings") => {
+            ("PUT", "settings" | "wifi-override") => {
                 guard_json(r.body, true)?;
+                let asked = path == "wifi-override";
                 let updated = s.patch(r.body, || self.store.salt())?;
-                // Politburo owns a managed relay's settings. The one local change is emergency Wi-Fi repair from the
-                // recovery AP. Behind a LoRa bridge the Wi-Fi profiles are the relay's own.
+                // Politburo owns a managed relay's settings. The one local change is a Wi-Fi override, asked for as
+                // such or made from the recovery AP. Behind a LoRa bridge the Wi-Fi profiles are the relay's own.
                 let via_bridge = self.via_bridge();
+                if asked && (via_bridge || !self.managed()) {
+                    return Err(Error::NotFound);
+                }
+                if asked && updated.profiles.is_empty() {
+                    return Err(Error::Settings);
+                }
                 if self.managed()
-                    && !((r.maintenance_ap || via_bridge)
+                    && !((asked || r.maintenance_ap || via_bridge)
                         && Settings {
                             profiles: s.profiles.clone(),
                             ..updated.clone()
@@ -305,6 +355,7 @@ impl<S: Store> Relay<S> {
                 let restart = s.profiles != updated.profiles || s.hostname != updated.hostname || s.ntp != updated.ntp;
                 let broker = s.mqtt != updated.mqtt;
                 let package_url = s.display_firmware_url != updated.display_firmware_url;
+                let before = s.clone();
                 let mut next = self.state.clone();
                 if s.mqtt.root != updated.mqtt.root || s.mqtt.uri != updated.mqtt.uri {
                     next.sources.clear();
@@ -316,15 +367,27 @@ impl<S: Store> Relay<S> {
                     let personal = hopaganda_proto::managed::display_profiles(&profiles, downloads);
                     next.settings.display.profiles = Some(personal);
                 }
-                // A local repair stands until the despot adopts or replaces it with a new settings revision.
+                // An override that reaches Politburo stands until the despot adopts or replaces it with a new settings
+                // revision. One that does not is undone, except on a revoked relay, which no set would let in.
                 let repair = self.managed() && !via_bridge && restart;
                 if let Some(m) = next.managed.as_mut().filter(|_| repair) {
-                    m.wifi = hopaganda_proto::managed::WifiSource::Override;
-                    m.wifi_previous = None;
+                    if m.mode != crate::managed::Stored::Managed {
+                        m.wifi_previous = None;
+                    } else if m.wifi_previous.is_none() {
+                        let previous: Vec<_> = s.profiles.iter().map(|p| p.managed()).collect();
+                        m.wifi_previous = Some(previous).filter(|p| !p.is_empty());
+                        m.wifi_before = m.wifi;
+                    } else if m.wifi != WifiSource::Override {
+                        // A central set still on trial gives way: what worked before it stays the way back.
+                        m.wifi_before = WifiSource::Reverted;
+                    }
+                    m.wifi = WifiSource::Override;
+                    m.wifi_failed = false;
                 }
                 self.commit(next)?;
                 if repair {
                     self.intake.report_pending = true;
+                    self.intake.wifi_waits = true;
                 }
                 if package_url {
                     self.display_firmware_url_changed();
@@ -334,7 +397,29 @@ impl<S: Store> Relay<S> {
                 } else if broker {
                     action = Action::Broker;
                 }
-                self.event(r.uptime, "Settings saved");
+                let mut changed = Vec::new();
+                let (was, now) = (&before, &self.state.settings);
+                for (name, differs) in [
+                    (
+                        if repair { "local Wi-Fi override" } else { "Wi-Fi" },
+                        was.profiles != now.profiles,
+                    ),
+                    ("hostname", was.hostname != now.hostname),
+                    ("time zone", was.time_zone != now.time_zone),
+                    ("NTP server", was.ntp != now.ntp),
+                    ("MQTT", was.mqtt != now.mqtt),
+                    ("display defaults", was.display != now.display),
+                ] {
+                    if differs {
+                        changed.push(name);
+                    }
+                }
+                let event = match (changed.is_empty(), restart) {
+                    (true, _) => "Settings saved".into(),
+                    (false, false) => format!("Settings saved: {}", changed.join(", ")),
+                    (false, true) => format!("Settings saved: {}; restarting", changed.join(", ")),
+                };
+                self.event(r.uptime, event);
                 json!({"ok":true,"restart":restart})
             }
             ("GET", "content") => json!({"revision":self.state.revision,"issued_at":self.state.issued_at,

@@ -61,7 +61,7 @@ fn run(d: &Arc<Device>) {
                     // The broker session moves to the managed credentials.
                     d.broker_changed.store(true, Relaxed);
                 }
-                _ => println!(
+                _ => warnln!(
                     "Enrollment: ended ({})",
                     page["enrollment"]["reason"].as_str().unwrap_or("?")
                 ),
@@ -121,8 +121,8 @@ fn run(d: &Arc<Device>) {
                 );
             }
             Outcome::Answer { status, .. } if *status >= 400 => println!("Enrollment: answer {status}"),
-            Outcome::Unreachable { reason, .. } => println!("Enrollment: no answer ({reason})"),
-            Outcome::Broker(Err(reason)) => println!("Enrollment: broker test failed ({reason})"),
+            Outcome::Unreachable { reason, .. } => warnln!("Enrollment: no answer ({reason})"),
+            Outcome::Broker(Err(reason)) => warnln!("Enrollment: broker test failed ({reason})"),
             _ => {}
         }
         if let Some(after) = d.with(|r| r.enrollment_outcome(outcome, seconds())) {
