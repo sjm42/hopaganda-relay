@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 (2026-12-23)
+
+- The display lists on the page and in Politburo say since when a display runs on battery and when its battery was last
+  full, such as "on battery for 23 days". Over LoRa too. Needs display firmware 2.2.0, and Politburo 2.2.0 first.
+- **DONE, You can leave** goes away when the relay leaves the Service Wi-Fi, a minute after the last download or the
+  restart. It stayed for 15 minutes.
+
 ## 2.1.0 (2026-12-23)
 
 - **Two relays pair over LoRa with a six-digit code**, from the page and a button instead of with `curl`. Start it under

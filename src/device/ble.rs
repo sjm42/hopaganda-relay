@@ -253,6 +253,14 @@ impl Visit {
                 )),
                 _ => self.events.push(format!("holds revision {} already", state.revision)),
             },
+            (Q::PowerTimes(times), A::Ack) => {
+                if let Some(since) = times.battery_since {
+                    self.events.push(format!(
+                        "on battery since {}",
+                        crate::console::wall(since.saturating_mul(1000))
+                    ));
+                }
+            }
             (_, A::Rejected(reason)) => self.events.push(format!("refused ({reason:?})")),
             _ => {}
         }

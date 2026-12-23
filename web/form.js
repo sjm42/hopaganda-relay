@@ -278,11 +278,12 @@ function displayRow(display) {
   const content = display.approved === false ? "Awaits approval"
     : !seen ? "Unknown" : seen.applied_current ? "Up to date" : seen.stored_current ? "Refreshing" : "Pending";
   const volts = seen?.battery_mv != null ? `${(seen.battery_mv / 1000).toFixed(2)} V` : "";
+  const [power, since] = powerState(seen);
   row.append(
     cell(display.name || display.id, display.name ? `${display.id} · ${display.model}` : display.model, "th"),
     cell(content),
     cell(age == null ? "Not since the relay started" : ago(age), seen?.rssi_dbm != null ? `${seen.rssi_dbm} dBm` : ""),
-    cell(POWER[seen?.power] ?? "Unknown", volts),
+    cell(power || "Unknown", [volts, since].filter(Boolean).join(" · ")),
     cell(display.firmware, display.build ? `Build ${shortBuild(display.build)}` : ""),
   );
   return row;
@@ -663,9 +664,34 @@ function eventTime(at, { utc, uptime_s: uptime }) {
 }
 
 function ago(seconds) {
-  if (seconds < 90) return `${seconds} s ago`;
-  if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
-  return `${Math.round(seconds / 3600)} h ago`;
+  return `${lasting(seconds)} ago`;
+}
+
+/** How long, in one unit: "40 s", "12 min", "31 h" or "23 days". */
+function lasting(seconds) {
+  if (seconds < 90) return `${seconds} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 172800) return `${Math.round(seconds / 3600)} h`;
+  return `${Math.floor(seconds / 86400)} days`;
+}
+
+/** A moment in the browser's time zone, such as "30 Nov 2026, 18:37". */
+function moment(utc) {
+  return new Date(utc * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** A display's power as text and since when it is so, for displays that tell. */
+function powerState(seen) {
+  const power = POWER[seen?.power];
+  if (!power) return ["", ""];
+  const { battery_since: since, full } = seen;
+  if (seen.power === "battery") {
+    const long = since && Math.max(0, Math.round(Date.now() / 1000 - since));
+    return [since ? `${power} for ${lasting(long)}` : power,
+      [since && `since ${moment(since)}`, full && `last full ${moment(full)}`].filter(Boolean).join(", ")];
+  }
+  if (!full) return [power, ""];
+  return [power, seen.power === "charged" ? `full since ${moment(full)}` : `last full ${moment(full)}`];
 }
 
 /** A display's power state, as the display list names it. */
@@ -738,7 +764,7 @@ function displayPanel(display) {
   const seen = display.seen
     ? [`Checked in ${ago(display.seen.ago_s)} (${display.seen.start})`, signal(display.seen),
       [display.seen.battery_mv != null && `${(display.seen.battery_mv / 1000).toFixed(2)} V`,
-        POWER[display.seen.power]].filter(Boolean).join(", ")]
+        ...powerState(display.seen)].filter(Boolean).join(", ")]
     : ["Not seen since the relay started"];
   const firmware = `firmware ${versionBuild(display.firmware, display.seen?.build)}`;
   facts.textContent = [`${display.width}×${display.height}`, firmware, ...seen].filter(Boolean).join(" · ");

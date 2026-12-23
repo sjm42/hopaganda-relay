@@ -676,6 +676,12 @@ mod display_link {
         r.ble_exchange(PEER, true, Some(-60), &hello(display, "0.1.0"), uptime, utc);
     }
 
+    pub(super) fn tell_power_times(r: &mut Relay<Memory>, battery_since: u64, full: u64) {
+        let (battery_since, full) = (Some(battery_since), Some(full));
+        let times = link::encode_request(&LinkRequest::PowerTimes(link::PowerTimes { battery_since, full })).unwrap();
+        assert_eq!(exchange(r, PEER, &times, 510).0, LinkResponse::Ack);
+    }
+
     fn admin() -> Relay<Memory> {
         let mut r = boot(None);
         setup(&mut r);
@@ -846,6 +852,24 @@ mod display_link {
         assert_eq!((status.content.stored, status.content.applied), (None, None));
         // Nothing changed since: nothing to publish.
         assert!(statuses(&mut r, false).is_empty());
+
+        // A display tells since when it runs on battery. The next check-in keeps that until the display tells again.
+        let times = link::PowerTimes {
+            battery_since: Some(4_000),
+            full: Some(3_000),
+        };
+        assert_eq!(request(&mut r, LinkRequest::PowerTimes(times)), LinkResponse::Ack);
+        let [status] = statuses(&mut r, false).try_into().unwrap();
+        assert_eq!(
+            (status.battery_since_ms, status.full_ms),
+            (Some(4_000_000), Some(3_000_000))
+        );
+        let list: Value = serde_json::from_slice(&call(&mut r, "GET", "displays", b"", ADMIN, false).body).unwrap();
+        assert_eq!(list["displays"][0]["seen"]["battery_since"], 4_000);
+        // On external power only the last full time stays.
+        greet(&mut r, 63);
+        let [status] = statuses(&mut r, false).try_into().unwrap();
+        assert_eq!((status.battery_since_ms, status.full_ms), (None, Some(3_000_000)));
 
         // Storing the offered frame maps back to the central revision.
         let LinkResponse::Offer(offer) = request(&mut r, LinkRequest::Sync) else {
@@ -4331,6 +4355,14 @@ mod remote_relays {
         assert!(
             sign["seen"].is_object() && sign["seen"]["applied_current"] == false,
             "{sign}"
+        );
+        // Since when it runs on battery comes over the radio too.
+        super::display_link::tell_power_times(&mut site.remote, 700, 600);
+        site.talk();
+        let sign = &get(&mut site.bridge, "fleet")["remotes"][0]["displays"][0];
+        assert_eq!(
+            (&sign["seen"]["battery_since"], &sign["seen"]["full"]),
+            (&json!(700), &json!(600))
         );
         // On the remote relay itself it is an own display.
         let own = &get(&mut site.remote, "fleet")["own"]["displays"][0];

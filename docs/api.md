@@ -82,7 +82,7 @@ credentials on an untrusted network.
   or after its own networks fail. It fetches the files with the address and certificate pin from its bridge and a token
   for downloads only, and leaves that network a minute after the last one. Meanwhile its web page can be reached there.
   The OLED stays on and shows the network it waits for, the download in percent, the restart, and `DONE` when the
-  visitor can leave.
+  visitor can leave. That goes away with the network, a minute after the last download or the restart.
 - Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
   A backup is everything a relay needs to carry on: the settings record (network and MQTT secrets in plain text,
   token hashes, display defaults with their Wi-Fi passwords, private key material, content and input digests),
@@ -263,7 +263,8 @@ the relay is up to the operator's network. Politburo must accept the field befor
 
 **Display status.** While managed, the relay publishes `relay/R/display/D/status`, retained, for each approved
 display after its check-in and after it stores a frame, and for every approved display seen since start on each
-connect. The record carries the check-in time, model, firmware and short build, power, battery and signal, the
+connect. The record carries the check-in time, model, firmware and short build, power, battery and signal, since
+when it runs on battery and when the battery was last full, the
 offered and held settings fingerprints with the local-field mask and the managed feature, and the stored and applied
 frames as central revisions. A frame counts only when it matches the frame the relay offers for the central revision
 it holds; an older one is left out. Displays seen before a restart wait for their next check-in. The relay does not
@@ -398,6 +399,8 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
   plain reading of the weaker one after every visit.
 - **Power.** `seen.battery_mv` is the display's battery at rest and `seen.power` its charger's report: `battery`,
   `charging`, `charged` or `external` (external power without charging), null when unknown.
+  `seen.battery_since` and `seen.full` are UTC seconds: since when it runs on battery, and when the battery was first full
+  after external power last came. Each is null when unknown or from display firmware before 2.2.0.
 
 Example list:
 
@@ -406,7 +409,7 @@ Example list:
  "displays":[{"id":"0a1b2c3d4e5f","address":"0a:1b:2c:3d:4e:61","model":"E1002","firmware":"1.0.0","width":800,
  "height":480,"format":3,"battery":false,"buttons":true,"enrolled_at":1765000000,"removing":false,
  "seen":{"ago_s":12,"utc":1765000300,"rssi_dbm":-61,"relay_rssi_dbm":-64,"battery_mv":null,"power":null,"start":"timer",
- "stored":3,"applied":2,"transferred":3,"stored_current":true,"applied_current":false,
+ "battery_since":null,"full":null,"stored":3,"applied":2,"transferred":3,"stored_current":true,"applied_current":false,
  "build":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"},
  "update":{"version":"1.0.1","done":655200,"total":1321363,"installed":false,"seconds":95,"ago_s":0,"running":"1.0.0",
  "build":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"}}],

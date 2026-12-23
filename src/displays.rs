@@ -5,8 +5,8 @@ use super::*;
 use hopaganda_proto::{
     firmware::{BLOCK_BYTES, DISPLAY_PROJECT, Header, app_build},
     link::{
-        self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, Reject, Request as LinkRequest,
-        Response as LinkResponse, SettingsOffer, SettingsState,
+        self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, PowerTimes, Reject,
+        Request as LinkRequest, Response as LinkResponse, SettingsOffer, SettingsState,
     },
     managed as central,
     settings::{self as display_settings, Field as SettingsField},
@@ -103,6 +103,8 @@ struct Seen {
     build: Option<[u8; 32]>,
     battery_mv: Option<u16>,
     power: Option<link::Power>,
+    /// When that last changed, from displays that tell. Kept over later check-ins until the display tells again.
+    power_times: PowerTimes,
     start: &'static str,
     stored: Option<FrameState>,
     applied: Option<FrameState>,
@@ -935,6 +937,13 @@ impl<S: Store> Relay<S> {
                 );
                 reply(LinkResponse::Ack)
             }
+            LinkRequest::PowerTimes(times) => {
+                if let Some(s) = self.displays.seen.get_mut(&id) {
+                    s.power_times = times;
+                }
+                self.displays.status_pending.insert(id);
+                reply(LinkResponse::Ack)
+            }
             LinkRequest::Firmware => {
                 if self.firmware_for(&association, &seen).is_some() && self.firmware_busy(&id, uptime) {
                     // The display asks again at its next check-in.
@@ -1599,6 +1608,7 @@ impl<S: Store> Relay<S> {
                 "seen":seen.map(|s| json!({
                     "ago_s":uptime.saturating_sub(s.uptime_s),"utc":s.utc,"rssi_dbm":s.rssi_dbm,
                     "battery_mv":s.battery_mv,"power":s.power.map(power_name),
+                    "battery_since":s.power_times.battery_since,"full":s.power_times.full,
                     "stored_current":holds(s.stored),"applied_current":holds(s.applied),
                 })),
             })
@@ -1629,6 +1639,8 @@ impl<S: Store> Relay<S> {
             build: seen.build.map(|b| b[..4].iter().map(|x| format!("{x:02x}")).collect()),
             power: seen.power.map(Into::into),
             battery_mv: seen.battery_mv,
+            battery_since_ms: seen.power_times.battery_since.map(|s| s.saturating_mul(1000)),
+            full_ms: seen.power_times.full.map(|s| s.saturating_mul(1000)),
             rssi_dbm: seen.rssi_dbm,
             settings: DisplaySettingsState {
                 offered: self.settings_offer(display).map(|o| Fingerprint(o.fingerprint)),
@@ -1647,7 +1659,12 @@ impl<S: Store> Relay<S> {
 
     fn saw(&mut self, hello: &Hello<'_>, rssi_dbm: Option<i8>, uptime: u64, utc: Option<u64>) {
         let id = hello.display.to_string();
-        let transferred = self.displays.seen.get(&id).and_then(|s| s.transferred);
+        let before = self.displays.seen.get(&id);
+        let transferred = before.and_then(|s| s.transferred);
+        let mut power_times = before.map(|s| s.power_times).unwrap_or_default();
+        if hello.power != Some(link::Power::Battery) {
+            power_times.battery_since = None;
+        }
         self.displays.status_pending.insert(id.clone());
         self.displays.seen.insert(
             id,
@@ -1659,6 +1676,7 @@ impl<S: Store> Relay<S> {
                 build: hello.build,
                 battery_mv: hello.battery_mv,
                 power: hello.power,
+                power_times,
                 start: start_name(hello.start),
                 stored: hello.stored,
                 applied: hello.applied,
@@ -1747,7 +1765,9 @@ impl<S: Store> Relay<S> {
                         "ago_s":uptime.saturating_sub(s.uptime_s), "utc":s.utc, "rssi_dbm":s.rssi_dbm,
                         "build":s.build.as_ref().map(|b| full_hex(b)),
                         "relay_rssi_dbm":s.relay_rssi_dbm,
-                        "battery_mv":s.battery_mv, "power":s.power.map(power_name), "start":s.start, "stored":revision(s.stored),
+                        "battery_mv":s.battery_mv, "power":s.power.map(power_name), "start":s.start,
+                        "battery_since":s.power_times.battery_since, "full":s.power_times.full,
+                        "stored":revision(s.stored),
                         "applied":revision(s.applied), "transferred":s.transferred,
                         "stored_current":holds(s.stored), "applied_current":holds(s.applied)
                     })),

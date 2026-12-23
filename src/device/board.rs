@@ -463,8 +463,9 @@ impl Screen {
 impl Device {
     /// What a remote relay shows whoever came with the Service Wi-Fi.
     fn visit_screen(&self) -> Option<String> {
-        /// How long "done" stays.
-        const DONE_S: u64 = 900;
+        /// How long "done" stays: as long as the relay stays connected after the last download. After a restart into
+        /// a new image it is not connected any more, and shows it for the same time.
+        const DONE_S: u64 = 60;
         let s = &self.status;
         let (remote, restarting) = self.with(|r| (r.via_bridge(), r.relay_image_restarting()));
         if !remote {
@@ -493,7 +494,7 @@ impl Device {
                 return Some("SERVICE WI-FI\nconnected\n\nAsking Politburo\nfor the firmware.\nPlease wait".into());
             }
         }
-        (done_at > 0 && seconds() < done_at + DONE_S)
+        (done_at > 0 && (s.visiting.load(Relaxed) || seconds() < done_at + DONE_S))
             .then(|| format!("DONE\n\nYou can leave.\n\nHopaganda {VERSION}\n{}", &self.id[6..]))
     }
 }

@@ -431,6 +431,7 @@ impl<S: Store> Relay<S> {
                         "build":seen.as_ref().and_then(|s| s.build.as_ref()),
                         "seen":seen.as_ref().map(|s| json!({
                             "utc":s.observed_ms.map(|ms| ms / 1000),"rssi_dbm":s.rssi_dbm,"battery_mv":s.battery_mv,
+                            "battery_since":s.battery_since_ms.map(|ms| ms / 1000),"full":s.full_ms.map(|ms| ms / 1000),
                             "power":s.power,"stored_current":current(s.content.stored),
                             "applied_current":current(s.content.applied),
                         })),
