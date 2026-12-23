@@ -11,7 +11,7 @@ use hopaganda_proto::{
     managed as central,
     settings::{self as display_settings, Field as SettingsField},
 };
-use hopaganda_render::{Branding, Document, Field, Profile, RenderError, Warning};
+use hopaganda_render::{Branding, Document, Field, Format, Profile, RenderError, Warning};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -69,6 +69,20 @@ struct Association {
     maintenance: bool,
 }
 
+impl Association {
+    /// What to render for this display, if this relay can.
+    fn panel(&self) -> Option<Profile> {
+        let panel = Profile {
+            width: self.width,
+            height: self.height,
+            format: Format::from_id(self.format)?,
+        };
+        // The size of both panels so far. A display does not get to choose how much memory a rendering takes.
+        let known = Profile::e1002();
+        ((panel.width, panel.height) == (known.width, known.height)).then_some(panel)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Archive {
@@ -106,15 +120,13 @@ struct Seen {
 /// welcome or identification text.
 pub type RenderInput = Operation<'static>;
 
-/// The current default content rendered for the E1002 profile. Held in RAM only, never persisted, and replaced when
+/// The current default content rendered for one kind of panel. Held in RAM only, never persisted, and replaced when
 /// the content changes.
 pub struct Rendering {
     input: RenderInput,
     revision: u64,
     fingerprint: [u8; 32],
-    format: u8,
-    width: u16,
-    height: u16,
+    panel: Profile,
     pub(crate) stream: Vec<u8>,
     /// Renderer warnings in words, such as truncated text.
     warnings: Vec<String>,
@@ -171,13 +183,12 @@ fn warning(warning: &Warning) -> String {
     }
 }
 
-/// Render default content for an E1002 in its native landscape orientation. Pure CPU work: run it without locks.
+/// Render default content for `panel` in its native landscape orientation. Pure CPU work: run it without locks.
 /// Fails with a message for the page.
-pub fn render(input: &RenderInput, revision: u64) -> std::result::Result<Rendering, String> {
-    let profile = Profile::e1002();
+pub fn render(input: &RenderInput, revision: u64, panel: Profile) -> std::result::Result<Rendering, String> {
     let rendered = Document::with_operation(input, |document| {
         let document = document.unwrap_or(Document::Blank);
-        hopaganda_render::render(&document, &profile, &Branding::built_in())
+        hopaganda_render::render(&document, &panel, &Branding::built_in())
     })
     .map_err(failure)?;
     let frame = rendered.frame;
@@ -189,26 +200,49 @@ pub fn render(input: &RenderInput, revision: u64) -> std::result::Result<Renderi
         input: input.clone(),
         revision: revision.max(1),
         fingerprint: frame.fingerprint(),
-        format: frame.format().id(),
-        width: frame.width(),
-        height: frame.height(),
+        panel,
         stream,
         warnings: rendered.warnings.iter().map(warning).collect(),
     })
 }
 
-/// A display firmware package held in RAM for displays to fetch: never persisted, fetched again after a restart.
+/// The bytes of a package: in the relay's flash, mapped into memory.
+type PackageBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// A display firmware package held for displays to fetch.
 pub struct Package {
     /// Where it came from: the URL, or `politburo:` and the digest.
     url: String,
-    bytes: Arc<Vec<u8>>,
+    bytes: PackageBytes,
     digest: [u8; 32],
     model: String,
     version: String,
     /// The image's ELF SHA-256, from its application descriptor in the first block.
     build: Option<[u8; 32]>,
     image_bytes: u32,
-    fetched_s: u64,
+    /// When it was fetched. `None` when it was in flash already as the relay started.
+    fetched_s: Option<u64>,
+}
+
+impl Package {
+    fn bytes(&self) -> &[u8] {
+        (*self.bytes).as_ref()
+    }
+}
+
+/// What a package's header and first block say.
+struct Contents {
+    model: String,
+    version: String,
+    image_bytes: u32,
+    build: Option<[u8; 32]>,
+}
+
+/// Why a package is refused.
+struct Refusal {
+    message: String,
+    /// The file Politburo named is wrong: not fetched again until the settings name another.
+    lasting: bool,
 }
 
 /// Where the display firmware package comes from.
@@ -293,13 +327,16 @@ pub(crate) struct Displays {
     forget: Vec<Address>,
     /// The stored record could not be read. Keep it untouched and refuse changes.
     locked: bool,
-    rendering: Option<Rendering>,
+    /// The content rendered for each kind of panel among the displays.
+    renderings: Vec<Rendering>,
     /// Why the content of this revision cannot be rendered.
     failure: Option<(RenderInput, u64, String)>,
     /// The last page preview of unsaved content: never offered to displays.
     preview: Option<Rendering>,
     /// Display firmware fetched from the configured URL or from Politburo.
     package: Option<Package>,
+    /// The relay's flash has no partition for a package.
+    no_package_room: bool,
     /// A package from Politburo refused by size, digest or header, by source label: not fetched again until the
     /// settings name another file.
     invalid: Option<String>,
@@ -703,17 +740,33 @@ impl<S: Store> Relay<S> {
         (input, self.state.revision.max(1))
     }
 
-    /// Whether the held rendering is missing or no longer matches the content.
-    pub fn needs_rendering(&self) -> bool {
-        let (input, revision) = self.render_input();
-        !self
-            .displays
-            .rendering
-            .as_ref()
-            .is_some_and(|r| r.input == input && r.revision == revision)
+    /// The kinds of panel among the displays, in their order. The page previews the first one; without displays that
+    /// is the E1002.
+    fn panels(&self) -> Vec<Profile> {
+        let mut panels = Vec::new();
+        for panel in self.displays.list.iter().filter_map(Association::panel) {
+            if !panels.contains(&panel) {
+                panels.push(panel);
+            }
+        }
+        if panels.is_empty() {
+            panels.push(Profile::e1002());
+        }
+        panels
     }
 
-    /// Install a rendering made outside the lock. One made from content that changed meanwhile is dropped.
+    /// The kind of panel for which to call [`preview`](Self::preview_rendered) content rendered.
+    pub fn preview_panel(&self) -> Profile {
+        self.panels().first().copied().unwrap_or(Profile::e1002())
+    }
+
+    /// The next kind of panel for which no rendering of the current content is held.
+    pub fn rendering_due(&self) -> Option<Profile> {
+        self.panels()
+            .into_iter()
+            .find(|panel| self.current_rendering_for(*panel).is_none())
+    }
+
     /// Keep a rendering of the current content, or why it failed. A result for older content is dropped.
     pub fn set_rendering(
         &mut self,
@@ -724,13 +777,21 @@ impl<S: Store> Relay<S> {
         let (current, revision) = self.render_input();
         match rendering {
             Ok(r) if r.input == current && r.revision == revision => {
-                self.displays.rendering = Some(r);
+                let panels = self.panels();
+                let list = &mut self.displays.renderings;
+                list.retain(|held| {
+                    held.input == current
+                        && held.revision == revision
+                        && held.panel != r.panel
+                        && panels.contains(&held.panel)
+                });
+                list.push(r);
                 self.displays.failure = None;
                 self.event(uptime, "Content rendered for displays");
             }
             Ok(_) => {}
             Err(message) if input == current => {
-                self.displays.rendering = None;
+                self.displays.renderings.clear();
                 self.displays.failure = Some((input, revision, message));
                 self.event(uptime, "Content cannot be rendered for displays");
             }
@@ -776,13 +837,20 @@ impl<S: Store> Relay<S> {
         self.displays.preview.as_ref().map(|r| r.stream.as_slice())
     }
 
-    /// The held rendering when it matches the current content.
+    /// The rendering of the current content the page shows, if it is ready.
     pub(crate) fn current_rendering(&self) -> Option<&Rendering> {
+        self.current_rendering_for(self.preview_panel())
+    }
+
+    fn current_rendering_for(&self, panel: Profile) -> Option<&Rendering> {
         let (input, revision) = self.render_input();
-        self.displays
-            .rendering
-            .as_ref()
-            .filter(|r| r.input == input && r.revision == revision)
+        let mut held = self.displays.renderings.iter();
+        held.find(|r| r.panel == panel && r.input == input && r.revision == revision)
+    }
+
+    /// The rendering of the current content for this display, if it is ready.
+    fn rendering_for(&self, display: &Association) -> Option<&Rendering> {
+        self.current_rendering_for(display.panel()?)
     }
 
     /// `Sync`, `Fetch`, `Stored`, `Firmware` and `FirmwareFetch` from an associated display.
@@ -798,20 +866,20 @@ impl<S: Store> Relay<S> {
         };
         // A display awaiting central approval looks freshly paired: nothing to fetch.
         let approved = self.display_approved(&id);
-        let offer = self.current_rendering().filter(|_| approved).map(|r| FrameOffer {
-            revision: r.revision,
-            fingerprint: r.fingerprint,
-            format: r.format,
-            width: r.width,
-            height: r.height,
-            bytes: r.stream.len() as u32,
-        });
+        let offer = self
+            .rendering_for(&association)
+            .filter(|_| approved)
+            .map(|r| FrameOffer {
+                revision: r.revision,
+                fingerprint: r.fingerprint,
+                format: r.panel.format.id(),
+                width: r.panel.width,
+                height: r.panel.height,
+                bytes: r.stream.len() as u32,
+            });
         match request {
             LinkRequest::Sync => {
-                let fits = |o: &FrameOffer| {
-                    (o.format, o.width, o.height) == (association.format, association.width, association.height)
-                };
-                let Some(offer) = offer.filter(fits) else {
+                let Some(offer) = offer else {
                     return reply(LinkResponse::Current);
                 };
                 let held = seen
@@ -827,7 +895,8 @@ impl<S: Store> Relay<S> {
             }
             LinkRequest::Fetch { revision, offset } => {
                 let valid = offer.is_some_and(|o| o.revision == revision && seen.offered == Some(o.fingerprint));
-                let stream = self.current_rendering().map(|r| r.stream.as_slice()).filter(|_| valid);
+                let rendering = self.rendering_for(&association);
+                let stream = rendering.map(|r| r.stream.as_slice()).filter(|_| valid);
                 let Some(stream) = stream else {
                     return reply(LinkResponse::Rejected(Reject::Stale));
                 };
@@ -863,7 +932,7 @@ impl<S: Store> Relay<S> {
                 match self.firmware_for(&association, &seen) {
                     Some((package, force)) => reply(LinkResponse::Firmware(FirmwareOffer {
                         version: &package.version,
-                        bytes: package.bytes.len() as u32,
+                        bytes: package.bytes().len() as u32,
                         digest: package.digest,
                         // Displays that report no build cannot read the offer that carries one.
                         build: package.build.filter(|_| seen.build.is_some()),
@@ -879,7 +948,8 @@ impl<S: Store> Relay<S> {
                 else {
                     return reply(LinkResponse::Rejected(Reject::Stale));
                 };
-                let (bytes, version, build) = (package.bytes.clone(), package.version.clone(), package.build);
+                let (held, version, build) = (package.bytes.clone(), package.version.clone(), package.build);
+                let bytes = (*held).as_ref();
                 let start = offset as usize;
                 if start >= bytes.len() {
                     return reply(LinkResponse::Rejected(Reject::Malformed));
@@ -973,7 +1043,7 @@ impl<S: Store> Relay<S> {
             .displays
             .package
             .as_ref()
-            .filter(|p| offered(p) && p.model == display.model)?;
+            .filter(|p| offered(p) && hopaganda_proto::firmware::fits(&p.model, &display.model))?;
         let force = !managed && settings.display_firmware_force && package.build.is_some() && seen.build.is_some();
         if force && package.build != seen.build {
             return Some((package, true));
@@ -999,7 +1069,7 @@ impl<S: Store> Relay<S> {
     /// Version and length of the held display firmware package, for console lines about a transfer.
     pub fn display_firmware_held(&self) -> Option<(String, u32)> {
         let package = self.displays.package.as_ref()?;
-        Some((package.version.clone(), package.bytes.len() as u32))
+        Some((package.version.clone(), package.bytes().len() as u32))
     }
 
     /// The page asked to fetch the package again: no retry delay applies.
@@ -1024,7 +1094,7 @@ impl<S: Store> Relay<S> {
     pub fn display_firmware_wanted(&self) -> Option<String> {
         let label = self.package_label();
         let held = self.displays.package.as_ref().is_some_and(|p| p.url == label);
-        let refused = self.displays.invalid.as_ref() == Some(&label);
+        let refused = self.displays.no_package_room || self.displays.invalid.as_ref() == Some(&label);
         (!label.is_empty() && !refused && (self.displays.refetch || !held)).then_some(label)
     }
 
@@ -1036,7 +1106,7 @@ impl<S: Store> Relay<S> {
         }
         let package = self.state.managed.as_ref()?.display_firmware?;
         Some(PackageSource::Politburo {
-            to: self.listener()?,
+            to: self.download_listener()?,
             sha256: package.sha256.0,
             bytes: package.bytes,
         })
@@ -1047,7 +1117,9 @@ impl<S: Store> Relay<S> {
         use hopaganda_proto::managed::PackageState;
         let package = self.state.managed.as_ref()?.display_firmware?;
         let label = self.package_label();
-        let state = if self.displays.invalid.as_ref() == Some(&label) {
+        let state = if self.displays.no_package_room {
+            PackageState::NoRoom
+        } else if self.displays.invalid.as_ref() == Some(&label) {
             PackageState::Invalid
         } else if self.displays.package.as_ref().is_some_and(|p| p.url == label) {
             PackageState::Ready
@@ -1060,72 +1132,50 @@ impl<S: Store> Relay<S> {
         })
     }
 
-    /// Keep a fetched package after checking its header against its length. Returns a description for the console.
+    /// The relay's flash has no partition for display firmware: none is fetched or offered.
+    pub fn set_no_package_room(&mut self) {
+        self.displays.no_package_room = true;
+    }
+
+    /// Check a fetched package before it is written to flash. A refused one is recorded.
     /// RAM-only: the package fetch calls this from a thread whose stack is in PSRAM, which must never write flash.
+    pub fn check_display_firmware(
+        &mut self,
+        url: &str,
+        bytes: &[u8],
+        digest: &[u8; 32],
+        uptime: u64,
+    ) -> std::result::Result<(), String> {
+        match self.inspect_package(url, bytes, digest) {
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(self.refuse_package(url, refusal, uptime)),
+        }
+    }
+
+    /// Hold a package for displays, checked again. `fetched` tells a new one from one that was in flash when the relay
+    /// started. Returns a description for the console. RAM-only, like [`Self::check_display_firmware`].
     pub fn install_display_firmware(
         &mut self,
         url: String,
-        bytes: Vec<u8>,
+        bytes: impl AsRef<[u8]> + Send + Sync + 'static,
         digest: [u8; 32],
+        fetched: Option<u64>,
         uptime: u64,
     ) -> std::result::Result<String, String> {
-        self.displays.refetch = false;
-        // The URL or the central package changed, or was cleared, while this fetch ran.
-        if url != self.package_label() {
-            return Err("the package source changed during the fetch; dropped".into());
-        }
-        let central = self
-            .state
-            .managed
-            .as_ref()
-            .and_then(|m| m.display_firmware)
-            .filter(|_| self.managed());
-        if let Some(p) = central
-            && (bytes.len() as u64 != u64::from(p.bytes) || digest != p.sha256.0)
-        {
-            let message = format!(
-                "the file is {} bytes with SHA-256 {}, not the {} bytes and {} Politburo named",
-                bytes.len(),
-                short_build(&digest),
-                p.bytes,
-                short_build(&p.sha256.0)
-            );
-            self.displays.invalid = Some(url);
-            self.display_firmware_failed(message.clone(), uptime);
-            return Err(message);
-        }
-        let checked = match Header::parse(&bytes) {
-            Ok(h) if h.project != DISPLAY_PROJECT => Err(format!("{} is not display firmware", h.project)),
-            Ok(h) if h.package_bytes() != bytes.len() as u64 => Err(format!(
-                "the package is {} bytes but its header describes {}",
-                bytes.len(),
-                h.package_bytes()
-            )),
-            Ok(h) => {
-                // The first block starts with the image header and application descriptor.
-                let start = h.header_bytes as usize;
-                let first = bytes.get(start..start + h.stream_bytes(0) as usize).unwrap_or_default();
-                let build = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(first, BLOCK_BYTES as usize)
-                    .ok()
-                    .and_then(|image| app_build(&image));
-                Ok((h.model.to_string(), h.version.to_string(), h.image_bytes, build))
-            }
-            Err(e) => Err(format!("not a display firmware package ({e})")),
+        let contents = match self.inspect_package(&url, bytes.as_ref(), &digest) {
+            Ok(contents) => contents,
+            Err(refusal) => return Err(self.refuse_package(&url, refusal, uptime)),
         };
-        let (model, version, image_bytes, build) = match checked {
-            Ok(fields) => fields,
-            Err(message) => {
-                if central.is_some() {
-                    self.displays.invalid = Some(url);
-                }
-                self.display_firmware_failed(message.clone(), uptime);
-                return Err(message);
-            }
-        };
+        let Contents {
+            model,
+            version,
+            image_bytes,
+            build,
+        } = contents;
         let text = format!(
             "{model} firmware {version} build {}, {} bytes for a {image_bytes}-byte image",
             build.as_ref().map_or("unknown".into(), short_build),
-            bytes.len()
+            bytes.as_ref().len()
         );
         self.displays.package = Some(Package {
             url,
@@ -1135,11 +1185,83 @@ impl<S: Store> Relay<S> {
             version,
             build,
             image_bytes,
-            fetched_s: uptime,
+            fetched_s: fetched,
         });
         self.displays.package_error = None;
-        self.event(uptime, "Display firmware fetched");
+        self.displays.refetch = false;
+        let event = match fetched {
+            Some(_) => "Display firmware fetched",
+            None => "Display firmware loaded",
+        };
+        self.event(uptime, event);
         Ok(text)
+    }
+
+    /// Record a refusal, unless another source is wanted by now: that one is fetched next.
+    fn refuse_package(&mut self, url: &str, refusal: Refusal, uptime: u64) -> String {
+        if url == self.package_label() {
+            if refusal.lasting {
+                self.displays.invalid = Some(url.to_owned());
+            }
+            self.display_firmware_failed(refusal.message.clone(), uptime);
+        }
+        refusal.message
+    }
+
+    fn inspect_package(&self, url: &str, bytes: &[u8], digest: &[u8; 32]) -> std::result::Result<Contents, Refusal> {
+        // The URL or the central package changed, or was cleared, while this fetch ran.
+        if url != self.package_label() {
+            return Err(Refusal {
+                message: "the package source changed during the fetch; dropped".into(),
+                lasting: false,
+            });
+        }
+        let central = self
+            .state
+            .managed
+            .as_ref()
+            .and_then(|m| m.display_firmware)
+            .filter(|_| self.managed());
+        let refused = |message| Refusal {
+            message,
+            lasting: central.is_some(),
+        };
+        if let Some(p) = central
+            && (bytes.len() as u64 != u64::from(p.bytes) || *digest != p.sha256.0)
+        {
+            return Err(refused(format!(
+                "the file is {} bytes with SHA-256 {}, not the {} bytes and {} Politburo named",
+                bytes.len(),
+                short_build(digest),
+                p.bytes,
+                short_build(&p.sha256.0)
+            )));
+        }
+        let header = Header::parse(bytes).map_err(|e| refused(format!("not a display firmware package ({e})")))?;
+        if header.project != DISPLAY_PROJECT {
+            return Err(refused(format!("{} is not display firmware", header.project)));
+        }
+        if header.package_bytes() != bytes.len() as u64 {
+            return Err(refused(format!(
+                "the package is {} bytes but its header describes {}",
+                bytes.len(),
+                header.package_bytes()
+            )));
+        }
+        // The first block starts with the image header and application descriptor.
+        let start = header.header_bytes as usize;
+        let first = bytes
+            .get(start..start + header.stream_bytes(0) as usize)
+            .unwrap_or_default();
+        let build = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(first, BLOCK_BYTES as usize)
+            .ok()
+            .and_then(|image| app_build(&image));
+        Ok(Contents {
+            model: header.model.to_string(),
+            version: header.version.to_string(),
+            image_bytes: header.image_bytes,
+            build,
+        })
     }
 
     /// A new URL drops the held package and fetches at once; an empty one only drops it.
@@ -1148,7 +1270,7 @@ impl<S: Store> Relay<S> {
         self.displays.refetch = !self.state.settings.display_firmware_url.is_empty();
     }
 
-    /// Forget the held package before fetching another, so PSRAM never holds two. Transfers of it are refused as
+    /// Forget the held package before fetching another, which replaces it in flash. Transfers of it are refused as
     /// stale at their next chunk and free the slot for the new package.
     pub(crate) fn drop_display_firmware(&mut self) {
         self.displays.package = None;
@@ -1156,7 +1278,7 @@ impl<S: Store> Relay<S> {
         self.displays.firmware_slot = None;
     }
 
-    /// RAM-only, like [`Self::install_display_firmware`].
+    /// RAM-only, like [`Self::check_display_firmware`].
     pub fn display_firmware_failed(&mut self, message: String, uptime: u64) {
         self.displays.refetch = false;
         self.displays.package_error = Some(message);
@@ -1449,7 +1571,7 @@ impl<S: Store> Relay<S> {
         let seen = self.displays.seen.get(id)?;
         let central = |frame: Option<FrameState>| {
             let revision = self.state.managed.as_ref()?.content?;
-            let offered = self.current_rendering()?;
+            let offered = self.rendering_for(display)?;
             let frame = frame?;
             (frame.revision == offered.revision && frame.fingerprint == offered.fingerprint).then_some(revision)
         };
@@ -1540,8 +1662,6 @@ impl<S: Store> Relay<S> {
 
     pub(crate) fn displays_json(&mut self, uptime: u64) -> Value {
         let window = self.enrolling(uptime).and(self.displays.enrollment.as_ref());
-        let wanted = self.current_rendering().map(|r| (r.revision, r.fingerprint));
-        let holds = |state: Option<FrameState>| wanted.zip(state).map(|((_, f), s)| s.fingerprint == f);
         let displays: Vec<Value> = self
             .displays
             .list
@@ -1549,6 +1669,8 @@ impl<S: Store> Relay<S> {
             .map(|d| {
                 let features = Features(d.features);
                 let seen = self.displays.seen.get(&d.id);
+                let wanted = self.rendering_for(d).map(|r| r.fingerprint);
+                let holds = |state: Option<FrameState>| wanted.zip(state).map(|(f, s)| s.fingerprint == f);
                 let settings = features.has(Features::SETTINGS).then(|| {
                     let wanted = self.settings_for(d).map(|(_, f)| f);
                     let state = seen.and_then(|s| s.settings);
@@ -1608,12 +1730,13 @@ impl<S: Store> Relay<S> {
                 "url": self.state.settings.display_firmware_url,
                 "offer": self.state.settings.display_firmware_offer,
                 "force": self.state.settings.display_firmware_force,
+                "room": !self.displays.no_package_room,
                 "error": self.displays.package_error,
                 "pending": self.display_firmware_wanted().is_some() && self.displays.package_error.is_none(),
                 "package": self.displays.package.as_ref().map(|p| json!({
-                    "url": p.url, "model": p.model, "version": p.version, "bytes": p.bytes.len(),
+                    "url": p.url, "model": p.model, "version": p.version, "bytes": p.bytes().len(),
                     "build": p.build.as_ref().map(|b| full_hex(b)),
-                    "image_bytes": p.image_bytes, "ago_s": uptime.saturating_sub(p.fetched_s),
+                    "image_bytes": p.image_bytes, "ago_s": p.fetched_s.map(|at| uptime.saturating_sub(at)),
                 })),
             },
         })

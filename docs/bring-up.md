@@ -58,9 +58,22 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    ./monitor
    ```
 
-   The BLE build enlarged the default `nvs` partition and moved `otadata` and `phy_init` behind it. OTA cannot
-   change the partition table, so flash such a relay over USB once and clear the old system NVS with it. This
-   keeps relay settings and content, which live in the `relay` partition at an unchanged offset:
+   **Relays from before 2.0.0** have another partition table, which an update over the network cannot change. They run
+   2.0.0 with it, but cannot hold display firmware for their displays. `./flash` changes the table and moves the
+   storage to its new place, so settings, content, displays, bonds and LoRa pairings stay. It first saves the storage
+   as it was to `backups/relay-storage-<time>.bin`. That file holds passwords and keys: Git ignores it, and it can be
+   deleted once the relay works. Take a normal backup first as well. If the flashing is interrupted, run `./flash` again.
+
+   | Partition | Offset | Size | Before 2.0.0 |
+   |---|---|---|---|
+   | `nvs`: BLE bonds, reset marker, adopted identity | 0x9000 | 128 KiB | same |
+   | `otadata`, `phy_init` | 0x29000, 0x2b000 | 8, 4 KiB | same |
+   | `relay`: settings, content, displays, LoRa pairings | 0x2c000 | 848 KiB | 0xc40000, 1536 KiB |
+   | `ota_0` | 0x100000 | 5 MiB | 0x40000, 6 MiB |
+   | `ota_1` | 0x600000 | 5 MiB | 0x640000, 6 MiB |
+   | `package`: one display firmware package | 0xb00000 | 5 MiB | none |
+
+   A relay from before the BLE build also has a smaller `nvs` partition. Clear it with the same flash:
 
    ```sh
    RELAY_ERASE_NVS=1 ./flash

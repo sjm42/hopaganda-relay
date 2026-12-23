@@ -631,8 +631,10 @@ function showPackage(firmware) {
     : firmware.force && p?.build
       ? "Forced: every display not running this build installs it at its next check-in."
       : "Displays running an older version install it at their next check-in.";
-  el("packageState").textContent = p
-    ? `Holding ${p.model} firmware ${versionBuild(p.version, p.build)}: ${mib(p.bytes)} MiB package for a ${mib(p.image_bytes)} MiB image, fetched ${ago(p.ago_s)}. `
+  el("packageState").textContent = !firmware.room
+    ? "This relay cannot hold display firmware yet: its flash has the layout from before 2.0.0. Flash it over USB once."
+    : p
+    ? `Holding ${p.model} firmware ${versionBuild(p.version, p.build)}: ${mib(p.bytes)} MiB package for a ${mib(p.image_bytes)} MiB image${p.ago_s === null ? "" : `, fetched ${ago(p.ago_s)}`}. `
       + offered
       + (firmware.offer && firmware.force && !p.build ? " The package names no build, so Force has no effect." : "")
     : firmware.error
@@ -776,7 +778,9 @@ async function loadManaged(status) {
   const state = {
     standalone: "Standalone: managed locally.",
     pending: "Enrolling with Politburo.",
-    managed: `Managed by Politburo at ${managed.url}.`,
+    managed: managed.bridge
+      ? `Managed by Politburo through relay ${managed.bridge}, over LoRa. Its Wi-Fi is set here.`
+      : `Managed by Politburo at ${managed.url}.`,
     revoked: "Revoked by Politburo. Local control stays locked until you decommission or enroll again.",
     decommissioned: "Decommissioned: managed locally. Remove the relay in Politburo if it is still listed.",
   };

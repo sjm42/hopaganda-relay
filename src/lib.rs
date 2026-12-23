@@ -15,7 +15,10 @@ pub mod lora;
 #[cfg(target_os = "espidf")]
 pub use device::run;
 pub mod managed;
+pub mod package;
 pub mod radio;
+mod remotes;
+pub use remotes::{Exchange, RemotePublication, RemotesJob};
 mod settings;
 mod timezone;
 mod upload;
@@ -224,6 +227,10 @@ pub struct Relay<S> {
     pub build: Option<String>,
     /// Local time's offset from UTC as the LoRa bridge last sent it, for a relay without a time zone of its own.
     pub bridge_offset_min: i16,
+    /// Bridge: what it carries for its remote relays. In RAM only.
+    remotes: remotes::Remotes,
+    /// Remote relay: what its bridge has heard. In RAM only.
+    reports: remotes::Reports,
 }
 
 impl<S: Store> Relay<S> {
@@ -256,10 +263,13 @@ impl<S: Store> Relay<S> {
             uploads: upload::Uploads::default(),
             images: image::Images::default(),
             build: None,
+            remotes: remotes::Remotes::default(),
+            reports: remotes::Reports::default(),
         };
         if let Some(record) = bytes {
             relay.state = relay.verify(record)?;
         }
+        relay.sync_remotes();
         relay.event(0, "Boot");
         Ok(relay)
     }

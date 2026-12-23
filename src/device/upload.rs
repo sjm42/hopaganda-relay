@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Requests a managed relay makes on its own to Politburo's device listener, when the portable core says one is
-//! due: the revision check first, then display pairings, then the full backup. One at a time, on a task that lives
-//! only for the request.
+//! Requests a managed relay makes on its own to Politburo's device listener, when the portable core says one is due:
+//! the revision check first, then display pairings, remote relays and the full backup. One at a time, on a task that
+//! lives only for the request.
 use super::*;
 use crate::upload::Listener;
 
@@ -13,6 +13,7 @@ const STACK: usize = 12288;
 enum Job {
     Revisions(crate::upload::Revisions),
     Pairing(crate::upload::Pairing),
+    Remotes(crate::RemotesJob),
     Backup(crate::upload::Upload),
 }
 
@@ -38,6 +39,7 @@ pub(super) fn check(d: &Arc<Device>) {
         r.revision_check_due(now)
             .map(Job::Revisions)
             .or_else(|| r.pairing_due(now).map(Job::Pairing))
+            .or_else(|| r.remotes_due(now).map(Job::Remotes))
             .or_else(|| r.backup_due(now).map(Job::Backup))
     }) else {
         return;
@@ -60,6 +62,13 @@ pub(super) fn check(d: &Arc<Device>) {
                     format!("{} ({})", who.name, who.display)
                 };
                 format!("Pairing: display {label} {text}")
+            }
+            Job::Remotes(job) => {
+                let outcome = send(&job.to, job.method, &job.path, &job.body, job.digest.as_deref());
+                format!(
+                    "Remote relays: {}",
+                    task.with(|r| r.remotes_answer(job, outcome, seconds()))
+                )
             }
             Job::Backup(b) => {
                 let digest = b.content_digest();

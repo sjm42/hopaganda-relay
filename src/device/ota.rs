@@ -24,7 +24,8 @@ pub(super) fn start(d: Arc<Device>, update: OtaRequest) -> bool {
             bearer: None,
             expect: None,
         };
-        let result = download(&source);
+        let result = download(&source, &task.status.progress);
+        task.status.progress.store(0, Relaxed);
         let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
         match result {
             Ok(_) => {
@@ -62,10 +63,12 @@ pub(super) fn start_central(d: Arc<Device>, fetch: crate::ImageFetch) -> bool {
             bearer: Some(&bearer),
             expect: Some((fetch.sha256, fetch.bytes)),
         };
-        let result = download(&source);
+        let result = download(&source, &task.status.progress);
+        task.status.progress.store(0, Relaxed);
         let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
         match result {
             Ok(slot) => {
+                task.status.download_failed.store(false, Relaxed);
                 let stored = task.with(|r| r.relay_image_written(fetch.sha256, &slot, seconds()));
                 println!(
                     "OTA: relay image {} verified and written to {slot}{}; stack {unused} of {STACK} unused; \
@@ -86,6 +89,7 @@ pub(super) fn start_central(d: Arc<Device>, fetch: crate::ImageFetch) -> bool {
             }
             Err(e) => {
                 let wait = task.with(|r| r.relay_image_failed(seconds()));
+                task.status.download_failed.store(true, Relaxed);
                 eprintln!(
                     "OTA: relay image {} not fetched: {e:#}; trying again in {wait} s",
                     &hex[..8]
@@ -127,7 +131,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Stream the image into the inactive slot and set it to boot. Returns the slot's label.
-fn download(update: &Source<'_>) -> anyhow::Result<String> {
+fn download(update: &Source<'_>, progress: &AtomicU32) -> anyhow::Result<String> {
     let expect = update.expect;
     let https = update.url.starts_with("https://");
     // Certificate dates need the clock.
@@ -237,6 +241,9 @@ fn download(update: &Source<'_>) -> anyhow::Result<String> {
             writing += millis() - write;
             file_size += block;
             staged.drain(..block);
+            if let Some(length) = length.filter(|l| *l > 0) {
+                progress.store(RELAY_FIRMWARE + (file_size * 100 / length).min(100) as u32, Relaxed);
+            }
         }
         if file_size - reported >= 256 * 1024 {
             reported = file_size;

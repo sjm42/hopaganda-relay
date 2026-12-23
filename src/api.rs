@@ -217,9 +217,12 @@ impl<S: Store> Relay<S> {
             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         {
             let rest = rest.trim_start_matches('/');
+            let via_bridge = self.via_bridge();
             let value = self.managed_route(r.method, rest, r.body, r.uptime)?;
             let action = match (r.method, rest) {
                 ("POST", "enroll") => Action::Enroll,
+                // The pairing with the bridge ended too.
+                ("POST", "decommission") if via_bridge => Action::RadioLinks(self.radio_links()),
                 // Standalone MQTT settings apply again.
                 ("POST", "decommission") => Action::Broker,
                 _ => Action::None,
@@ -249,11 +252,17 @@ impl<S: Store> Relay<S> {
                     }
                     self.add_radio_link(link)?;
                 }
-                ("DELETE", _) => self.remove_radio_link(peer()?)?,
+                ("DELETE", _) => self.remove_radio_link(peer()?, r.uptime)?,
                 _ => return Err(Error::NotFound),
             }
             let links = self.radio_links();
-            let shown = links.iter().map(|link| link.sanitized()).collect::<Result<Vec<_>>>()?;
+            let mut shown = links.iter().map(|link| link.sanitized()).collect::<Result<Vec<_>>>()?;
+            for (link, shown) in links.iter().zip(&mut shown) {
+                let standing = link.peer.parse().ok().and_then(|peer| self.remote_standing(peer));
+                if let Some(standing) = standing {
+                    shown["standing"] = standing.into();
+                }
+            }
             if r.method != "GET" {
                 self.event(r.uptime, "LoRa pairings changed");
                 if enabled {
@@ -282,9 +291,10 @@ impl<S: Store> Relay<S> {
                 guard_json(r.body, true)?;
                 let updated = s.patch(r.body, || self.store.salt())?;
                 // Politburo owns a managed relay's settings. The one local change is emergency Wi-Fi repair from the
-                // recovery AP.
+                // recovery AP. Behind a LoRa bridge the Wi-Fi profiles are the relay's own.
+                let via_bridge = self.via_bridge();
                 if self.managed()
-                    && !(r.maintenance_ap
+                    && !((r.maintenance_ap || via_bridge)
                         && Settings {
                             profiles: s.profiles.clone(),
                             ..updated.clone()
@@ -300,8 +310,14 @@ impl<S: Store> Relay<S> {
                     next.sources.clear();
                 }
                 next.settings = updated;
+                if via_bridge {
+                    let profiles: Vec<_> = next.settings.profiles.iter().map(|p| p.managed()).collect();
+                    let downloads = next.managed.as_ref().and_then(|m| m.downloads.as_ref());
+                    let personal = hopaganda_proto::managed::display_profiles(&profiles, downloads);
+                    next.settings.display.profiles = Some(personal);
+                }
                 // A local repair stands until the despot adopts or replaces it with a new settings revision.
-                let repair = self.managed() && restart;
+                let repair = self.managed() && !via_bridge && restart;
                 if let Some(m) = next.managed.as_mut().filter(|_| repair) {
                     m.wifi = hopaganda_proto::managed::WifiSource::Override;
                     m.wifi_previous = None;

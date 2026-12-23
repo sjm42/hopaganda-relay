@@ -11,7 +11,16 @@ content and settings commits, including synchronous NVS writes. No response or b
 the network with that mutex held. The main task owns I²C. It polls a four-entry action queue and supervises
 the OTA trial. WLAN, broker and HTTP services are independent of the OLED.
 
-The two 6 MiB application slots share one 1,536 KiB relay NVS partition for versioned atomic snapshots.
+The two 5 MiB application slots share one 848 KiB relay NVS partition for versioned atomic snapshots. It holds at most
+about 420 KiB at once: two records of up to 96 KiB, a second copy of one while it is replaced, and 128 KiB of bonds
+staged by a restore. NVS writes each value to fresh pages and leaves outdated ones behind, so live values can be on
+any page. Pages name themselves by number and entries by key, never by address. `./flash` relies on that when it moves
+the storage of a relay with the earlier layout: `hopg-cli move-storage` copies the pages that hold a valid entry.
+
+The `package` partition holds one display firmware package, mapped into memory while the relay runs, so BLE transfers
+read it like any other bytes. Its last sector says which file it is. That sector is erased before a new package is
+written and written last, and the whole digest is checked at every start.
+
 System NVS holds the interrupted-reset marker and the NimBLE bonds of up to 64 displays in 128 KiB. Display
 associations are a second record, `displays`, in the relay partition with its own schema and digest. The first
 schema has no predecessor to migrate.
@@ -144,16 +153,15 @@ cache during flash writes. `CONFIG_MBEDTLS_DYNAMIC_BUFFER` was not needed.
 
 ## Durable state and OTA
 
-Proposed **budget**, not final offsets. Validate bootloader, alignment, OTA metadata and actual capacity before flashing.
+The layout since 2.0.0; `partitions.csv` has the offsets.
 
 | Use | KiB |
 |---|---:|
-| System, bootloader, partitions, default NVS, OTA metadata | 256 |
-| OTA A | 6,144 |
-| OTA B | 6,144 |
-| Persistent content and display state | 1,024 |
-| Configuration, credentials and future template records | 512 |
-| Unassigned reserve | 2,304 |
+| System, bootloader, partitions, default NVS, OTA metadata | 176 |
+| Configuration, credentials, content and display list | 848 |
+| OTA A | 5,120 |
+| OTA B | 5,120 |
+| Display firmware package | 5,120 |
 | Total | 16,384 |
 
 Embed fonts and optional branding in the renderer-enabled application. They roll back with their renderer. Keep system settings and content in separate storage. Distinguish network, configuration, identity, associations and desired content records. Size storage using actual encoded records, spare pages, compaction, previous state and bond metadata. A 64 × 4,096-byte raw content budget alone uses 256 KiB. [NVS guidance](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/storage/nvs_flash.html) favours small records. Evaluate storage for larger bounded data separately.
@@ -186,6 +194,18 @@ arrive on `relay/R/displays`. On every MQTT connect
 republish all retained status records. Negotiate managed policy on BLE,
 enforce centrally owned fields and report the policy and settings fingerprint each sign confirmed. Use that
 confirmed policy for fleet status deadlines.
+
+### Remote relays
+
+`src/remotes.rs` lets a managed relay carry others over LoRa. The bridge keeps the retained payloads of each remote relay
+as they came and hands them on unchanged, so the remote relay's intake decides on them as if they had come from the
+broker. What goes down is a set of records, each named by its kind and digest: a check lists them, the remote relay says
+which it holds, and only the others are sent. What comes up is collected in bundles of topics and payloads. The remote
+relay compares them with the last bundle the bridge confirmed; urgent changes make it ask for an earlier check. A
+content copied from a standalone bridge is just another kind of record. Nothing about a remote relay is stored on the
+bridge except the pairing: after a restart the broker, Politburo and the remote relay tell it again.
+
+The radio task's stack is in PSRAM, so it never touches flash. The main task stores what arrives while it waits.
 
 ### Managed mode: build order
 

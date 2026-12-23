@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
-use std::hash::{DefaultHasher, Hash, Hasher};
+
+use hopaganda_render::Profile;
 
 const ID: DeviceId = DeviceId([0, 17, 34, 51, 68, 85]);
 const ADMIN: &str = "fictional-admin-token";
@@ -43,11 +44,8 @@ impl Store for Memory {
     }
     // A deterministic test double for the device's PSA SHA-256 implementation.
     fn digest(&self, bytes: &[u8]) -> Result<[u8; 32]> {
-        let mut h = DefaultHasher::new();
-        bytes.hash(&mut h);
-        let mut out = [0; 32];
-        out[..8].copy_from_slice(&h.finish().to_le_bytes());
-        Ok(out)
+        use sha2::Digest;
+        Ok(sha2::Sha256::digest(bytes).into())
     }
     fn salt(&mut self) -> [u8; 16] {
         self.salts += 1;
@@ -666,6 +664,18 @@ mod display_link {
         );
     }
 
+    pub(super) fn enroll_remote_display(r: &mut Relay<Memory>, display: DeviceId) {
+        let opened = call(r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false);
+        assert_eq!(opened.status, 202);
+        r.ble_paired(PEER, true, 44);
+        exchange(r, PEER, &hello(display, "0.1.0"), 45);
+    }
+
+    pub(super) fn check_in(r: &mut Relay<Memory>, display: DeviceId, uptime: u64) {
+        let utc = Some(5_000_000 + uptime * 1000);
+        r.ble_exchange(PEER, true, Some(-60), &hello(display, "0.1.0"), uptime, utc);
+    }
+
     fn admin() -> Relay<Memory> {
         let mut r = boot(None);
         setup(&mut r);
@@ -1160,7 +1170,7 @@ mod display_link {
             (report.revision, report.result),
             (1_797_724_800_000, ReportResult::Accepted)
         );
-        // As a bridge the relay passes it on over LoRa. It cannot be a remote relay: Politburo has its content.
+        // It can be the bridge of others over LoRa, but no remote relay: Politburo has its content.
         call(&mut r, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
         let far = DeviceId([2, 0, 0, 0, 0, 9]);
         for (role, status) in [("remote", 409), ("bridge", 200)] {
@@ -1168,11 +1178,6 @@ mod display_link {
             let path = format!("radio-links/{far}");
             assert_eq!(call(&mut r, "PUT", &path, body.as_bytes(), ADMIN, false).status, status);
         }
-        let mut remote = Relay::open(far, Memory::default(), None).unwrap();
-        remote
-            .accept_radio_content(&r.radio_content(far).unwrap().record, 60)
-            .unwrap();
-        assert_eq!(remote.state.directive, r.state.directive);
         // A retained replay, a stale copy and a conflict leave it alone.
         r.managed_input(&root, &topic("set"), &central(1_797_724_800_000, "Central"), 61, None)
             .unwrap();
@@ -1633,12 +1638,54 @@ mod display_link {
 
     fn render_now(r: &mut Relay<Memory>) {
         let (input, revision) = r.render_input();
-        r.set_rendering(input.clone(), crate::render(&input, revision), 50);
-        assert!(!r.needs_rendering());
+        r.set_rendering(input.clone(), crate::render(&input, revision, Profile::e1002()), 50);
+        assert!(r.rendering_due().is_none());
     }
 
     fn request(r: &mut Relay<Memory>, request: LinkRequest<'_>) -> LinkResponse<'static> {
         exchange(r, PEER, &link::encode_request(&request).unwrap(), 60).0
+    }
+
+    #[test]
+    fn each_kind_of_panel_gets_its_own_rendering() {
+        let mut r = admin();
+        assert_eq!(r.rendering_due(), Some(Profile::e1002()), "for the page");
+        render_now(&mut r);
+        // An E1001 has another panel and the same firmware.
+        let gray = |firmware| {
+            let bytes = hello(DeviceId([2, 0, 0, 0, 0, 0x22]), firmware);
+            let LinkRequest::Hello(mut greeting) = link::decode_request(&bytes).unwrap() else {
+                unreachable!()
+            };
+            (greeting.model, greeting.format) = ("E1001", 2);
+            link::encode_request(&LinkRequest::Hello(greeting)).unwrap()
+        };
+        enroll(&mut r, PEER);
+        call(&mut r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false);
+        r.ble_paired(OTHER, true, 47);
+        assert_eq!(exchange(&mut r, OTHER, &gray("0.1.0"), 48).0, welcome(Status::Enrolled));
+        let panel = r.rendering_due().unwrap();
+        assert_eq!(panel.format, hopaganda_render::Format::Gray);
+        let sync = link::encode_request(&LinkRequest::Sync).unwrap();
+        exchange(&mut r, PEER, &hello(DISPLAY, "0.1.0"), 50);
+        let LinkResponse::Offer(colour) = exchange(&mut r, PEER, &sync, 50).0 else {
+            panic!("the first display need not wait for the other's rendering")
+        };
+        assert_eq!(exchange(&mut r, OTHER, &sync, 50).0, LinkResponse::Current);
+        let (input, revision) = r.render_input();
+        r.set_rendering(input.clone(), crate::render(&input, revision, panel), 51);
+        assert_eq!(r.rendering_due(), None);
+        let LinkResponse::Offer(offer) = exchange(&mut r, OTHER, &sync, 52).0 else {
+            panic!("expected an offer")
+        };
+        assert_eq!((colour.format, offer.format), (3, 2));
+        assert_ne!(colour.fingerprint, offer.fingerprint);
+        let LinkResponse::Offer(again) = exchange(&mut r, PEER, &sync, 52).0 else {
+            panic!("both are held")
+        };
+        assert_eq!(again.fingerprint, colour.fingerprint);
+        assert!(hopaganda_proto::firmware::fits("E1002", "E1001"));
+        assert!(!hopaganda_proto::firmware::fits("E1001", "E1002"));
     }
 
     #[test]
@@ -1658,11 +1705,11 @@ mod display_link {
         );
         assert_eq!(r.display_firmware_wanted().as_deref(), Some(url));
         assert!(
-            r.install_display_firmware(url.into(), vec![1, 2, 3], [0; 32], 60)
+            r.install_display_firmware(url.into(), vec![1, 2, 3], [0; 32], Some(60), 60)
                 .is_err()
         );
         assert!(r.display_firmware_wanted().is_some());
-        r.install_display_firmware(url.into(), package.clone(), [7; 32], 60)
+        r.install_display_firmware(url.into(), package.clone(), [7; 32], Some(60), 60)
             .unwrap();
         assert_eq!(r.display_firmware_wanted(), None);
         assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
@@ -1770,7 +1817,7 @@ mod display_link {
         };
         assert_eq!((sha256, bytes as usize, to.port), (digest, package.len(), 8443));
         assert_eq!(status(&r), Some((digest, PackageState::Fetching)));
-        r.install_display_firmware(label.clone(), package.clone(), digest, 62)
+        r.install_display_firmware(label.clone(), package.clone(), digest, Some(62), 62)
             .unwrap();
         assert_eq!(status(&r), Some((digest, PackageState::Ready)));
         assert_eq!(r.display_firmware_wanted(), None);
@@ -1812,11 +1859,23 @@ mod display_link {
             .unwrap();
         assert_eq!(status(&r), Some((other, PackageState::Fetching)));
         let label = format!("politburo:{}", hex(&other));
-        assert!(r.install_display_firmware(label, package.clone(), digest, 65).is_err());
+        assert!(
+            r.install_display_firmware(label, package.clone(), digest, Some(65), 65)
+                .is_err()
+        );
         assert_eq!(status(&r), Some((other, PackageState::Invalid)));
         assert_eq!(r.display_firmware_wanted(), None);
         exchange(&mut r, PEER, &hello(DISPLAY, "0.2.0"), 66);
         assert_eq!(request(&mut r, LinkRequest::Firmware), LinkResponse::Current);
+
+        // A relay flashed before 2.0.0 has no partition for a package: it says so and fetches nothing.
+        r.managed_input(&root, &topic("config"), &config(1_797_724_880_000, &digest), 67, None)
+            .unwrap();
+        assert!(r.display_firmware_wanted().is_some());
+        r.set_no_package_room();
+        assert_eq!(r.display_firmware_wanted(), None);
+        assert_eq!(status(&r), Some((digest, PackageState::NoRoom)));
+        assert_eq!(r.displays_json(68)["firmware"]["room"], false);
     }
 
     /// A 0.2.1 package for a 70,000-byte image whose application descriptor carries build 32 × 5a. Pseudo-random
@@ -1862,8 +1921,19 @@ mod display_link {
             call(&mut r, "PUT", "settings", body.as_bytes(), ADMIN, false).status,
             200
         );
-        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 60)
+        // A fetch from an address given up meanwhile is dropped, and the new one is still fetched at once.
+        assert!(
+            r.check_display_firmware("http://192.0.2.1/old.hgfw", &package_0_2_1(), &[7; 32], 58)
+                .is_err()
+        );
+        assert!(r.display_firmware_refetch());
+        assert!(r.displays_json(58)["firmware"]["error"].is_null());
+        // Checking alone holds nothing. One that was in flash at the start has no time of fetching.
+        r.check_display_firmware(url, &package_0_2_1(), &[7; 32], 59).unwrap();
+        assert_eq!(r.display_firmware_held(), None);
+        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], None, 60)
             .unwrap();
+        assert!(r.displays_json(61)["firmware"]["package"]["ago_s"].is_null());
         let ask = |r: &mut Relay<Memory>, peer, request: LinkRequest<'_>, uptime| {
             exchange(r, peer, &link::encode_request(&request).unwrap(), uptime).0
         };
@@ -1911,7 +1981,7 @@ mod display_link {
         );
         assert_eq!(ask(&mut r, PEER, LinkRequest::Firmware, 201), LinkResponse::Current);
         assert_eq!(r.display_firmware_wanted().as_deref(), Some(url));
-        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], 201)
+        r.install_display_firmware(url.into(), package_0_2_1(), [7; 32], Some(201), 201)
             .unwrap();
         assert!(matches!(
             ask(&mut r, SECOND_PEER, LinkRequest::Firmware, 201),
@@ -1940,7 +2010,9 @@ mod display_link {
             call(&mut r, "PUT", "settings", body.as_bytes(), ADMIN, false).status,
             200
         );
-        let text = r.install_display_firmware(url.into(), package, [7; 32], 60).unwrap();
+        let text = r
+            .install_display_firmware(url.into(), package, [7; 32], Some(60), 60)
+            .unwrap();
         assert!(text.contains("0.2.1 build 5a5a5a5a"), "{text}");
         // Off, force is not even stored, so older relay firmware still reads the record.
         assert!(!String::from_utf8_lossy(&r.store.bytes).contains("display_firmware_force"));
@@ -1997,7 +2069,7 @@ mod display_link {
         enroll(&mut r, PEER);
         assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
         // Nothing rendered yet: keep what you have.
-        assert!(r.needs_rendering());
+        assert!(r.rendering_due().is_some());
         assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
         render_now(&mut r);
         let LinkResponse::Offer(offer) = request(&mut r, LinkRequest::Sync) else {
@@ -2093,7 +2165,7 @@ mod display_link {
             panic!("no preview action")
         };
         // The device layer renders off the lock and reports back.
-        let answer = r.preview_rendered(crate::render(&input, 0));
+        let answer = r.preview_rendered(crate::render(&input, 0, Profile::e1002()));
         let answer: Value = serde_json::from_slice(&answer.body).unwrap();
         assert_eq!(answer["state"], "ready");
         let frame = call(&mut r, "GET", "content/preview", b"", EDIT, false);
@@ -2104,7 +2176,7 @@ mod display_link {
         );
         // Saved content, its revision and what displays get are untouched.
         assert_eq!(content(&mut r), before);
-        assert!(r.needs_rendering());
+        assert!(r.rendering_due().is_some());
 
         // Bad input is refused like a save; content that cannot render is explained, and the old preview dropped.
         assert_eq!(call(&mut r, "POST", "content/preview", b"[]", EDIT, false).status, 400);
@@ -2201,7 +2273,7 @@ mod display_link {
             201
         );
         let (input, revision) = r.render_input();
-        r.set_rendering(input.clone(), crate::render(&input, revision), 1);
+        r.set_rendering(input.clone(), crate::render(&input, revision, Profile::e1002()), 1);
         let rendering = &content(&mut r)["rendering"];
         assert_eq!(rendering["state"], "failed");
         assert!(rendering["error"].as_str().unwrap().contains("8–63"));
@@ -2213,8 +2285,8 @@ mod display_link {
         let mut r = admin();
         let (input, revision) = r.render_input();
         assert_eq!(call(&mut r, "PUT", "content", A, EDIT, false).status, 201);
-        r.set_rendering(input.clone(), crate::render(&input, revision), 1);
-        assert!(r.needs_rendering());
+        r.set_rendering(input.clone(), crate::render(&input, revision, Profile::e1002()), 1);
+        assert!(r.rendering_due().is_some());
         // Blank content renders too.
         assert_eq!(call(&mut r, "POST", "content/blank", &[], EDIT, false).status, 200);
         assert_eq!(r.render_input().0, crate::RenderInput::Blank);
@@ -2504,6 +2576,18 @@ mod enrollment {
         assert_eq!(started.status, 200);
         assert_eq!(started.action, Action::Enroll);
         r
+    }
+
+    #[test]
+    fn an_answer_to_a_replaced_attempt_is_dropped() {
+        let mut r = started();
+        r.enrollment_next(42).unwrap();
+        call(&mut r, "POST", "managed/enroll", URL.as_bytes(), ADMIN, false);
+        // The answer to the first attempt comes after the second one started.
+        r.enrollment_outcome(answer(202, r#"{"state":"pending","expires_ms":1}"#), 43);
+        assert!(matches!(r.enrollment_next(43).unwrap().task, Task::Request { .. }));
+        enroll(&mut r);
+        assert_eq!(r.mode(), Mode::Managed);
     }
 
     /// Run the attempt to `Managed`, checking each request on the way.
@@ -3077,12 +3161,16 @@ mod enrollment {
 mod lora_link {
     use super::*;
     use crate::{
-        lora::{Bridge, Clock, End, Heard, LinkConfig, MAX_PIECE, MAX_REMOTES, Outgoing, Remote, Schedule, Step},
+        lora::{
+            self, Bridge, Clock, Digest, End, Heard, LinkConfig, MAX_PIECE, MAX_REMOTES, Outgoing, Remote, Schedule,
+            Step, Stream, Vitals, unpack,
+        },
         radio::{MAX_PACKET, Signal},
     };
 
     const BRIDGE: DeviceId = DeviceId([2, 0, 0, 0, 0, 1]);
     const REMOTE: DeviceId = DeviceId([2, 0, 0, 0, 0, 2]);
+    const HELLO_DIGEST: Digest = [171, 126, 234, 42, 139, 128, 85, 238];
     const HEARD: Signal = Signal {
         rssi_dbm: -90,
         snr_quarters: 20,
@@ -3097,17 +3185,22 @@ mod lora_link {
     struct World {
         bridge: Bridge,
         remote: Remote,
-        held: [u8; 8],
-        stored: Vec<Vec<u8>>,
+        /// By stream, what the remote relay holds, and everything it was given.
+        held: Vec<(Stream, Digest)>,
+        stored: Vec<(Stream, Vec<u8>)>,
         accept: bool,
+        /// Reports waiting at the remote relay, and those that reached the bridge.
+        reports: Vec<Vec<u8>>,
+        fetched: Vec<Vec<u8>>,
         loss_percent: u32,
         chance: u32,
         sent: Vec<Vec<u8>>,
         /// Restart the remote relay when this many packets have been sent.
         restart_at: Option<usize>,
         nonce: u8,
-        /// The bridge's clock.
+        /// The bridge's clock, and how it arrived.
         clock: Option<Clock>,
+        heard_clock: Option<Clock>,
     }
 
     impl World {
@@ -3115,15 +3208,18 @@ mod lora_link {
             World {
                 bridge: Bridge::new(BRIDGE, &link("bridge", REMOTE, "a7")).unwrap(),
                 remote: Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap(),
-                held: [0; 8],
+                held: Vec::new(),
                 stored: Vec::new(),
                 accept: true,
+                reports: Vec::new(),
+                fetched: Vec::new(),
                 loss_percent,
                 chance: 1,
                 sent: Vec::new(),
                 restart_at: None,
                 nonce: 0,
                 clock: None,
+                heard_clock: None,
             }
         }
 
@@ -3135,51 +3231,82 @@ mod lora_link {
         }
 
         fn random(&mut self) -> [u8; 8] {
-            self.nonce += 1;
+            self.nonce = self.nonce.wrapping_add(1);
             [self.nonce; 8]
         }
 
-        /// The remote relay hears a packet; its answer, if that arrives.
-        fn deliver(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        /// The remote relay hears a packet; those of its answers that arrive.
+        fn deliver(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
             let nonce = self.random();
-            let answer = match self.remote.packet(packet, HEARD, self.held, nonce) {
-                Heard::Nothing => None,
-                Heard::Answer(answer) => Some(answer),
-                Heard::Content(record) => {
-                    if self.accept {
-                        self.held = digest(&record);
+            let answers = match self.remote.packet(packet, HEARD, nonce) {
+                Heard::Nothing => Vec::new(),
+                Heard::Answer(answers) => answers,
+                Heard::Check(check) => {
+                    if check.taken {
+                        self.reports.remove(0);
                     }
-                    self.stored.push(record);
-                    self.remote.stored(self.accept, HEARD)
+                    self.heard_clock = check.clock;
+                    let held = check.records.iter().enumerate();
+                    let held = held.filter(|(_, (s, d))| s.is_some_and(|s| self.held.contains(&(s, *d))));
+                    let held = held.fold(0, |bits, (at, _)| bits | 1 << at);
+                    let vitals = Vitals {
+                        uptime_s: 90_000,
+                        heap_free: 61,
+                        heap_min: 48,
+                        psram_free: 7300,
+                    };
+                    let news = !self.reports.is_empty();
+                    self.remote.status(held, news, vitals, HEARD).into_iter().collect()
                 }
-            }?;
-            self.arrives(&answer).then_some(answer)
+                Heard::Record(packed) => {
+                    let (stream, record) = unpack(&packed).unwrap();
+                    let stream = Stream::parse(stream).unwrap();
+                    if self.accept {
+                        self.held.retain(|(s, _)| *s != stream);
+                        self.held.push((stream, lora::digest(&record)));
+                    }
+                    self.stored.push((stream, record));
+                    let news = !self.reports.is_empty();
+                    self.remote.stored(self.accept, news, HEARD).into_iter().collect()
+                }
+                Heard::Pull => match self.reports.first() {
+                    Some(report) => self.remote.offer(&report.clone(), self.reports.len() > 1),
+                    None => Vec::new(),
+                },
+            };
+            answers.into_iter().filter(|answer| self.arrives(answer)).collect()
         }
 
         fn sync(&mut self, record: &[u8]) -> End {
+            self.exchange(&[(Stream::Mirror, record)])
+        }
+
+        fn exchange(&mut self, records: &[(Stream, &[u8])]) -> End {
             let nonce = self.random();
-            let outgoing = Outgoing {
-                record: record.to_vec(),
-                digest: digest(record),
-            };
-            self.bridge.begin(outgoing, nonce);
-            let mut answer = None;
-            for _ in 0..2000 {
+            let records = records.iter().map(|(s, r)| Outgoing::new(*s, r.to_vec()));
+            self.bridge.begin(records.collect(), nonce);
+            let mut answers = std::collections::VecDeque::new();
+            for _ in 0..4000 {
                 match self.bridge.step(self.clock) {
-                    Step::Done(end) => return end,
+                    Step::Done(end) => {
+                        self.fetched.extend(self.bridge.bundle.take().map(|(bundle, _)| bundle));
+                        return end;
+                    }
                     Step::Send(packet) => {
                         if self.restart_at.is_some_and(|at| self.sent.len() >= at) {
                             self.restart_at = None;
                             self.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap();
                         }
-                        answer = None;
+                        // The two take turns: nothing sent before is still on its way.
+                        answers.clear();
                         if self.arrives(&packet) {
-                            answer = self.deliver(&packet);
+                            answers.extend(self.deliver(&packet));
                         }
                     }
                     Step::Listen(ms) => {
                         assert!((400..5000).contains(&ms), "{ms}");
-                        if !answer.take().is_some_and(|a| self.bridge.packet(&a)) {
+                        let bridge = &mut self.bridge;
+                        if !std::iter::from_fn(|| answers.pop_front()).any(|a| bridge.packet(&a)) {
                             self.bridge.timeout();
                         }
                     }
@@ -3187,16 +3314,21 @@ mod lora_link {
             }
             panic!("The exchange never ends");
         }
-    }
 
-    fn digest(record: &[u8]) -> [u8; 8] {
-        let mut h = DefaultHasher::new();
-        record.hash(&mut h);
-        h.finish().to_le_bytes()
+        fn mirrored(&self) -> Vec<Vec<u8>> {
+            self.stored.iter().map(|(_, record)| record.clone()).collect()
+        }
     }
 
     fn record(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i * 7 + i / 256) as u8).collect()
+        // Hardly any of it compresses.
+        let mut x = 1u32;
+        std::iter::repeat_with(|| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .take(len)
+        .collect()
     }
 
     #[test]
@@ -3204,11 +3336,12 @@ mod lora_link {
         for len in [1, 100, MAX_PIECE, MAX_PIECE + 1, 1000, 4096] {
             let mut w = World::new(0);
             assert_eq!(w.sync(&record(len)), End::Stored);
-            assert_eq!(w.stored, [record(len)]);
-            // Handshake and check, both answered, then the pieces with one answer.
-            assert_eq!(w.sent.len(), 4 + len.div_ceil(MAX_PIECE) + 1);
+            assert_eq!(w.mirrored(), [record(len)]);
+            // Handshake and check, both answered, then the pieces with one answer. Two bytes go before the record.
+            assert_eq!(w.sent.len(), 4 + (len + 2).div_ceil(MAX_PIECE) + 1);
             assert_eq!(w.bridge.heard, Some(HEARD));
             assert_eq!((w.bridge.repeats, w.bridge.handshakes), (0, 1));
+            assert_eq!(w.bridge.vitals.map(|v| v.psram_free), Some(7300));
             // Nothing new: one question and one answer.
             let before = w.sent.len();
             assert_eq!(w.sync(&record(len)), End::Same);
@@ -3228,12 +3361,12 @@ mod lora_link {
             assert!(w.stored.len() <= 1, "stored twice");
             if end == End::Stored {
                 done += 1;
-                assert_eq!(w.stored, [record(2000)]);
+                assert_eq!(w.mirrored(), [record(2000)]);
             }
             // Whatever happened, the next exchanges on a clear link set it right without storing again.
             w.loss_percent = 0;
             assert!(matches!(w.sync(&record(2000)), End::Same | End::Stored));
-            assert_eq!(w.stored, [record(2000)]);
+            assert_eq!(w.mirrored(), [record(2000)]);
         }
         assert!(done >= 180, "{done} {ends:?}");
     }
@@ -3244,7 +3377,7 @@ mod lora_link {
             let mut w = World::new(0);
             w.restart_at = Some(restart_at);
             assert_eq!(w.sync(&record(1500)), End::Stored, "{restart_at}");
-            assert_eq!(w.stored.last(), Some(&record(1500)));
+            assert_eq!(w.mirrored().last(), Some(&record(1500)));
         }
         let mut w = World::new(0);
         assert_eq!(w.sync(&record(50)), End::Stored);
@@ -3260,9 +3393,9 @@ mod lora_link {
         let recorded = w.sent.clone();
         for packet in &recorded {
             let nonce = w.random();
-            match w.remote.packet(packet, HEARD, w.held, nonce) {
+            match w.remote.packet(packet, HEARD, nonce) {
                 // A replayed hello is answered, with a nonce of its own, and changes nothing.
-                Heard::Answer(answer) => assert_eq!((packet[0], answer[0]), (0xa1, 0xa2)),
+                Heard::Answer(answer) => assert_eq!((packet[0], answer[0][0]), (0xa1, 0xa2)),
                 other => assert_eq!(other, Heard::Nothing),
             }
             assert!(!w.bridge.packet(packet));
@@ -3275,28 +3408,19 @@ mod lora_link {
         // Any flipped bit of a fresh packet, and any packet cut short.
         let mut w = World::new(0);
         w.sync(&record(10));
-        w.bridge.begin(
-            Outgoing {
-                record: record(20),
-                digest: digest(&record(20)),
-            },
-            [9; 8],
-        );
+        w.bridge.begin(vec![Outgoing::new(Stream::Mirror, record(20))], [9; 8]);
         let Step::Send(packet) = w.bridge.step(None) else {
             panic!("no packet");
         };
         for bit in 0..packet.len() * 8 {
             let mut altered = packet.clone();
             altered[bit / 8] ^= 1 << (bit % 8);
-            assert_eq!(w.remote.packet(&altered, HEARD, w.held, [1; 8]), Heard::Nothing);
+            assert_eq!(w.remote.packet(&altered, HEARD, [1; 8]), Heard::Nothing);
         }
         for len in 0..packet.len() {
-            assert_eq!(w.remote.packet(&packet[..len], HEARD, w.held, [1; 8]), Heard::Nothing);
+            assert_eq!(w.remote.packet(&packet[..len], HEARD, [1; 8]), Heard::Nothing);
         }
-        assert!(matches!(
-            w.remote.packet(&packet, HEARD, w.held, [1; 8]),
-            Heard::Answer(_)
-        ));
+        assert!(matches!(w.remote.packet(&packet, HEARD, [1; 8]), Heard::Check(_)));
     }
 
     #[test]
@@ -3304,11 +3428,11 @@ mod lora_link {
         let mut w = World::new(0);
         // A bridge that does not know the time says nothing about it.
         assert_eq!(w.sync(&record(300)), End::Stored);
-        assert_eq!(w.remote.clock.take(), None);
+        assert_eq!(w.heard_clock.take(), None);
         for (utc_ms, offset_min) in [(1_798_021_238_456, 120), (1_798_021_538_999, -570)] {
             w.clock = Some(Clock { utc_ms, offset_min });
             assert_eq!(w.sync(&record(300)), End::Same);
-            let clock = w.remote.clock.take().unwrap();
+            let clock = w.heard_clock.take().unwrap();
             // It is the time of arrival: the packet takes a third of a second.
             assert_eq!(clock.offset_min, offset_min);
             assert!((300..500).contains(&(clock.utc_ms - utc_ms)), "{clock:?}");
@@ -3339,6 +3463,10 @@ mod lora_link {
         let mut w = World::new(0);
         w.accept = false;
         assert_eq!(w.sync(&record(300)), End::Refused);
+        // It is not sent again until it changes or the session ends.
+        assert_eq!(w.sync(&record(300)), End::Same);
+        assert_eq!(w.stored.len(), 1);
+        assert_eq!(w.sync(&record(301)), End::Refused);
     }
 
     #[test]
@@ -3351,52 +3479,224 @@ mod lora_link {
         }
     }
 
-    #[test]
-    fn relays_exchange_their_content() {
-        let mut bridge = Relay::open(BRIDGE, Memory::default(), None).unwrap();
-        let mut remote = Relay::open(REMOTE, Memory::default(), None).unwrap();
-        assert!(bridge.radio_content(REMOTE).is_none());
-        let body = json!({"template_id":1,"template_revision":1,"values":{"text":"Hello over the air"}}).to_string();
-        assert_eq!(
-            call(&mut bridge, "PUT", "content", body.as_bytes(), "", false).status,
-            201
-        );
-        let outgoing = bridge.radio_content(REMOTE).unwrap();
-        assert_ne!(outgoing.digest, remote.radio_digest());
-        remote.accept_radio_content(&outgoing.record, 5).unwrap();
-        assert_eq!(outgoing.digest, remote.radio_digest());
-        assert_eq!(remote.state.directive, bridge.state.directive);
-        // Again changes nothing; a record for another relay is refused.
-        let writes = remote.store.writes;
-        remote.accept_radio_content(&outgoing.record, 6).unwrap();
-        assert_eq!(remote.store.writes, writes);
-        assert_eq!(bridge.accept_radio_content(&outgoing.record, 7), Err(Error::Target));
-        assert!(remote.accept_radio_content(&outgoing.record[..5], 8).is_err());
+    /// The packed record as the radio hands it over.
+    fn packed(kind: u8, stream: Stream, bytes: &[u8]) -> Vec<u8> {
+        [&[stream as u8, kind], bytes].concat()
     }
 
     #[test]
-    fn content_is_compressed_when_that_helps() {
+    fn relays_exchange_their_content() {
         let mut bridge = Relay::open(BRIDGE, Memory::default(), None).unwrap();
+        call(
+            &mut bridge,
+            "PUT",
+            "settings",
+            format!(r#"{{"admin_token":"{ADMIN}"}}"#).as_bytes(),
+            "",
+            true,
+        );
+        call(&mut bridge, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+        let body = json!({"role":"bridge","key":"a7".repeat(32)});
+        assert_eq!(pair(&mut bridge, REMOTE, &body).0, 200);
         let mut remote = Relay::open(REMOTE, Memory::default(), None).unwrap();
+        assert!(bridge.remote_records(REMOTE, 5).is_empty());
+        let body = json!({"template_id":1,"template_revision":1,"values":{"text":"Hello over the air"}}).to_string();
+        let revision = bridge.remote_revision(REMOTE);
+        assert_eq!(
+            call(&mut bridge, "PUT", "content", body.as_bytes(), ADMIN, false).status,
+            201
+        );
+        assert_ne!(bridge.remote_revision(REMOTE), revision);
+        let records = bridge.remote_records(REMOTE, 5);
+        let asked = [(Some(records[0].stream), records[0].digest)];
+        assert_eq!((records.len(), remote.records_held(&asked)), (1, 0));
+        let record = packed(0, Stream::Mirror, &records[0].record);
+        remote.accept_radio_record(&record, 5, None).unwrap();
+        assert_eq!(remote.records_held(&asked), 1);
+        assert_eq!(remote.state.directive, bridge.state.directive);
+        // Again changes nothing; a record for another relay is refused.
+        let writes = remote.store.writes;
+        remote.accept_radio_record(&record, 6, None).unwrap();
+        assert_eq!(remote.store.writes, writes);
+        assert_eq!(bridge.accept_radio_record(&record, 7, None), Err(Error::Target));
+        assert!(remote.accept_radio_record(&record[..5], 8, None).is_err());
+        // Nothing larger than a record comes out, and nonsense is refused.
+        let bomb = miniz_oxide::deflate::compress_to_vec(&[b'a'; 100_000], 9);
+        let bomb = packed(1, Stream::Mirror, &bomb);
+        for bad in [bomb.as_slice(), &[], &[1], &[1, 1], &[1, 1, 0xff, 0xff], &[1, 2, 1, 2]] {
+            assert_eq!(remote.accept_radio_record(bad, 6, None), Err(Error::Malformed));
+        }
+        let unknown = remote.accept_radio_record(&[99, 0, 1], 6, None);
+        assert_eq!(unknown, Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn records_are_compressed_when_that_helps() {
         // 120 different characters, three bytes each, leave little to compress; a repeated notice a lot.
         let varied: String = (0..120u32).filter_map(|i| char::from_u32(0x4e00 + i * 97)).collect();
-        for (text, most) in [("x".into(), 30), (varied, 390), ("Closed today. ".repeat(250), 80)] {
-            let body = json!({"template_id":1,"template_revision":1,"values":{"text":text}}).to_string();
-            call(&mut bridge, "PUT", "content", body.as_bytes(), "", false);
-            let outgoing = bridge.radio_content(REMOTE).unwrap();
-            assert!(outgoing.record.len() <= most, "{}", outgoing.record.len());
-            remote.accept_radio_content(&outgoing.record, 5).unwrap();
-            assert_eq!(remote.state.directive, bridge.state.directive);
+        for (text, packets) in [("x".into(), 1), (varied, 2), ("Closed today. ".repeat(250), 1)] {
+            let mut w = World::new(0);
+            assert_eq!(w.sync(text.as_bytes()), End::Stored);
+            assert_eq!(w.mirrored(), [text.as_bytes()]);
+            assert_eq!(w.sent.len(), 4 + packets + 1);
         }
-        // Nothing larger than a record comes out, and nonsense is refused.
-        let bomb = [
-            &[1],
-            miniz_oxide::deflate::compress_to_vec(&[b'a'; 100_000], 9).as_slice(),
-        ]
-        .concat();
-        for bad in [bomb.as_slice(), &[], &[1], &[1, 0xff, 0xff], &[2, 1, 2]] {
-            assert_eq!(remote.accept_radio_content(bad, 6), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn several_records_go_in_one_exchange_each_once() {
+        let mut w = World::new(0);
+        let (config, displays, content) = (record(900), record(60), record(300));
+        let mut records = vec![
+            (Stream::Config, config.as_slice()),
+            (Stream::Displays, &displays),
+            (Stream::Content, &content),
+        ];
+        assert_eq!(w.exchange(&records), End::Stored);
+        let streams: Vec<_> = w.stored.iter().map(|(stream, _)| *stream).collect();
+        assert_eq!(streams, [Stream::Config, Stream::Displays, Stream::Content]);
+        // Only the changed one is sent.
+        let newer = record(61);
+        records[1].1 = &newer;
+        assert_eq!(w.exchange(&records), End::Stored);
+        assert_eq!(w.stored.len(), 4);
+        // A record the remote relay stored but does not hold, like a command or an outdated one, is not sent again
+        // before the next session.
+        w.held.clear();
+        assert_eq!(w.exchange(&records), End::Same);
+        assert_eq!(w.stored.len(), 4);
+        w.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap();
+        assert_eq!(w.exchange(&records), End::Stored);
+        assert_eq!(w.stored.len(), 7);
+        // Mirrored content may have been changed on the remote relay, so it is.
+        assert_eq!(w.sync(&content), End::Stored);
+        w.held.clear();
+        assert_eq!(w.sync(&content), End::Stored);
+        // One that cannot fit does not hold up the others.
+        let huge = record(9000);
+        assert_eq!(
+            w.exchange(&[(Stream::Config, &huge), (Stream::Content, &newer)]),
+            End::Refused
+        );
+        assert_eq!(w.stored.last(), Some(&(Stream::Content, newer.clone())));
+    }
+
+    #[test]
+    fn counters_coming_round_lose_no_record() {
+        let mut w = World::new(0);
+        for n in 0..700usize {
+            // Every third exchange has something new, so that numbers meet each possible use.
+            let len = 10 + n / 3;
+            w.exchange(&[(Stream::Content, &record(len))]);
+            assert_eq!(w.stored.last(), Some(&(Stream::Content, record(len))), "{n}");
         }
+        assert_eq!(w.stored.len(), 234);
+        assert_eq!(w.bridge.handshakes, 1);
+    }
+
+    #[test]
+    fn reports_come_back_complete_and_in_order() {
+        let mut w = World::new(0);
+        let reports: Vec<_> = [3000, 10, 700].into_iter().map(record).collect();
+        w.reports = reports.clone();
+        for n in 1..=3 {
+            assert_eq!(w.exchange(&[]), End::Same);
+            assert_eq!(w.fetched, reports[..n]);
+        }
+        // Three pieces and nothing else to do: check, status, pull, pieces.
+        assert_eq!(w.exchange(&[]), End::Same);
+        assert_eq!(w.fetched.len(), 3);
+        assert!(w.reports.is_empty());
+        w.reports.push(record(700));
+        let before = w.sent.len();
+        w.exchange(&[]);
+        assert_eq!(w.sent.len(), before + 3 + 3);
+
+        // On a bad link a report may come twice, but none is lost or damaged.
+        let mut incomplete = 0;
+        for seed in 0..100 {
+            let mut w = World::new(30);
+            w.chance = seed;
+            w.reports = reports.clone();
+            w.exchange(&[(Stream::Content, &record(500))]);
+            incomplete += usize::from(w.fetched.is_empty());
+            w.loss_percent = 0;
+            for _ in 0..4 {
+                w.exchange(&[(Stream::Content, &record(500))]);
+            }
+            assert!(w.reports.is_empty());
+            let mut fetched = w.fetched.clone();
+            fetched.dedup();
+            assert_eq!(fetched, reports);
+            assert_eq!(w.stored, [(Stream::Content, record(500))]);
+        }
+        assert!(incomplete < 25, "{incomplete}");
+    }
+
+    #[test]
+    fn urgent_news_makes_the_bridge_check_soon() {
+        let mut w = World::new(0);
+        // Nothing to say it with before the first session.
+        assert_eq!(w.remote.news(), None);
+        w.exchange(&[]);
+        assert!(!w.bridge.urgent);
+        let news = w.remote.news().unwrap();
+        // It answers nothing, and works once.
+        assert!(!w.bridge.packet(&news) && std::mem::take(&mut w.bridge.urgent));
+        assert!(!w.bridge.packet(&news) && !w.bridge.urgent);
+        assert_eq!(w.exchange(&[(Stream::Content, &record(9))]), End::Stored);
+    }
+
+    #[test]
+    fn a_relay_that_started_knocks_and_gets_a_session_at_once() {
+        let mut w = World::new(0);
+        let knock = w.remote.knock([5; 8]).unwrap();
+        assert!(lora::is_link_packet(&knock));
+        assert!(w.bridge.unasked(&knock));
+        // The same packet again is a replay, and so is an altered one.
+        assert!(!w.bridge.unasked(&knock));
+        for bit in 0..knock.len() * 8 {
+            let mut altered = knock.clone();
+            altered[bit / 8] ^= 1 << (bit % 8);
+            assert!(!w.bridge.unasked(&altered), "{bit}");
+        }
+        assert_eq!(w.sync(&record(300)), End::Stored);
+        // In a session it has news instead.
+        assert_eq!(w.remote.knock([6; 8]), None);
+        assert!(w.bridge.unasked(&w.remote.news().unwrap()));
+
+        // After a restart the bridge does not try the old session first.
+        w.remote = Remote::new(REMOTE, &link("remote", BRIDGE, "a7")).unwrap();
+        assert!(w.bridge.unasked(&w.remote.knock([7; 8]).unwrap()));
+        let before = w.sent.len();
+        assert_eq!(w.sync(&record(300)), End::Same);
+        assert_eq!((w.sent.len(), w.bridge.repeats), (before + 4, 0));
+        // Nobody else's knock counts.
+        let other = Remote::new(REMOTE, &link("remote", BRIDGE, "a8")).unwrap();
+        assert!(!w.bridge.unasked(&other.knock([8; 8]).unwrap()));
+    }
+
+    #[test]
+    fn each_end_tells_its_version_of_the_link() {
+        let mut w = World::new(0);
+        assert_eq!(w.bridge.version, None);
+        w.exchange(&[]);
+        assert_eq!(w.bridge.version, Some(lora::VERSION));
+        // Bridges of later releases have to keep sending this hello: relays that wait for their update know no other.
+        let hello = &w.sent[0];
+        assert_eq!((hello.len(), hello[0], hello[21]), (30, 0xa1, 2));
+        assert_eq!(hello[1..13], [BRIDGE.0, REMOTE.0].concat());
+        assert_eq!(lora::digest(hello), HELLO_DIGEST);
+    }
+
+    #[test]
+    fn a_pairing_mark_changes_with_the_key_and_is_the_same_on_both_ends() {
+        let mark = |me, role, peer, key| link(role, peer, key).mark(me);
+        let first = mark(BRIDGE, "bridge", REMOTE, "a7");
+        assert!(first.is_some());
+        assert_eq!(first, mark(REMOTE, "remote", BRIDGE, "a7"));
+        assert_ne!(first, mark(BRIDGE, "bridge", REMOTE, "a8"));
+        assert_ne!(first, mark(BRIDGE, "bridge", DeviceId([2, 0, 0, 0, 0, 3]), "a7"));
+        assert_eq!(mark(BRIDGE, "bridge", BRIDGE, "a7"), None);
     }
 
     #[test]
@@ -3574,7 +3874,7 @@ mod lora_link {
                 let packets = worlds[at].sent[before..].to_vec();
                 for (_, other) in worlds.iter_mut().enumerate().filter(|(n, _)| *n != at) {
                     for packet in &packets {
-                        assert_eq!(other.remote.packet(packet, HEARD, other.held, [1; 8]), Heard::Nothing);
+                        assert_eq!(other.remote.packet(packet, HEARD, [1; 8]), Heard::Nothing);
                         assert!(!other.bridge.packet(packet));
                     }
                 }
@@ -3628,5 +3928,772 @@ mod lora_link {
         // Even when the radio cannot keep up with the interval, nobody is left out.
         let (_, tried) = longest_wait(8, 3, 10);
         assert!(tried.iter().all(|&n| n > 100), "{tried:?}");
+    }
+}
+
+mod remote_relays {
+    use super::*;
+    use crate::{
+        Exchange, RemotesJob,
+        lora::{Bridge, Clock, End, Heard, LinkConfig, Remote, Step, Stream, Vitals},
+        managed::{Mode, Outcome},
+        radio::Signal,
+    };
+    use hopaganda_proto::managed::{
+        self as central, ConfigReported, DisplayStatus, LinkStatus, RelayStatus, RemoteEnrollment, RemoteList,
+        RemotePairing,
+    };
+
+    const REMOTE: DeviceId = DeviceId([2, 0, 0, 0, 0, 2]);
+    const DISPLAY: DeviceId = DeviceId([2, 0, 0, 0, 0, 0x21]);
+    /// 2026-12-19 or so, in seconds.
+    const UTC: u64 = 1_797_724_900;
+    const ROOT: &str = "hopaganda/v1";
+
+    /// A bridge enrolled with Politburo, a relay without anything, and the air between them.
+    struct Site {
+        bridge: Relay<Memory>,
+        remote: Relay<Memory>,
+        ends: (Bridge, Remote),
+        nonce: u8,
+        now: u64,
+    }
+
+    fn pair(site: &mut (Relay<Memory>, Relay<Memory>), key: &str) -> (Bridge, Remote) {
+        let ends = [(&mut site.0, "bridge", REMOTE), (&mut site.1, "remote", ID)];
+        let [bridge, remote] = ends.map(|(relay, role, peer)| {
+            let body = json!({"role":role,"key":key.repeat(32)}).to_string();
+            let path = format!("radio-links/{peer}");
+            assert_eq!(call(relay, "PUT", &path, body.as_bytes(), ADMIN, false).status, 200);
+            LinkConfig::parse(peer, body.as_bytes()).unwrap()
+        });
+        (Bridge::new(ID, &bridge).unwrap(), Remote::new(REMOTE, &remote).unwrap())
+    }
+
+    fn answer(status: u16, body: &str) -> Outcome {
+        Outcome::Answer {
+            cert: [7; 32],
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_s: None,
+        }
+    }
+
+    fn config(revision: u64, hostname: &str) -> Vec<u8> {
+        let admin = hopaganda_proto::settings::TokenHash::new(ADMIN, [1; 16]);
+        json!({"v":1,"relay":REMOTE,"revision":revision,"issued_ms":revision,
+            "relay_settings":{"time_zone":"EET-2EEST,M3.5.0/3,M10.5.0/4","hostname":hostname,"oled_timeout_s":60,
+                "heartbeat_s":60,"telemetry_s":300,"wifi":[],"wifi_local":true,"admin_token":admin},
+            "display_defaults":{"checkin_usb_s":300}})
+        .to_string()
+        .into_bytes()
+    }
+
+    fn displays(revision: u64, names: &[(DeviceId, &str)]) -> Vec<u8> {
+        let list: Vec<_> = names
+            .iter()
+            .map(|(id, name)| json!({"display":id,"name":name}))
+            .collect();
+        json!({"v":1,"relay":REMOTE,"revision":revision,"issued_ms":revision,"displays":list})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn content(revision: u64, text: &str) -> Vec<u8> {
+        wire::encode(&Message::Content(Content {
+            target: Target::Relay(REMOTE),
+            revision,
+            issued_at: Some(UTC),
+            operation: Operation::PlainText(text.into()),
+        }))
+        .unwrap()
+    }
+
+    impl Site {
+        fn new() -> Self {
+            let mut bridge = boot(None);
+            setup(&mut bridge);
+            let url = super::enrollment::URL.as_bytes();
+            assert_eq!(
+                call(&mut bridge, "POST", "managed/enroll", url, ADMIN, false).status,
+                200
+            );
+            super::enrollment::enroll(&mut bridge);
+            let mut remote = Relay::open(REMOTE, Memory::default(), None).unwrap();
+            setup(&mut remote);
+            assert_eq!(super::config(&mut remote, json!({"hostname":"pier"})).status, 200);
+            for relay in [&mut bridge, &mut remote] {
+                call(relay, "PUT", "radio", br#"{"enabled":true}"#, ADMIN, false);
+            }
+            let mut relays = (bridge, remote);
+            let ends = pair(&mut relays, "5c");
+            let mut site = Site {
+                bridge: relays.0,
+                remote: relays.1,
+                ends,
+                nonce: 0,
+                now: 100,
+            };
+            site.bridge.remotes_session(true);
+            site
+        }
+
+        /// One exchange over LoRa, and further ones while the remote relay has more to report.
+        fn talk(&mut self) -> End {
+            self.now += 10;
+            let utc_ms = (UTC + self.now) * 1000;
+            self.nonce += 1;
+            let records = self.bridge.remote_records(REMOTE, self.now);
+            self.ends.0.begin(records, [self.nonce; 8]);
+            let mut answers = std::collections::VecDeque::new();
+            loop {
+                let clock = Clock {
+                    utc_ms,
+                    offset_min: 120,
+                };
+                match self.ends.0.step(Some(clock)) {
+                    Step::Send(packet) => answers.extend(self.deliver(&packet)),
+                    Step::Listen(_) => match answers.pop_front() {
+                        Some(answer) => assert!(self.ends.0.packet(&answer)),
+                        None => self.ends.0.timeout(),
+                    },
+                    Step::Done(end) => {
+                        let (bundle, more) = self.ends.0.bundle.take().unzip();
+                        let heard = LinkStatus {
+                            bridge: ID,
+                            rssi_dbm: -97,
+                            snr_quarters: 10,
+                            interval_s: 300,
+                        };
+                        let exchange = Exchange {
+                            end,
+                            vitals: self.ends.0.vitals,
+                            heard: Some(heard),
+                            bundle,
+                        };
+                        self.bridge.remote_heard(REMOTE, exchange, Some(utc_ms));
+                        if more == Some(true) {
+                            self.talk();
+                        }
+                        return end;
+                    }
+                }
+            }
+        }
+
+        /// What the radio task of the remote relay does with a packet.
+        fn deliver(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
+            let signal = Signal {
+                rssi_dbm: -95,
+                snr_quarters: 12,
+            };
+            let utc_ms = Some((UTC + self.now) * 1000);
+            self.nonce += 1;
+            let (relay, end) = (&mut self.remote, &mut self.ends.1);
+            match end.packet(packet, signal, [self.nonce; 8]) {
+                Heard::Nothing => Vec::new(),
+                Heard::Answer(answers) => answers,
+                Heard::Check(check) => {
+                    let news = relay.reports_checked((check.fresh, check.taken), None, utc_ms);
+                    let vitals = Vitals {
+                        uptime_s: 7,
+                        heap_free: 60,
+                        heap_min: 50,
+                        psram_free: 7000,
+                    };
+                    let held = relay.records_held(&check.records);
+                    end.status(held, news, vitals, signal).into_iter().collect()
+                }
+                Heard::Record(record) => {
+                    let accepted = relay
+                        .accept_radio_record(&record, self.now, Some(UTC + self.now))
+                        .is_ok();
+                    let news = relay.reports_waiting(None, utc_ms);
+                    end.stored(accepted, news, signal).into_iter().collect()
+                }
+                Heard::Pull => {
+                    let (bundle, more) = relay.reports_bundle(None, utc_ms);
+                    end.offer(&bundle, more)
+                }
+            }
+        }
+
+        fn request(&mut self) -> Option<RemotesJob> {
+            self.bridge.remotes_due(self.now)
+        }
+
+        /// Answer the request due now.
+        fn answered(&mut self, path: &str, status: u16, body: &str) -> (RemotesJob, String) {
+            let job = self.request().unwrap();
+            assert_eq!(job.path, format!("/device/v1/remotes{path}"));
+            let said = self.bridge.remotes_answer(&job, answer(status, body), self.now);
+            (job, said)
+        }
+
+        fn standing(&mut self, state: &str) -> String {
+            format!(r#"{{"remotes":[{{"relay":"{REMOTE}","state":"{state}"}}]}}"#)
+        }
+
+        fn input(&mut self, suffix: &str, payload: &[u8]) {
+            let topic = format!("{ROOT}/relay/{REMOTE}/{suffix}");
+            let utc = Some(UTC + self.now);
+            self.bridge.managed_input(ROOT, &topic, payload, self.now, utc).unwrap();
+        }
+
+        /// Everything the bridge publishes for the remote relay now, by the topic below its own.
+        fn published(&mut self) -> Vec<(String, Vec<u8>)> {
+            let mut all = Vec::new();
+            loop {
+                let some = self.bridge.remote_publications(self.now);
+                if some.is_empty() {
+                    return all;
+                }
+                all.extend(some.into_iter().map(|p| {
+                    let suffix = p.topic.strip_prefix(&format!("relay/{REMOTE}/")).unwrap().to_owned();
+                    assert_eq!(p.retain, suffix != "command/reported");
+                    (suffix, p.payload)
+                }));
+            }
+        }
+
+        fn topics(&mut self) -> Vec<String> {
+            self.published().into_iter().map(|(topic, _)| topic).collect()
+        }
+
+        /// Enrolled, with settings, no approved display and content.
+        fn enrolled() -> Self {
+            let mut site = Site::new();
+            site.talk();
+            let unknown = site.standing("unknown");
+            site.answered("", 200, &unknown);
+            let enrolled = site.standing("enrolled");
+            site.answered("/enroll", 200, &enrolled);
+            site.input("config", &config(1_797_724_800_000, "harbour"));
+            site.input("displays", &displays(1_797_724_800_000, &[]));
+            site.input("set", &content(1_797_724_800_000, "Ahoy"));
+            assert_eq!(site.talk(), End::Stored);
+            site
+        }
+    }
+
+    fn report<T: central::Validate + serde::de::DeserializeOwned>(all: &[(String, Vec<u8>)], topic: &str) -> T {
+        let (_, payload) = all.iter().rfind(|(t, _)| t == topic).expect(topic);
+        central::decode(payload).unwrap()
+    }
+
+    #[test]
+    fn an_enrolled_bridge_brings_its_remote_relay_along() {
+        let mut site = Site::new();
+        // Nothing changes on the remote relay until Politburo has said who it is.
+        let before = site.remote.store.writes;
+        assert_eq!(site.talk(), End::Same);
+        assert_eq!(
+            (site.remote.store.writes, site.remote.mode()),
+            (before, Mode::Standalone)
+        );
+        let unknown = site.standing("unknown");
+        let (job, said) = site.answered("", 200, &unknown);
+        assert_eq!(said, format!("relay {REMOTE} unknown"));
+        let list: RemoteList = central::decode(&job.body).unwrap();
+        assert_eq!((list.remotes.len(), list.remotes[0].relay), (1, REMOTE));
+
+        // The details come from the remote relay, but not its Wi-Fi.
+        let enrolled = site.standing("enrolled");
+        let (job, _) = site.answered("/enroll", 200, &enrolled);
+        let enrollment: RemoteEnrollment = central::decode(&job.body).unwrap();
+        assert_eq!(enrollment.link, list.remotes[0]);
+        let import = &enrollment.details.import;
+        assert_eq!((import.hostname.as_str(), import.admin_token.is_some()), ("pier", true));
+        assert!(!String::from_utf8_lossy(&job.body).contains("fictional"));
+        assert!(site.request().is_none());
+
+        // The bridge takes over its topics and hands on what arrives, as it is.
+        let topics: Vec<_> = std::iter::from_fn(|| site.bridge.remote_subscription()).collect();
+        let wanted = ["set", "config", "displays", "command"].map(|suffix| format!("relay/{REMOTE}/{suffix}"));
+        assert_eq!(topics, wanted);
+        let revision = site.bridge.remote_revision(REMOTE);
+        site.input("config", &config(1_797_724_800_000, "harbour"));
+        site.input("displays", &displays(1_797_724_800_001, &[]));
+        site.input("set", &content(1_797_724_800_002, "Ahoy"));
+        assert_ne!(site.bridge.remote_revision(REMOTE), revision);
+        assert_eq!(site.talk(), End::Stored);
+        let remote = &mut site.remote;
+        assert_eq!(
+            (remote.mode(), remote.via_bridge(), shown(remote).as_str()),
+            (Mode::Managed, true, "Ahoy")
+        );
+        assert_eq!(remote.state.settings.hostname, "harbour");
+        assert_eq!(remote.state.settings.profiles[0].ssid, "fictional");
+        // Its displays get its own Wi-Fi.
+        let profiles = remote.state.settings.display.profiles.clone().unwrap();
+        assert_eq!((profiles.len(), profiles[0].ssid.as_str()), (1, "fictional"));
+        assert!(remote.managed_broker().is_none() && remote.intake.restart_wanted);
+        // The bridge itself is untouched.
+        assert_ne!(shown(&site.bridge), "Ahoy");
+
+        // Its reports go out in its name.
+        let all = site.published();
+        assert_eq!(all[0], ("availability".into(), b"online".to_vec()));
+        let status: RelayStatus = report(&all, "status");
+        assert_eq!((status.relay, status.mode, status.uptime_s), (REMOTE, Mode::Managed, 7));
+        assert_eq!(
+            (status.heap_free, status.content_revision),
+            (Some(61_440), Some(1_797_724_800_002))
+        );
+        assert_eq!(status.link.map(|l| (l.bridge, l.rssi_dbm)), Some((ID, -97)));
+        assert!(status.supports(central::FEATURE_REMOTE_PAIRING));
+        let reported: ConfigReported = report(&all, "config/reported");
+        assert_eq!(reported.settings.revision, Some(1_797_724_800_000));
+        assert_eq!(reported.displays.revision, Some(1_797_724_800_001));
+        assert!(all.iter().any(|(topic, _)| topic == "reported"));
+
+        // Quiet from here on, but for the status every minute.
+        assert_eq!(site.talk(), End::Same);
+        assert!(site.topics().is_empty());
+        site.now += 60;
+        assert_eq!(site.talk(), End::Same);
+        assert_eq!(site.topics(), ["status"]);
+        // After a reconnect everything is published again, once Politburo has confirmed the relay.
+        site.bridge.remotes_session(false);
+        site.bridge.remotes_session(true);
+        assert!(site.topics().is_empty() && site.bridge.remote_subscription().is_none());
+        site.answered("", 200, &enrolled);
+        assert_eq!(site.topics().len(), 4);
+
+        // It restarts, as does the bridge: nothing is stored twice, and the reports come again.
+        let writes = site.remote.store.writes;
+        site.remote = Relay::open(REMOTE, std::mem::take(&mut site.remote.store), None)
+            .and_then(|r| {
+                let bytes = r.store.bytes.clone();
+                Relay::open(REMOTE, r.store, Some(&bytes))
+            })
+            .unwrap();
+        let config = LinkConfig::parse(
+            ID,
+            json!({"role":"remote","key":"5c".repeat(32)}).to_string().as_bytes(),
+        );
+        site.ends.1 = Remote::new(REMOTE, &config.unwrap()).unwrap();
+        assert_eq!(site.talk(), End::Same);
+        assert_eq!(site.remote.store.writes, writes);
+        assert!(site.topics().len() >= 3);
+    }
+
+    #[test]
+    fn a_remote_relay_is_edited_in_politburo_but_keeps_its_wifi() {
+        let mut site = Site::enrolled();
+        let r = &mut site.remote;
+        assert_eq!(call(r, "PUT", "content", A, ADMIN, false).status, 409);
+        for body in [r#"{"hostname":"other"}"#, r#"{"time_zone":"UTC0"}"#] {
+            assert_eq!(call(r, "PUT", "settings", body.as_bytes(), ADMIN, false).status, 409);
+        }
+        let wifi = r#"{"profiles":[{"ssid":"quay","password":"another-secret"}]}"#;
+        let saved = call(r, "PUT", "settings", wifi.as_bytes(), ADMIN, false);
+        assert_eq!((saved.status, saved.action), (200, Action::Restart));
+        assert_eq!(r.state.settings.display.profiles.as_ref().unwrap()[0].ssid, "quay");
+        // It can neither be enrolled by itself nor be paired as another's bridge.
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(r, "POST", "managed/enroll", url, ADMIN, false).status, 409);
+        // The change makes no difference to the bridge: the settings are the same.
+        assert_eq!(site.talk(), End::Same);
+        let page: Value =
+            serde_json::from_slice(&call(&mut site.remote, "GET", "managed", b"", ADMIN, false).body).unwrap();
+        assert_eq!(
+            (page["mode"].as_str(), page["bridge"].as_str()),
+            (Some("managed"), Some("001122334455"))
+        );
+        let links: Value =
+            serde_json::from_slice(&call(&mut site.bridge, "GET", "radio-links", b"", ADMIN, false).body).unwrap();
+        assert_eq!(links["links"][0]["standing"], "managed");
+    }
+
+    #[test]
+    fn displays_of_a_remote_relay_are_approved_in_politburo() {
+        let mut site = Site::enrolled();
+        site.published();
+        super::display_link::enroll_remote_display(&mut site.remote, DISPLAY);
+        // A new display is news; its next check-in as such is not.
+        assert!(site.remote.reports_urgent(None, None));
+        site.talk();
+        assert!(!site.remote.reports_urgent(None, None));
+        let (job, said) = site.answered("/displays/pending", 200, r#"{"state":"pending"}"#);
+        assert_eq!(said, format!("display {DISPLAY} of relay {REMOTE}: pending"));
+        let pairing: RemotePairing = central::decode(&job.body).unwrap();
+        assert_eq!((pairing.relay, pairing.pairing.display), (REMOTE, DISPLAY));
+        assert!(site.request().is_none());
+
+        site.input("displays", &displays(1_797_724_900_000, &[(DISPLAY, "quay")]));
+        assert_eq!(site.talk(), End::Stored);
+        assert!(site.remote.display_approved(&DISPLAY.to_string()));
+        // The next exchange brings its status, which could not be told before.
+        site.talk();
+        let status: DisplayStatus = report(&site.published(), &format!("display/{DISPLAY}/status"));
+        assert_eq!((status.relay, status.display), (REMOTE, DISPLAY));
+        super::display_link::check_in(&mut site.remote, DISPLAY, 500);
+        assert!(!site.remote.reports_urgent(None, None) && site.remote.reports_waiting(None, None));
+        assert!(site.request().is_none());
+    }
+
+    #[test]
+    fn a_rejected_display_is_removed_from_the_remote_relay() {
+        let mut site = Site::enrolled();
+        super::display_link::enroll_remote_display(&mut site.remote, DISPLAY);
+        site.talk();
+        site.answered("/displays/pending", 200, r#"{"state":"rejected"}"#);
+        assert!(!site.remote.pending_pairings().is_empty());
+        assert_eq!(site.talk(), End::Stored);
+        assert!(site.remote.pending_pairings().is_empty());
+        // The bridge hears of that and is done with it.
+        site.talk();
+        assert_eq!(site.talk(), End::Same);
+        assert!(
+            site.bridge
+                .remote_records(REMOTE, site.now)
+                .iter()
+                .all(|r| r.stream != Stream::Rejected)
+        );
+    }
+
+    /// Settings that name firmware and the access to it.
+    fn config_with(revision: u64, settings: serde_json::Value) -> Vec<u8> {
+        let mut config: serde_json::Value = serde_json::from_slice(&config(revision, "harbour")).unwrap();
+        for (name, value) in settings.as_object().unwrap() {
+            config["relay_settings"][name] = value.clone();
+        }
+        config.to_string().into_bytes()
+    }
+
+    #[test]
+    fn a_remote_relay_fetches_firmware_over_the_service_wifi() {
+        let mut site = Site::enrolled();
+        let token = "t".repeat(43);
+        let wifi = json!({"ssid":"Field phone","password":"fictional hotspot"});
+        let downloads = json!({"token":token,"wifi":wifi});
+        site.input(
+            "config",
+            &config_with(1_797_724_800_001, json!({"downloads":downloads})),
+        );
+        assert_eq!(site.talk(), End::Stored);
+        // Nothing to fetch: it does not look for that network. Its displays know it.
+        assert!(site.remote.service_wifi().is_none());
+        let profiles = |r: &Relay<Memory>| r.state.settings.display.profiles.clone().unwrap();
+        assert_eq!(profiles(&site.remote).last().unwrap().ssid, "Field phone");
+        // Also after a change of its own Wi-Fi.
+        let own = br#"{"profiles":[{"ssid":"Pier","password":"fictional pier"}]}"#;
+        assert_eq!(call(&mut site.remote, "PUT", "settings", own, ADMIN, false).status, 200);
+        let ssids: Vec<_> = profiles(&site.remote).into_iter().map(|p| p.ssid).collect();
+        assert_eq!(ssids, ["Pier", "Field phone"]);
+
+        let image = json!({"sha256":"ab".repeat(32),"bytes":3_600_000});
+        let settings = json!({"downloads":downloads,"relay_firmware":image});
+        site.input("config", &config_with(1_797_724_800_002, settings));
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(site.remote.service_wifi().unwrap().ssid, "Field phone");
+        // It asks the bridge's Politburo, with its own token.
+        site.remote.relay_image_failed(site.now);
+        assert!(site.remote.relay_image_due(site.now).is_none());
+        site.remote.visit_started();
+        let fetch = site.remote.relay_image_due(site.now).unwrap();
+        let to = site.bridge.listener().unwrap();
+        assert_eq!(
+            (&fetch.to.host, fetch.to.port, fetch.to.pin),
+            (&to.host, to.port, to.pin)
+        );
+        assert!(fetch.to.token == token && fetch.sha256 == [0xab; 32]);
+        let status = |r: &Relay<Memory>, address| {
+            let status = r.managed_status(1, None, None, address, [0; 3]).unwrap();
+            let status: central::RelayStatus = central::decode(&status).unwrap();
+            status.relay_firmware.unwrap().state
+        };
+        assert_eq!(status(&site.remote, None), central::PackageState::Waiting);
+        let address = Some(std::net::Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!(status(&site.remote, address), central::PackageState::Fetching);
+        // It stays that way after a restart, and ends with the download.
+        let now = site.now;
+        site.remote.relay_image_written([0xab; 32], "ota_1", now).unwrap();
+        assert!(site.remote.service_wifi().is_none() && site.remote.relay_image_restarting());
+        assert!(site.remote.relay_image_confirmed("ota_1", now));
+        assert!(!site.remote.relay_image_confirmed("ota_1", now));
+        // The bridge has a network of its own and never looks for this one.
+        assert!(site.bridge.service_wifi().is_none());
+        // Off its bridge, nothing of it is left.
+        let path = format!("radio-links/{ID}");
+        call(&mut site.remote, "DELETE", &path, b"", ADMIN, false);
+        assert!(site.remote.service_wifi().is_none() && site.remote.relay_image_due(now).is_none());
+    }
+
+    #[test]
+    fn a_backup_travels_over_lora_once() {
+        let mut site = Site::enrolled();
+        site.input("set", &content(1_797_724_800_001, &"Low water at noon. ".repeat(160)));
+        assert_eq!(site.talk(), End::Stored);
+        // Not before it has been left alone for a while.
+        site.remote.check_radio_backup(site.now);
+        site.talk();
+        assert!(site.request().is_none());
+        site.now += crate::upload::RADIO_SETTLE_S;
+        site.remote.check_radio_backup(site.now);
+        let utc_ms = Some((UTC + site.now) * 1000);
+        assert!(
+            !site.remote.reports_urgent(None, utc_ms),
+            "it can wait for the next check"
+        );
+        site.talk();
+        let job = site.request().unwrap();
+        assert_eq!(
+            (job.method, &*job.path),
+            ("PUT", &*format!("/device/v1/remotes/{REMOTE}/backup"))
+        );
+        assert_eq!(job.body, site.remote.backup().unwrap());
+        assert!(job.body.len() > 4000, "more than one part");
+        assert!(job.digest.as_ref().unwrap().starts_with("sha-256=:"));
+        // Politburo is away for a moment, then takes it.
+        let now = site.now;
+        let said = site
+            .bridge
+            .remotes_answer(&job, answer(503, r#"{"error":"unavailable"}"#), now);
+        assert!(said.contains("trying again"), "{said}");
+        site.now += 600;
+        let job = site.request().unwrap();
+        let said = site.bridge.remotes_answer(&job, answer(201, ""), site.now);
+        assert!(said.contains("has the backup"), "{said}");
+        assert!(site.request().is_none());
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(site.talk(), End::Same);
+        // It is not sent again, not even to a bridge that has forgotten everything.
+        for _ in 0..2 {
+            site.now += crate::upload::RADIO_SETTLE_S;
+            site.remote.check_radio_backup(site.now);
+            site.talk();
+            assert!(site.request().is_none());
+            site.ends = pair_ends();
+        }
+        // A changed one is, unless Politburo refuses it.
+        site.input("set", &content(1_797_724_800_009, "Ebb"));
+        site.talk();
+        for wait in [0, crate::upload::RADIO_SETTLE_S] {
+            site.now += wait;
+            site.remote.check_radio_backup(site.now);
+        }
+        site.talk();
+        let job = site.request().unwrap();
+        let said = site
+            .bridge
+            .remotes_answer(&job, answer(400, r#"{"error":"invalid"}"#), site.now);
+        assert!(said.contains("invalid"), "{said}");
+        site.talk();
+        site.remote.check_radio_backup(site.now + 1);
+        site.talk();
+        let asked = site.request().map(|job| job.path);
+        assert!(asked.as_ref().is_none_or(|path| !path.ends_with("backup")), "{asked:?}");
+    }
+
+    /// Both ends of the pairing as after a restart of the bridge.
+    fn pair_ends() -> (Bridge, Remote) {
+        let config = |role, peer| {
+            let body = json!({"role":role,"key":"5c".repeat(32)}).to_string();
+            LinkConfig::parse(peer, body.as_bytes()).unwrap()
+        };
+        (
+            Bridge::new(ID, &config("bridge", REMOTE)).unwrap(),
+            Remote::new(REMOTE, &config("remote", ID)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_pairing_window_opens_over_lora_until_the_command_expires() {
+        let command = |request: u64, left_s: u64, now: u64| {
+            let issued = (UTC + now) * 1000;
+            format!(
+                r#"{{"v":1,"relay":"{REMOTE}","request":{request},"issued_ms":{issued},"expires_ms":{},"op":{{"pair":{{"code":"012345"}}}}}}"#,
+                issued + left_s * 1000
+            )
+        };
+        let mut site = Site::enrolled();
+        site.input("command", command(17, 60, site.now).as_bytes());
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(site.remote.enrolling(site.now), Some(12345));
+        assert_eq!(site.talk(), End::Same);
+        let reports = site.published();
+        let opened: central::CommandReport = report(&reports, "command/reported");
+        assert_eq!((opened.request, opened.state), (17, central::CommandState::Opened));
+        assert_eq!(site.talk(), End::Same);
+        assert!(!site.topics().contains(&"command/reported".into()));
+        // The remote relay is out of reach until the command is too old: it is not sent at all.
+        site.input("command", command(18, 5, site.now).as_bytes());
+        site.now += 5;
+        assert!(
+            site.bridge
+                .remote_records(REMOTE, site.now)
+                .iter()
+                .all(|r| r.stream != Stream::Command)
+        );
+    }
+
+    #[test]
+    fn a_remote_relay_removed_in_politburo_keeps_its_content_until_paired_again() {
+        let mut site = Site::enrolled();
+        site.bridge.remotes_session(true);
+        let removed = site.standing("removed");
+        site.answered("", 200, &removed);
+        assert!(site.topics().is_empty() && site.request().is_none());
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(
+            (site.remote.mode(), shown(&site.remote).as_str()),
+            (Mode::Revoked, "Ahoy")
+        );
+        assert_eq!(site.talk(), End::Same);
+
+        // A new pairing is reported at once and can be enrolled.
+        let mark = |job: &RemotesJob| central::decode::<RemoteList>(&job.body).unwrap().remotes[0].pairing;
+        site.bridge.remotes_session(true);
+        let old = mark(&site.request().unwrap());
+        let mut relays = (site.bridge, site.remote);
+        let ends = pair(&mut relays, "6d");
+        (site.bridge, site.remote, site.ends) = (relays.0, relays.1, ends);
+        assert_eq!(site.talk(), End::Same);
+        assert_eq!(site.remote.mode(), Mode::Revoked);
+        let unknown = site.standing("unknown");
+        let (job, _) = site.answered("", 200, &unknown);
+        assert_ne!(mark(&job), old);
+        let enrolled = site.standing("enrolled");
+        site.answered("/enroll", 200, &enrolled);
+        site.input("config", &config(1_797_724_990_000, "again"));
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(
+            (site.remote.mode(), site.remote.state.settings.hostname.as_str()),
+            (Mode::Managed, "again")
+        );
+    }
+
+    #[test]
+    fn a_bridge_that_nobody_manages_passes_on_its_own_content() {
+        // Politburo from before remote relays answers that there is no such route.
+        let mut site = Site::new();
+        let (_, said) = site.answered("", 404, r#"{"error":"not_found"}"#);
+        assert!(said.contains("mirror"), "{said}");
+        assert!(site.request().is_none());
+        let central = wire::encode(&Message::Content(Content {
+            target: Target::Relay(ID),
+            revision: 1_797_724_800_000,
+            issued_at: None,
+            operation: Operation::PlainText("For both".into()),
+        }));
+        let topic = format!("{ROOT}/relay/{ID}/set");
+        site.bridge
+            .managed_input(ROOT, &topic, &central.unwrap(), 60, None)
+            .unwrap();
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(
+            (site.remote.mode(), shown(&site.remote).as_str()),
+            (Mode::Standalone, "For both")
+        );
+
+        // A bridge that leaves Politburo takes its remote relay along.
+        let mut site = Site::enrolled();
+        let confirm = format!(r#"{{"confirm":"{ID}"}}"#);
+        let left = call(
+            &mut site.bridge,
+            "POST",
+            "managed/decommission",
+            confirm.as_bytes(),
+            ADMIN,
+            false,
+        );
+        assert_eq!(left.status, 200);
+        assert_eq!(call(&mut site.bridge, "PUT", "content", B, ADMIN, false).status, 201);
+        assert_eq!(site.talk(), End::Stored);
+        assert_eq!(
+            (site.remote.mode(), shown(&site.remote).as_str()),
+            (Mode::Decommissioned, "B")
+        );
+        assert!(!site.remote.managed());
+    }
+
+    #[test]
+    fn a_remote_relay_leaves_with_its_pairing() {
+        for path in ["managed/decommission", "radio-links/001122334455"] {
+            let mut site = Site::enrolled();
+            let confirm = format!(r#"{{"confirm":"{REMOTE}"}}"#);
+            let method = if path.starts_with("managed") { "POST" } else { "DELETE" };
+            let left = call(&mut site.remote, method, path, confirm.as_bytes(), ADMIN, false);
+            assert_eq!(left.status, 200);
+            assert!(matches!(left.action, Action::RadioLinks(links) if links.is_empty()));
+            assert!(!site.remote.managed() && site.remote.radio_links().is_empty());
+            assert_eq!(shown(&site.remote), "Ahoy");
+            assert_eq!(call(&mut site.remote, "PUT", "content", A, ADMIN, false).status, 200);
+        }
+    }
+
+    #[test]
+    fn a_silent_remote_relay_is_reported_offline() {
+        let mut site = Site::enrolled();
+        site.published();
+        let silent = || Exchange {
+            end: End::NoAnswer,
+            vitals: None,
+            heard: None,
+            bundle: None,
+        };
+        for _ in 0..2 {
+            site.bridge.remote_heard(REMOTE, silent(), None);
+            assert!(site.topics().is_empty());
+        }
+        site.bridge.remote_heard(REMOTE, silent(), None);
+        assert_eq!(site.published(), [("availability".into(), b"offline".to_vec())]);
+        site.now += 100;
+        // An old status is not passed off as a new one.
+        assert!(site.topics().is_empty());
+        site.talk();
+        assert_eq!(site.topics(), ["availability", "status"]);
+    }
+
+    #[test]
+    fn requests_about_remote_relays_wait_after_failures() {
+        let mut site = Site::new();
+        let (_, said) = site.answered("", 503, r#"{"error":"unavailable"}"#);
+        assert_eq!(said, "Politburo answered 503 (unavailable); trying again in 5 s");
+        assert!(site.request().is_none());
+        site.now += 5;
+        // Enrollment waits for the relay's details, and one refused is not repeated.
+        let unknown = site.standing("unknown");
+        site.answered("", 200, &unknown);
+        assert!(site.request().is_none());
+        site.talk();
+        site.answered("/enroll", 400, r#"{"error":"invalid"}"#);
+        assert!(site.request().is_none());
+        // Enrolled elsewhere: left alone.
+        site.bridge.remotes_session(true);
+        let elsewhere = site.standing("elsewhere");
+        site.answered("", 200, &elsewhere);
+        assert!(site.request().is_none());
+        assert_eq!(site.talk(), End::Same);
+        assert_eq!(site.remote.mode(), Mode::Standalone);
+        // The last pairing goes: Politburo hears that too, once.
+        let gone = call(
+            &mut site.bridge,
+            "DELETE",
+            &format!("radio-links/{REMOTE}"),
+            b"",
+            ADMIN,
+            false,
+        );
+        assert_eq!(gone.status, 200);
+        let (job, _) = site.answered("", 200, r#"{"remotes":[]}"#);
+        assert_eq!(job.body, br#"{"remotes":[]}"#);
+        assert!(site.request().is_none());
+        // Relays without LoRa ask nothing.
+        let mut ordinary = boot(None);
+        setup(&mut ordinary);
+        call(
+            &mut ordinary,
+            "POST",
+            "managed/enroll",
+            super::enrollment::URL.as_bytes(),
+            ADMIN,
+            false,
+        );
+        super::enrollment::enroll(&mut ordinary);
+        ordinary.remotes_session(true);
+        assert!(ordinary.remotes_due(100).is_none());
     }
 }

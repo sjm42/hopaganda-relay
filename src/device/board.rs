@@ -180,7 +180,7 @@ impl Board {
                 now % 800 < 400
             } else if s.recovery.load(Relaxed) {
                 matches!(now%2000,0..200|400..600)
-            } else if !s.connected.load(Relaxed) {
+            } else if !s.connected.load(Relaxed) && !s.bridge_heard.load(Relaxed) {
                 now % 2000 < 800
             } else {
                 screen.blink_until > now
@@ -284,7 +284,8 @@ impl Screen {
         let suffix = &d.id[6..];
         // An enrollment wakes the screen: its code is for whoever stands at the relay.
         let (enrollment, enrolling) = d.with(|r| (r.enrollment_screen(suffix, seconds()), r.enrolling(seconds())));
-        if enrollment.is_some() || enrolling.is_some() {
+        let visit = d.visit_screen();
+        if enrollment.is_some() || enrolling.is_some() || visit.is_some() {
             self.awake = now;
         }
         let sleep = timeout > 0
@@ -318,25 +319,41 @@ impl Screen {
             }
         } else if let Some(screen) = enrollment {
             screen
+        } else if let Some(screen) = visit {
+            screen
         } else if let Some(code) = enrolling {
             format!("Enroll a display\nCode {code:06}\n\nPress green on\nthe display\n\nHopaganda-{suffix}")
         } else if self.identify > now {
             format!("Identify\nHopaganda-{suffix}\n{}", d.ip())
         } else {
-            let (count, mode) = d.with(|r| (r.display_count(), r.mode()));
+            let (count, mode, bridge, waits) = d.with(|r| {
+                let bridge = r.via_bridge().then(|| r.radio_bridge()).flatten();
+                (r.display_count(), r.mode(), bridge, r.service_wifi())
+            });
             let mode = match mode {
                 Mode::Managed => "\n\n* MANAGED *",
                 Mode::Revoked => "\n\n* REVOKED *",
                 _ => "",
             };
-            format!(
-                "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{}{}{mode}",
-                d.ip(),
-                s.rssi.load(Relaxed),
-                if s.online.load(Relaxed) { "online" } else { "offline" },
-                if count == 1 { "" } else { "s" },
-                if s.ble.load(Relaxed) { "" } else { ", no BLE" }
-            )
+            let plural = if count == 1 { "" } else { "s" };
+            let ble = if s.ble.load(Relaxed) { "" } else { ", no BLE" };
+            if let Some(bridge) = bridge {
+                let link = if s.bridge_heard.load(Relaxed) {
+                    "LoRa to"
+                } else {
+                    "Looking for"
+                };
+                let bridge = bridge.peer.get(6..).unwrap_or_default().to_owned();
+                let waits = waits.map_or(mode.into(), |wifi| format!("\n\nFirmware waits for\n{}", wifi.ssid));
+                format!("Hopaganda {VERSION}\n{suffix}\n{link} {bridge}\n{count} display{plural}{ble}{waits}")
+            } else {
+                format!(
+                    "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{plural}{ble}{mode}",
+                    d.ip(),
+                    s.rssi.load(Relaxed),
+                    if s.online.load(Relaxed) { "online" } else { "offline" },
+                )
+            }
         };
         let pattern = self.check > now;
         if self.previous != status || self.pattern != pattern {
@@ -345,6 +362,44 @@ impl Screen {
             self.pattern = pattern;
         }
         Ok(())
+    }
+}
+
+impl Device {
+    /// What a remote relay shows whoever came with the Service Wi-Fi.
+    fn visit_screen(&self) -> Option<String> {
+        /// How long "done" stays.
+        const DONE_S: u64 = 900;
+        let s = &self.status;
+        let (remote, restarting) = self.with(|r| (r.via_bridge(), r.relay_image_restarting()));
+        if !remote {
+            return None;
+        }
+        let done_at = u64::from(s.visit_done_at.load(Relaxed));
+        if s.pending.load(Relaxed) {
+            return Some(format!("NEW FIRMWARE\n{VERSION}\n\nChecking it.\nPlease wait"));
+        }
+        if s.visiting.load(Relaxed) {
+            let progress = s.progress.load(Relaxed);
+            let (what, percent) = (progress / 1000 * 1000, progress % 1000);
+            if restarting {
+                return Some("SERVICE WI-FI\n\nRestarting into the\nnew firmware.\nPlease wait".into());
+            }
+            if what > 0 {
+                let what = if what == RELAY_FIRMWARE { "Relay" } else { "Display" };
+                return Some(format!("SERVICE WI-FI\n\n{what} firmware\n{percent} %\n\nPlease wait"));
+            }
+            if done_at == 0 && s.download_failed.load(Relaxed) {
+                return Some(
+                    "SERVICE WI-FI\nconnected, but\n\nPolitburo does not\nanswer over it.\nTrying again".into(),
+                );
+            }
+            if done_at == 0 {
+                return Some("SERVICE WI-FI\nconnected\n\nAsking Politburo\nfor the firmware.\nPlease wait".into());
+            }
+        }
+        (done_at > 0 && seconds() < done_at + DONE_S)
+            .then(|| format!("DONE\n\nYou can leave.\n\nHopaganda {VERSION}\n{}", &self.id[6..]))
     }
 }
 

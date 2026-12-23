@@ -4,6 +4,7 @@ use esp_idf_svc::{
     handle::RawHandle,
     nvs::{EspCustomNvs, EspCustomNvsPartition, EspDefaultNvs, EspDefaultNvsPartition},
 };
+use hopaganda_proto::managed::PairingMark;
 use sha2::{Digest, Sha256};
 
 pub(super) struct Nvs(Option<EspCustomNvs>);
@@ -248,6 +249,19 @@ pub(super) fn identity(maintenance: &EspDefaultNvs) -> Option<DeviceId> {
 
 fn check(code: i32) -> Result<()> {
     (code == sys::ESP_OK).then_some(()).ok_or(Error::Storage)
+}
+
+/// In the maintenance storage: the mark of the pairing whose bridge this remote relay has reached.
+const REACHED: &str = "bridge";
+
+pub(super) fn reached_bridge(maintenance: &EspDefaultNvs) -> Option<PairingMark> {
+    let mut buffer = [0; 8];
+    let mark = maintenance.get_blob(REACHED, &mut buffer).ok()??;
+    mark.try_into().ok().map(PairingMark)
+}
+
+pub(super) fn set_reached_bridge(maintenance: &mut EspDefaultNvs, mark: PairingMark) -> Result<()> {
+    maintenance.set_blob(REACHED, &mark.0).map_err(|_| Error::Storage)
 }
 
 pub(super) fn maintenance() -> Result<EspDefaultNvs> {

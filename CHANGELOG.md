@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.0.0 (2026-12-23)
+
+Relays on Wi-Fi and their displays go on working with earlier versions of each other and of Politburo. LoRa is still
+experimental and off by default.
+
+- **New flash layout, once over USB.** `./flash` moves settings, content, displays and LoRa pairings to it by itself. A
+  relay updated over the network keeps the old layout and works as before, except that it cannot hold display firmware
+  until it is flashed over USB. See [bring-up](docs/bring-up.md#operator-procedure).
+- Display firmware is kept in flash instead of memory. After a restart displays can get it at once, without the
+  network, and more than 1 MB of memory is free.
+- **Both ends of a LoRa pairing must be updated**: the packets have changed, and a relay with 1.8.0 no longer answers.
+  Pairings stay as they are. From now on, update the bridge first: a bridge works with remote relays of this and every
+  later version up to its own.
+- A remote relay calls its bridge as soon as it starts, instead of waiting for its next check. A new firmware image that
+  cannot reach the bridge the previous one reached is taken back after 30 minutes.
+- **Firmware for remote relays over a Service Wi-Fi.** While Politburo has firmware for it, a remote relay without
+  Wi-Fi looks for the network set there, such as your phone's hotspot on 2.4 GHz, and fetches the firmware over it. The
+  screen shows the progress and says `DONE` when you can leave. Displays learn that network too.
+- A remote relay's backups go to Politburo over LoRa, 15 minutes after the last change.
+- A remote relay that has reached its bridge no longer opens its setup network for lack of Wi-Fi. Hold USER for 3 s to
+  open it.
+- A relay paired over LoRa with one that Politburo manages is enrolled by itself and gets its own content, settings,
+  display approvals and pairing windows through it. The other relay, its bridge, publishes its status, its displays'
+  status and what it accepted. It keeps its own Wi-Fi and can still be reached over it, if it has any.
+  See [REST](docs/api.md) and [measurements](notes/hardware.md#remote-relays-over-lora). This takes a Politburo that
+  knows remote relays; with an older one, or without, the bridge's own content is copied as before.
+- `GET /api/v1/radio-links` says how each remote relay stands with Politburo, and `GET /api/v1/managed` names the
+  bridge.
+- Content is rendered for each kind of panel among the displays, by the size and pixel format they announce, and a
+  display package for the E1002 is offered to an E1001 too. Displays for the E1001 follow later.
+- The radio gets Semtech's firmware patch 03.16 at every start. It replaces the regulator setting the relay made itself.
+  `GET /api/v1/status` shows it as `radio.firmware`, `1.24 patch 03.16`. The patch is under the Clear BSD licence, which
+  is in `src/device/radio_patch.rs`.
+- Fixed: starting an enrollment again while Politburo was answering the previous attempt could end the new one as
+  expired.
+
 ## 1.8.0 (2026-12-23)
 
 - The LR2021 LoRa radio can be used. It is off by default and held in reset: turn it on under Settings or with
@@ -9,7 +45,7 @@
 - Experiment: `PUT /api/v1/radio-links/<device ID>` pairs two relays, and the bridge's default content then reaches the
   remote relay over LoRa, encrypted, acknowledged and compressed. A bridge has up to 8 remote relays, and sends
   them its clock, so that a remote relay without Wi-Fi knows the time. See [REST](docs/api.md) and
-  [measurements](notes/hardware.md#content-between-two-relays).
+  [measurements](notes/hardware.md#remote-relays-over-lora).
 - The web page shows the relay's hostname on every tab, in the Overview heading and in the browser's tab, and
   `GET /api/v1/status` has it as `hostname`, empty if none is set.
 - Fixed the time zone field in Firefox: typing a city such as `Helsinki` now suggests its zone.

@@ -485,10 +485,13 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
                 wait(1000);
                 let now = seconds();
                 // Render changed content without holding the relay lock. A failed rendering waits for new content.
-                let wanted = device.with(|r| r.needs_rendering().then(|| r.render_input()));
+                let wanted = device.with(|r| {
+                    let (input, revision) = r.render_input();
+                    r.rendering_due().map(|panel| (input, revision, panel))
+                });
                 if let Some(wanted) = wanted.filter(|w| attempted.as_ref() != Some(w)) {
                     let began = millis();
-                    let rendering = render_in_psram(wanted.0.clone(), wanted.1, "BLE");
+                    let rendering = render_in_psram(wanted.0.clone(), wanted.1, wanted.2, "BLE");
                     match &rendering {
                         Ok(r) => println!(
                             "BLE: rendered revision {} in {} ms, {} bytes",

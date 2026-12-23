@@ -2,8 +2,8 @@
 //! The relay image Politburo assigns: fetched by digest over the device listener into the inactive OTA slot, restarted
 //! into at a quiet moment, and followed through the bootloader's trial. The device does the download and the restart;
 //! this decides when, and remembers the outcome per digest so a refused or rolled-back image is not tried again.
-use crate::{Relay, Result, Store, managed::Mode, upload::Listener};
-use hopaganda_proto::managed::{Fingerprint, PackageState, PackageStatus};
+use crate::{Relay, Result, Store, managed::Mode, settings::Profile, upload::Listener};
+use hopaganda_proto::managed::{Fingerprint, FirmwarePackage, PackageState, PackageStatus};
 use serde::{Deserialize, Serialize};
 
 /// The image last installed from Politburo and what became of it, in the relay record.
@@ -38,18 +38,40 @@ impl<S: Store> Relay<S> {
     /// The image to fetch now: Politburo names one this relay has not installed, refused or seen roll back, and no
     /// backoff is running.
     pub fn relay_image_due(&self, uptime: u64) -> Option<ImageFetch> {
-        if self.mode() != Mode::Managed || uptime < self.images.retry_at || self.images.restart {
+        let package = self.wanted_image().filter(|_| uptime >= self.images.retry_at)?;
+        Some(ImageFetch {
+            to: self.download_listener()?,
+            sha256: package.sha256.0,
+            bytes: package.bytes,
+        })
+    }
+
+    fn wanted_image(&self) -> Option<FirmwarePackage> {
+        if self.mode() != Mode::Managed || self.images.restart {
             return None;
         }
         let m = self.state.managed.as_ref()?;
         let package = m.relay_firmware?;
-        if m.relay_image.as_ref().is_some_and(|i| i.sha256 == package.sha256) {
+        let known = m.relay_image.as_ref().is_some_and(|i| i.sha256 == package.sha256);
+        (!known).then_some(package)
+    }
+
+    /// An image was written, and the relay is about to restart into it or tries it out.
+    pub fn relay_image_restarting(&self) -> bool {
+        self.images.restart || self.pending_image().is_some()
+    }
+
+    /// The Service Wi-Fi to look for now: a remote relay has firmware to fetch, which LoRa is too slow for.
+    pub fn service_wifi(&self) -> Option<Profile> {
+        self.download_listener().filter(|_| self.via_bridge())?;
+        if self.wanted_image().is_none() && self.display_firmware_wanted().is_none() {
             return None;
         }
-        Some(ImageFetch {
-            to: self.listener()?,
-            sha256: package.sha256.0,
-            bytes: package.bytes,
+        let wifi = self.state.managed.as_ref()?.downloads.as_ref()?.wifi.as_ref()?;
+        Some(Profile {
+            ssid: wifi.ssid.clone(),
+            password: wifi.password.clone(),
+            ..Profile::default()
         })
     }
 
@@ -93,6 +115,11 @@ impl<S: Store> Relay<S> {
         wait
     }
 
+    /// Somebody came with the Service Wi-Fi: earlier failures do not make them wait.
+    pub fn visit_started(&mut self) {
+        (self.images.failures, self.images.retry_at) = (0, 0);
+    }
+
     /// Whether to restart into a written image now: once, when no display holds a BLE link or a firmware transfer.
     pub fn take_relay_image_restart(&mut self, ble_links: u32, uptime: u64) -> bool {
         if !self.images.restart || ble_links > 0 || self.firmware_transfer_active(uptime) {
@@ -120,12 +147,14 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    /// The image running from `slot` confirmed itself.
-    pub fn relay_image_confirmed(&mut self, slot: &str, uptime: u64) {
-        if let Some(installed) = self.pending_image().filter(|i| i.slot == slot) {
-            let state = PackageState::Running;
-            let _ = self.record_image(Installed { state, ..installed }, uptime, "Relay image running");
-        }
+    /// The image running from `slot` confirmed itself. Returns whether it is the one from Politburo.
+    pub fn relay_image_confirmed(&mut self, slot: &str, uptime: u64) -> bool {
+        let Some(installed) = self.pending_image().filter(|i| i.slot == slot) else {
+            return false;
+        };
+        let state = PackageState::Running;
+        let _ = self.record_image(Installed { state, ..installed }, uptime, "Relay image running");
+        true
     }
 
     fn pending_image(&self) -> Option<Installed> {

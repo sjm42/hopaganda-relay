@@ -1,8 +1,10 @@
 # Name, Type, SubType, Offset, Size
-# nvs holds the BLE bonds of up to 64 displays. The application slots and relay settings keep their offsets.
+# nvs holds the BLE bonds of up to 64 displays; relay the settings, content and display list, at most about 420K.
+# package holds one display firmware package. ./flash moves the storage of a relay with the layout from before 2.0.0.
 nvs,data,nvs,0x9000,0x20000
 otadata,data,ota,0x29000,0x2000
 phy_init,data,phy,0x2b000,0x1000
-ota_0,app,ota_0,0x40000,6M
-ota_1,app,ota_1,,6M
-relay,data,nvs,,1536K
+relay,data,nvs,0x2c000,848K
+ota_0,app,ota_0,0x100000,5M
+ota_1,app,ota_1,0x600000,5M
+package,data,undefined,0xb00000,5M

@@ -86,6 +86,7 @@ pub(super) fn start(d: Arc<Device>) -> std::io::Result<thread::JoinHandle<()>> {
                 waiting_for_time = false;
                 let outcome = session(&d, &broker, &mut backoff);
                 let was_online = d.status.online.swap(false, Relaxed);
+                d.with(|r| r.remotes_session(false));
                 let delay = backoff * 750 + unsafe { sys::esp_random() } % (backoff * 250 + 1);
                 let reason = outcome.unwrap_or_else(|e| format!("{e:#}"));
                 let what = if was_online { "disconnected" } else { "not connected" };
@@ -115,10 +116,10 @@ struct Connection {
     /// The broker answered CONNACK with a refusal: bad credentials, or (Politburo down) every login refused.
     refused: AtomicBool,
     subscriptions: AtomicU32,
-    /// The optional subscription awaits its SUBACK. It is sent after every required one is acknowledged, so the next
+    /// An optional subscription awaits its SUBACK. Each is sent after every one before is acknowledged, so the next
     /// SUBACK is its own, and a refusal does not end the session.
     optional: AtomicBool,
-    /// The broker refused the optional subscription.
+    /// The broker refused the latest optional subscription.
     optional_refused: AtomicBool,
 }
 
@@ -130,7 +131,8 @@ struct Inbound {
 }
 
 /// Publications waiting for the broker thread. A full queue drops the newest; retained state returns on reconnect.
-const INBOUND: usize = 16;
+/// A bridge also receives the records of its remote relays.
+const INBOUND: usize = 32;
 
 struct Receiver {
     device: Arc<Device>,
@@ -376,6 +378,7 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                     d.with(|r| {
                         r.wifi_works(seconds());
                         r.resubmit_pairings();
+                        r.remotes_session(true);
                     });
                 }
             }
@@ -415,6 +418,21 @@ fn session(d: &Arc<Device>, b: &Plan, backoff: &mut u32) -> anyhow::Result<Strin
                 // Pairing progress for Politburo: live, never retained.
                 for report in d.with(|r| r.take_command_reports(utc_ms())) {
                     client.enqueue(&format!("{prefix}/command/reported"), QoS::AtLeastOnce, false, &report)?;
+                }
+                // Topics of remote relays, one at a time: the broker may refuse one that Politburo has just removed.
+                if !state.optional.load(Acquire)
+                    && let Some(topic) = d.with(|r| r.remote_subscription())
+                {
+                    state.optional.store(true, Release);
+                    client.subscribe(&format!("{}/{topic}", b.root), QoS::AtLeastOnce)?;
+                }
+                for p in d.with(|r| r.remote_publications(now)) {
+                    client.enqueue(
+                        &format!("{}/{}", b.root, p.topic),
+                        QoS::AtLeastOnce,
+                        p.retain,
+                        &p.payload,
+                    )?;
                 }
                 force = false;
                 if restarting {

@@ -45,6 +45,10 @@ impl<S: Store> Relay<S> {
         if !self.managed() {
             return Err(Error::Target);
         }
+        let below = topic.strip_prefix(root).and_then(|t| t.strip_prefix('/'));
+        if below.is_some_and(|topic| self.remote_input(topic, payload, uptime, utc)) {
+            return Ok(());
+        }
         let prefix = format!("{root}/relay/{}/", self.id);
         let suffix = topic.strip_prefix(&prefix).ok_or(Error::Target)?;
         if !["set", "config", "displays", "command"].contains(&suffix) {
@@ -72,12 +76,12 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    fn intake_changed(&mut self, utc: Option<u64>) {
+    pub(crate) fn intake_changed(&mut self, utc: Option<u64>) {
         self.intake.changed_ms = utc.map(|s| s * 1000);
         self.intake.report_pending = true;
     }
 
-    fn central_content(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
+    pub(crate) fn central_content(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
         let incoming = match wire::decode_content(payload, Target::Relay(self.id)) {
             Ok(content) => content,
             Err(e) => {
@@ -137,7 +141,7 @@ impl<S: Store> Relay<S> {
         Some(Refused { revision, reason })
     }
 
-    fn central_displays(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
+    pub(crate) fn central_displays(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
         let record = match guard_json(payload, true).and_then(|_| Ok(managed::decode::<RelayDisplays>(payload)?)) {
             Ok(record) if record.relay == self.id => record,
             Ok(record) => {
@@ -200,8 +204,8 @@ impl<S: Store> Relay<S> {
         self.event(uptime, event);
     }
 
-    fn central_config(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
-        let record = match guard_json(payload, true).and_then(|_| Ok(managed::decode::<RelayConfig>(payload)?)) {
+    pub(crate) fn central_config(&mut self, payload: &[u8], uptime: u64) -> Result<()> {
+        let mut record = match guard_json(payload, true).and_then(|_| Ok(managed::decode::<RelayConfig>(payload)?)) {
             Ok(record) if record.relay == self.id => record,
             Ok(record) => {
                 let event = "Central settings refused: another relay";
@@ -228,6 +232,10 @@ impl<S: Store> Relay<S> {
                 self.refuse_settings(record.revision, Refusal::RevisionConflict, uptime, event);
                 return Err(e.into());
             }
+        }
+        if record.relay_settings.wifi_local {
+            // A remote relay keeps its own profiles, and its displays get them.
+            record.relay_settings.wifi = self.state.settings.profiles.iter().map(Profile::managed).collect();
         }
         let central = &record.relay_settings;
         let mut next = self.state.clone();
@@ -273,6 +281,7 @@ impl<S: Store> Relay<S> {
             m.telemetry_s = Some(central.telemetry_s);
             m.display_firmware = central.display_firmware;
             m.relay_firmware = central.relay_firmware;
+            m.downloads = central.downloads.clone();
             // The despot adopted or replaced a local repair. A new set goes on trial against the last working one,
             // kept from before any trial still running.
             m.wifi = WifiSource::Central;
@@ -293,7 +302,7 @@ impl<S: Store> Relay<S> {
         if package_url {
             self.display_firmware_url_changed();
         }
-        // A new central package replaces the held one: fetched at once, never two in PSRAM.
+        // A new central package replaces the held one: fetched at once.
         if package_changed {
             self.drop_display_firmware();
         }

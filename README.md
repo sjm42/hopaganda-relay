@@ -20,6 +20,7 @@ Use a trusted development network. Administration and development OTA use HTTP.
 | 1.5.0 | Display pairing from Politburo: the despot types the display's code there and the paired display is approved at once |
 | 1.7.0 checkout | Time zones by name: every tz database zone in the time zone field, saved as its POSIX rule |
 | 1.8.0 | Experimental, off by default: content over a private LoRa link to remote relays |
+| 2.0.0 | New flash layout, once over USB; display firmware kept in flash. Remote relays over LoRa are enrolled through their bridge, send backups over it and fetch firmware over a Service Wi-Fi |
 
 ## First demonstration
 
@@ -32,5 +33,10 @@ Provision over the recovery AP, enter a welcome message and submit text through 
 3. [Local API and web interface](docs/api.md)
 4. [Bring-up and acceptance plan](notes/development-roadmap.md)
 5. [Shared architecture](https://github.com/sjm42/hopaganda-proto/blob/master/docs/architecture.md) · [Wire format](https://github.com/sjm42/hopaganda-proto/blob/master/docs/protocol.md) · [MQTT](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md)
+
+## Licences
+
+MIT, except [Semtech's patch for the LR2021 radio](src/device/radio_patch.rs): Copyright Semtech Corporation 2022, The
+Clear BSD License. Its text in that file must accompany the firmware wherever it is passed on.
 
 [Contributor instructions](AGENTS.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

@@ -46,19 +46,33 @@ credentials on an untrusted network.
   authenticated and carry no content. Status shows the radio, the noise level, the time on air since the start, the
   radio's supply voltage before and after sending, and the latest results under `radio`.
 - `PUT /radio-links/<device ID>` pairs this relay with that one over LoRa, or changes their pairing, an experiment that
-  requires the admin token: `{"role":"bridge","key":"<64 hex digits>"}` on the relay whose content is to be copied, and
+  requires the admin token: `{"role":"bridge","key":"<64 hex digits>"}` on the relay that has the network, and
   `"role":"remote"` with the same key and the bridge's device ID on the other. **A bridge has up to 8 remote relays, a
   remote relay one bridge**; anything else answers 409. Use a different key for each remote relay, so that a stolen one
   gives away its own only. Optional: `power_dbm` (−10 to 22, default 22), `interval_s` (10 to 86400, default 300), how
-  often the bridge checks the remote relay's content, `piece` (16 to 238, default 238), the most content bytes in a
-  packet, and `drop_percent` (0 to 90), which ignores packets to test repeats. `GET /radio-links` lists the pairings
-  without their keys and `DELETE /radio-links/<device ID>` ends one. Pairings survive a restart. They are not part of
-  the settings or of a backup, and a factory reset erases them. The key crosses the local network in plain HTTP.
-  The bridge sends its own default content whenever that changes, to one remote relay after the other, and serves its
-  own displays as usual. Each check also carries the bridge's time and UTC offset: a remote relay goes by that time
-  unless an NTP server answered it in the last three hours, and by that offset if it has no time zone of its own.
-  A remote relay stores the content as its default, over anything set there locally, unless Politburo manages it: then
-  it refuses, and it cannot be paired as a remote relay either. Status shows each link under `radio.links`.
+  often the bridge asks the remote relay, `piece` (16 to 238, default 238), the most bytes of a record in a packet,
+  and `drop_percent` (0 to 90), which ignores packets to test repeats. `GET /radio-links` lists the pairings without
+  their keys and `DELETE /radio-links/<device ID>` ends one. Pairings survive a restart. They are not part of the
+  settings or of a backup, and a factory reset erases them. The key crosses the local network in plain HTTP. The
+  bridge serves its remote relays one after the other as soon as there is something new, and its own displays as
+  usual. While it is standalone it sends its own default content. Each check also carries the bridge's time and UTC
+  offset: a remote relay goes by that time unless an NTP server answered it in the last three hours, and by that
+  offset if it has no time zone of its own. A remote relay stores that content as its default, over anything set there
+  locally. Status shows each link under `radio.links`. A relay that Politburo manages can be a bridge, but not a
+  remote relay.
+- **Once Politburo manages the bridge, it manages its remote relays too**, each with its own content and settings
+  ([how](https://github.com/sjm42/hopaganda-proto/blob/master/docs/enrollment.md#remote-relays-over-lora)). They are
+  enrolled without further approval, now or whenever they are paired. `GET /radio-links` on the bridge has each one's
+  `standing`. `GET /managed` on the remote relay has the `bridge`, and the usual local controls are locked, except its own
+  Wi-Fi profiles, which its displays also get. `POST /managed/decommission` or `DELETE /radio-links/…` there ends both
+  the pairing and the management. A relay removed in Politburo stays `revoked` until it is paired with a new key.
+- **A remote relay needs no Wi-Fi.** Once it has reached its bridge it opens no setup network for lack of a profile;
+  hold USER for 3 s for one. While Politburo has firmware for it, it looks for the
+  [Service Wi-Fi](https://github.com/sjm42/hopaganda-proto/blob/master/docs/mqtt.md#remote-relays) about every 20 s,
+  or after its own networks fail. It fetches the files with the address and certificate pin from its bridge and a token
+  for downloads only, and leaves that network a minute after the last one. Meanwhile its web page can be reached there.
+  The OLED stays on and shows the network it waits for, the download in percent, the restart, and `DONE` when the
+  visitor can leave.
 - Backup and restore require the configured admin token on station Wi-Fi or the setup or recovery AP.
   A backup is everything a relay needs to carry on: the settings record (network and MQTT secrets in plain text,
   token hashes, display defaults with their Wi-Fi passwords, private key material, content and input digests),
@@ -254,6 +268,10 @@ a restart: the acknowledged digest is kept in flash apart from the record. Failu
 jitter, longer when Politburo sends `Retry-After`. An archive Politburo refuses as invalid, too large or not this
 relay's is not sent again until it changes. The console logs each result, never the archive or the token.
 
+A remote relay's backup goes over LoRa instead, in parts of 4,000 bytes at the bridge's regular checks, once it has
+stayed unchanged for 15 minutes. The bridge checks and uploads it, and the remote relay stores the outcome, so an archive
+that Politburo has is never sent again.
+
 **Revision check.** Once per run while managed, so after enrollment and after a restore, which restarts the relay,
 the relay sends the central revisions it has accepted to `POST /device/v1/revisions` before any other request.
 Politburo answers `current`, or `fenced` when the relay holds revisions it never issued: the relay then keeps
@@ -341,11 +359,11 @@ It advertises continuously as `hg-relay-` plus the last six ID digits and accept
   serves it in chunks. A content change while a display fetches makes its next `Fetch` stale. The display reports what it
   stored. The relay learns the sign's last confirmed `applied` state from a later BLE greeting.
 - **Firmware.** `display_firmware_url` names an `HGFW` package from `./make_ota_image` in the display repository
-  (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it into PSRAM once its network is up, again
-  after each start, when the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten
-  minutes. It checks the header and project before keeping it. A URL change or a refetch drops the held package
-  first, so only one is ever in memory: transfers in progress are cut at their next chunk, and nothing is offered
-  until the new package is held. The relay does not poll the URL. With `display_firmware_offer` true it offers the
+  (empty, or `http://`/`https://`, at most 255 bytes). The relay downloads it once its network is up, again when
+  the URL changes and on `POST /displays/firmware/fetch`, retrying a failed fetch every ten minutes. It checks the
+  header and project, then keeps the package in flash, also over a restart. A URL change or a refetch drops the held
+  package first: transfers in progress are cut at their next chunk, and nothing is offered until the new package is
+  held. `firmware.room` is false on a relay that was never flashed over USB with 2.0.0 or later: it cannot hold one. The relay does not poll the URL. With `display_firmware_offer` true it offers the
   package to displays of the package's model that run an older version; the display checks the same. With
   `display_firmware_force` also true (development, stored only while true) it offers the package to every display of
   the model that reports another build, whatever the versions. A build is the image's ELF SHA-256: the relay reads the

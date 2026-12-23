@@ -3,7 +3,7 @@
 //! (`POST /device/v1/displays/pending`) and the full backup (`PUT /device/v1/backup`). The device runs one request
 //! at a time off the relay lock and hands the answer back.
 use crate::{
-    Relay, Store,
+    Relay, Result, Store,
     managed::{self, Mode, Outcome},
 };
 use hopaganda_proto::managed::{
@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 
 /// How long the archive must stay unchanged before it is sent, so a burst of edits makes one upload.
 pub const SETTLE_S: u64 = 60;
+/// The same over LoRa, where a backup takes half a minute of airtime.
+pub const RADIO_SETTLE_S: u64 = 900;
+/// Archive bytes in one report to the bridge. Even incompressible ones fit a LoRa transfer.
+const RADIO_PART: usize = 4000;
 
 /// The upload state. In RAM, except the acknowledged digest, which the store keeps apart from the record it
 /// describes: kept in the record, every acknowledgement would change the archive.
@@ -74,8 +78,12 @@ pub struct Upload {
 impl Upload {
     /// The `Content-Digest` header value (RFC 9530).
     pub fn content_digest(&self) -> String {
-        format!("sha-256=:{}:", base64(&self.digest))
+        content_digest(&self.digest)
     }
+}
+
+pub(crate) fn content_digest(digest: &[u8; 32]) -> String {
+    format!("sha-256=:{}:", base64(digest))
 }
 
 impl<S: Store> Relay<S> {
@@ -86,21 +94,69 @@ impl<S: Store> Relay<S> {
             return None;
         }
         let to = self.listener()?;
+        let (bytes, digest) = self.settled_backup(uptime, SETTLE_S)?;
+        Some(Upload { to, bytes, digest })
+    }
+
+    /// The archive and its digest if Politburo has yet to get it and it has not changed for `settle_s`.
+    fn settled_backup(&mut self, uptime: u64, settle_s: u64) -> Option<(Vec<u8>, [u8; 32])> {
         let bytes = self.backup().ok()?;
         let digest = self.store.digest(&bytes).ok()?;
-        let acked = *self.uploads.acked.get_or_insert_with(|| self.store.uploaded_backup());
         let settled = match self.uploads.seen {
-            Some((seen, since)) if seen == digest => uptime >= since + SETTLE_S,
+            Some((seen, since)) if seen == digest => uptime >= since + settle_s,
             _ => {
                 self.uploads.seen = Some((digest, uptime));
                 false
             }
         };
-        (settled && acked != Some(digest) && self.uploads.refused != Some(digest)).then_some(Upload {
-            to,
-            bytes,
-            digest,
-        })
+        self.uploads.acked.get_or_insert_with(|| self.store.uploaded_backup());
+        (settled && !self.backup_settled(&digest)).then_some((bytes, digest))
+    }
+
+    /// Whether Politburo has stored or refused the archive with this digest.
+    pub(crate) fn backup_settled(&self, digest: &[u8; 32]) -> bool {
+        let acked = self.uploads.acked.unwrap_or_else(|| self.store.uploaded_backup());
+        acked.as_ref() == Some(digest) || self.uploads.refused.as_ref() == Some(digest)
+    }
+
+    /// Whether `record` is the digest of the outcome this relay was told last: 1 or 0, then the archive's digest.
+    pub(crate) fn backup_outcome_held(&self, record: &crate::lora::Digest) -> bool {
+        let acked = self.uploads.acked.unwrap_or_else(|| self.store.uploaded_backup());
+        let told = [(1, acked), (0, self.uploads.refused)];
+        told.into_iter()
+            .filter_map(|(stored, archive)| Some([&[stored][..], &archive?].concat()))
+            .any(|told| crate::lora::digest(&told) == *record)
+    }
+
+    /// Remote relay: what became of the archive with this digest, from the bridge.
+    pub(crate) fn backup_told(&mut self, stored: bool, digest: [u8; 32], uptime: u64) -> Result<()> {
+        let text = if stored {
+            self.store.set_uploaded_backup(digest)?;
+            self.uploads.acked = Some(Some(digest));
+            self.event(uptime, "Backup sent to Politburo");
+            "Politburo has the backup"
+        } else {
+            self.uploads.refused = Some(digest);
+            "Politburo refused the backup; it is sent again after the next change"
+        };
+        self.uploads.last = Some((uptime, text.into()));
+        Ok(())
+    }
+
+    /// Remote relay: the parts of a backup that is due, for the bridge to put together: the archive's digest, how many
+    /// parts it has, and the bytes. None while Politburo has the current one.
+    pub(crate) fn backup_parts(&mut self, uptime: u64) -> Vec<Vec<u8>> {
+        if !self.via_bridge() || self.mode() != Mode::Managed {
+            return Vec::new();
+        }
+        let Some((bytes, digest)) = self.settled_backup(uptime, RADIO_SETTLE_S) else {
+            return Vec::new();
+        };
+        let parts = bytes.chunks(RADIO_PART);
+        let Ok(count) = u8::try_from(parts.len()) else {
+            return Vec::new();
+        };
+        parts.map(|part| [&digest[..], &[count], part].concat()).collect()
     }
 
     /// A managed relay's device listener and token.
@@ -115,6 +171,21 @@ impl<S: Store> Relay<S> {
             port,
             pin: m.pin?.0,
             token: m.credentials.as_ref()?.device_token.as_str().to_owned(),
+        })
+    }
+
+    /// Where and as whom to fetch firmware: a remote relay has a token for that alone.
+    pub(crate) fn download_listener(&self) -> Option<Listener> {
+        if !self.via_bridge() {
+            return self.listener();
+        }
+        let m = self.state.managed.as_ref().filter(|_| self.mode() == Mode::Managed)?;
+        let (host, port) = managed::device_url(&m.url).ok()?;
+        Some(Listener {
+            host,
+            port,
+            pin: m.pin?.0,
+            token: m.downloads.as_ref()?.token.as_str().to_owned(),
         })
     }
 
@@ -333,7 +404,7 @@ impl<S: Store> Relay<S> {
     }
 }
 
-fn code_name(code: ErrorCode) -> String {
+pub(crate) fn code_name(code: ErrorCode) -> String {
     serde_json::to_value(code)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))

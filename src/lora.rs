@@ -1,23 +1,39 @@
 // SPDX-License-Identifier: MIT
-//! Content over LoRa from a bridge relay to its remote ones, an experiment. Everything here is portable and does no
+//! The LoRa link between a bridge relay and its remote ones, an experiment. Everything here is portable and does no
 //! input or output of its own: the radio task sends and receives for it.
 //!
-//! The bridge shares a 256-bit key with each remote relay and has a session of its own with each. The bridge starts a session with an authenticated handshake in which both
-//! contribute a random nonce, so the session keys are new each time and nothing recorded earlier is accepted. Nothing
-//! needs to be stored: a relay that restarted no longer answers, and the bridge starts a new session.
+//! The bridge shares a 256-bit key with each remote relay and has a session of its own with each. It starts a session
+//! with an authenticated handshake in which both contribute a random nonce, so the session keys are new each time and
+//! nothing recorded earlier is accepted. Nothing needs to be stored: a relay that restarted no longer answers, and the
+//! bridge starts a new session.
 //!
-//! In a session the bridge first asks whether the remote relay holds the same content, by digest. If not, it sends the
-//! content record, compressed, in up to 32 pieces, and the remote relay answers the last one with the pieces it has.
+//! In a session the bridge asks the questions. A check names the records the remote relay should hold, by digest.
+//! Those it lacks follow, each compressed and in up to 32 pieces, and the remote relay answers the last one with the
+//! pieces it has. Then the bridge fetches what the remote relay has to report, in the same way. A remote relay with
+//! urgent news may say so at any time, which makes the bridge check at once. One that just started has no session to
+//! say anything in. It knocks, so that the bridge starts one without waiting for its next check.
+//!
+//! A bridge is always updated before its remote relays, so a bridge has to understand every version of the link since
+//! [`VERSION`] 2, and a remote relay only its own. The hello therefore keeps its form for good, and the welcome says
+//! which version the remote relay speaks.
 //!
 //! ```text
-//! hello    a1 bridge(6) remote(6) nonce(8) tag(8)
-//! welcome  a2 bridge(6) remote(6) nonce(8) tag(8)
+//! hello    a1 bridge(6) remote(6) nonce(8) version tag(8)
+//! welcome  a2 bridge(6) remote(6) nonce(8) version tag(8)
 //! data     a3 session(2) counter(2) encrypted tag(8)
+//! knock    a4 bridge(6) remote(6) nonce(8) version tag(8)
+//!
+//! check    01 exchange taken clock(8) (stream digest(8))*
+//! status   81 exchange held news vitals(10) signal(3)
+//! piece    02 transfer index count bytes
+//! ack      82 transfer have(4) result news signal(3)
+//! pull     03 transfer have(4)
+//! report   83 transfer index count bytes
+//! news     84
 //! ```
 use crate::{
-    Content, Error, Message, Relay, Result, Store, Target,
+    Error, Relay, Result, Store,
     radio::{MAX_PACKET, POWER_DBM, Signal, airtime_us},
-    wire,
 };
 use aes::Aes128;
 use ccm::{
@@ -26,7 +42,10 @@ use ccm::{
     consts::{U8, U13},
 };
 use hmac::{Hmac, Mac};
-use hopaganda_proto::DeviceId;
+use hopaganda_proto::{
+    DeviceId,
+    managed::{MAX_BODY_BYTES, PairingMark},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fmt;
@@ -38,12 +57,13 @@ pub type Digest = [u8; 8];
 const HELLO: u8 = 0xa1;
 const WELCOME: u8 = 0xa2;
 const DATA: u8 = 0xa3;
-/// The first byte of a packet within a session.
-pub const PACKET_KIND: u8 = DATA;
+const KNOCK: u8 = 0xa4;
+/// The version of the link this firmware speaks. 2.0.0 brought the first one that bridges keep supporting.
+pub const VERSION: u8 = 2;
 const TAG: usize = 8;
-const HANDSHAKE_LEN: usize = 1 + 6 + 6 + 8 + TAG;
+const HANDSHAKE_LEN: usize = 1 + 6 + 6 + 8 + 1 + TAG;
 const HEADER: usize = 5;
-/// Kind, exchange, index and count, before the bytes of a piece.
+/// Kind, transfer, index and count, before the bytes of a piece.
 const PIECE_HEADER: usize = 4;
 pub const MAX_PIECE: usize = MAX_PACKET - HEADER - TAG - PIECE_HEADER;
 const MAX_PIECES: usize = 32;
@@ -52,13 +72,16 @@ const DEFLATED: u8 = 1;
 
 const CHECK: u8 = 0x01;
 const PIECE: u8 = 0x02;
+const PULL: u8 = 0x03;
 const STATUS: u8 = 0x81;
 const ACK: u8 = 0x82;
-/// In a piece's index: answer this one.
-const ANSWER: u8 = 0x80;
+const REPORT: u8 = 0x83;
+const NEWS: u8 = 0x84;
+/// In a piece's index: the last one of this round, so that the other end answers.
+const LAST: u8 = 0x80;
 
 /// Remote relays of one bridge.
-pub const MAX_REMOTES: usize = 8;
+pub const MAX_REMOTES: usize = hopaganda_proto::managed::MAX_REMOTES;
 
 /// Tries of one packet before the bridge concludes that the session is gone.
 const TRIES: u8 = 5;
@@ -68,6 +91,8 @@ const SESSIONS: u8 = 2;
 const ANSWER_MS: u64 = 400;
 /// More for the remote relay to store content.
 const STORE_MS: u64 = 2500;
+/// More for the remote relay to collect and compress its reports.
+const COLLECT_MS: u64 = 600;
 
 #[derive(Serialize, Deserialize, Copy, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -78,8 +103,8 @@ pub enum Role {
     Remote,
 }
 
-/// The pairing with one other relay. A relay has several as a bridge, or a single one as a remote relay. They are stored
-/// apart from the settings record so that older firmware still reads that.
+/// The pairing with one other relay. A relay has several as a bridge, or a single one as a remote relay. They are
+/// stored apart from the settings record so that older firmware still reads that.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LinkConfig {
@@ -156,6 +181,12 @@ impl LinkConfig {
         Ok(value)
     }
 
+    /// Tells this pairing from an earlier one with the same relay, without revealing the key.
+    pub fn mark(&self, me: DeviceId) -> Option<PairingMark> {
+        let mac = self.pair(me)?.mac(b"mark", &[]);
+        mac.first_chunk().copied().map(PairingMark)
+    }
+
     fn pair(&self, me: DeviceId) -> Option<Pair> {
         let peer = self.peer.parse().ok().filter(|peer| *peer != me)?;
         let (bridge, remote) = match self.role {
@@ -183,7 +214,7 @@ impl Pair {
         let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key) else {
             return [0; 32];
         };
-        mac.update(b"hopaganda lora 1 ");
+        mac.update(b"hopaganda lora 2 ");
         mac.update(label);
         mac.update(&self.bridge.0);
         mac.update(&self.remote.0);
@@ -194,26 +225,40 @@ impl Pair {
     }
 
     /// The packet up to its tag, and the tag.
-    fn handshake(&self, kind: u8, nonce: &Nonce, tag: &[u8; 32]) -> Vec<u8> {
-        [&[kind][..], &self.bridge.0, &self.remote.0, nonce, &tag[..TAG]].concat()
+    fn handshake(&self, kind: u8, nonce: &Nonce, version: u8, tag: &[u8; 32]) -> Vec<u8> {
+        [
+            &[kind][..],
+            &self.bridge.0,
+            &self.remote.0,
+            nonce,
+            &[version],
+            &tag[..TAG],
+        ]
+        .concat()
     }
 
-    fn hello(&self, bridge_nonce: &Nonce) -> Vec<u8> {
-        self.handshake(HELLO, bridge_nonce, &self.mac(b"hello", &[bridge_nonce]))
+    fn hello(&self, bridge_nonce: &Nonce, version: u8) -> Vec<u8> {
+        let tag = self.mac(b"hello", &[bridge_nonce, &[version]]);
+        self.handshake(HELLO, bridge_nonce, version, &tag)
     }
 
-    fn welcome(&self, bridge_nonce: &Nonce, remote_nonce: &Nonce) -> Vec<u8> {
-        let tag = self.mac(b"welcome", &[bridge_nonce, remote_nonce]);
-        self.handshake(WELCOME, remote_nonce, &tag)
+    fn welcome(&self, bridge_nonce: &Nonce, remote_nonce: &Nonce, version: u8) -> Vec<u8> {
+        let tag = self.mac(b"welcome", &[bridge_nonce, remote_nonce, &[version]]);
+        self.handshake(WELCOME, remote_nonce, version, &tag)
     }
 
-    /// The nonce of a handshake packet for this pair, not yet authenticated.
-    fn nonce(&self, kind: u8, packet: &[u8]) -> Option<Nonce> {
+    fn knock(&self, nonce: &Nonce, version: u8) -> Vec<u8> {
+        self.handshake(KNOCK, nonce, version, &self.mac(b"knock", &[nonce, &[version]]))
+    }
+
+    /// The nonce and version in a handshake packet for this pair, not yet authenticated.
+    fn opening(&self, kind: u8, packet: &[u8]) -> Option<(Nonce, u8)> {
         let addressed = packet.len() == HANDSHAKE_LEN
             && packet[0] == kind
             && packet[1..7] == self.bridge.0
             && packet[7..13] == self.remote.0;
-        addressed.then(|| packet[13..21].try_into().ok()).flatten()
+        let nonce = addressed.then(|| packet[13..21].try_into().ok()).flatten()?;
+        Some((nonce, packet[21]))
     }
 
     fn session(&self, bridge_nonce: &Nonce, remote_nonce: &Nonce, role: Role) -> Session {
@@ -233,6 +278,11 @@ impl Pair {
             received: 0,
         }
     }
+}
+
+/// Whether a packet belongs to a link, this relay's or another's.
+pub fn is_link_packet(packet: &[u8]) -> bool {
+    matches!(packet.first(), Some(&(HELLO | WELCOME | DATA | KNOCK)))
 }
 
 /// Compare without revealing by the time taken how much matched.
@@ -295,23 +345,80 @@ impl Session {
     }
 }
 
-/// The record as sent: compressed if that makes it shorter. The first byte says which.
-fn pack(record: &[u8]) -> Vec<u8> {
+/// The record as sent: `head`, then the bytes, compressed if that makes them shorter. The byte between says which.
+fn pack(head: u8, record: &[u8]) -> Vec<u8> {
     let deflated = miniz_oxide::deflate::compress_to_vec(record, 9);
     let (kind, bytes) = if deflated.len() < record.len() {
         (DEFLATED, deflated.as_slice())
     } else {
         (PLAIN, record)
     };
-    [&[kind], bytes].concat()
+    [&[head, kind], bytes].concat()
 }
 
-fn unpack(packed: &[u8]) -> Result<Vec<u8>> {
-    match packed.split_first() {
-        Some((&PLAIN, record)) => Ok(record.to_vec()),
-        Some((&DEFLATED, bytes)) => miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, wire::MAX_RECORD_BYTES)
-            .map_err(|_| Error::Malformed),
-        _ => Err(Error::Malformed),
+/// The head and the record of a packed one.
+pub fn unpack(packed: &[u8]) -> Result<(u8, Vec<u8>)> {
+    let record = match packed {
+        [_, PLAIN, record @ ..] if record.len() <= MAX_BODY_BYTES => record.to_vec(),
+        [_, DEFLATED, bytes @ ..] => {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, MAX_BODY_BYTES).map_err(|_| Error::Malformed)?
+        }
+        _ => return Err(Error::Malformed),
+    };
+    Ok((packed[0], record))
+}
+
+fn piece_size(piece: usize, packed: &[u8]) -> usize {
+    piece.max(packed.len().div_ceil(MAX_PIECES))
+}
+
+/// A record too large for the most pieces of the largest size.
+fn oversized(packed: &[u8]) -> bool {
+    packed.len() > MAX_PIECES * MAX_PIECE
+}
+
+/// The pieces of a record received so far.
+struct Pieces {
+    transfer: u8,
+    pieces: Vec<Option<Vec<u8>>>,
+}
+
+impl Pieces {
+    /// Add a piece to `slot`, which starts over with another transfer. Returns none if the piece makes no sense, else
+    /// whether it was new.
+    fn add(slot: &mut Option<Self>, transfer: u8, index: usize, count: usize, bytes: &[u8]) -> Option<bool> {
+        if count == 0 || count > MAX_PIECES || index >= count {
+            return None;
+        }
+        if !slot
+            .as_ref()
+            .is_some_and(|p| p.transfer == transfer && p.pieces.len() == count)
+        {
+            *slot = Some(Pieces {
+                transfer,
+                pieces: vec![None; count],
+            });
+        }
+        let piece = slot.as_mut()?.pieces.get_mut(index)?;
+        let new = piece.is_none();
+        if new {
+            *piece = Some(bytes.to_vec());
+        }
+        Some(new)
+    }
+
+    fn have(&self) -> u32 {
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, piece)| piece.is_some())
+            .fold(0, |have, (index, _)| have | 1 << index)
+    }
+
+    /// The whole record once every piece is there.
+    fn whole(&self) -> Option<Vec<u8>> {
+        let whole = self.pieces.iter().all(Option::is_some);
+        whole.then(|| self.pieces.iter().flatten().flatten().copied().collect())
     }
 }
 
@@ -351,18 +458,101 @@ impl Clock {
         let &[a, b, c, d, e, f, low, high] = bytes else {
             return None;
         };
-        Some(Clock {
-            utc_ms: u64::from_le_bytes([a, b, c, d, e, f, 0, 0]),
+        let utc_ms = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        (utc_ms > 0).then_some(Clock {
+            utc_ms,
             offset_min: i16::from_le_bytes([low, high]),
         })
     }
 }
 
-/// Content for the remote relay: its record, packed, and the digest of what it says.
-#[derive(Clone)]
+/// The kinds of record a bridge has for a remote relay.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum Stream {
+    /// The bridge's own content, for a relay nobody manages.
+    Mirror = 1,
+    /// Politburo's records for the remote relay, byte for byte: `relay/R/config`, `displays` and `set`.
+    Config = 2,
+    Displays = 3,
+    Content = 4,
+    /// Displays whose pairing Politburo rejected: their IDs.
+    Rejected = 5,
+    /// `relay/R/command`.
+    Command = 6,
+    /// Politburo no longer manages the remote relay.
+    Removed = 7,
+    /// Where the bridge reaches Politburo's device listener, for downloads: the certificate's SHA-256, then the URL.
+    Politburo = 8,
+    /// What became of the remote relay's backup: 1 if Politburo has it or 0 if it refused it, then the SHA-256.
+    Backup = 9,
+}
+
+impl Stream {
+    pub fn parse(byte: u8) -> Option<Self> {
+        use Stream::*;
+        [
+            Mirror, Config, Displays, Content, Rejected, Command, Removed, Politburo, Backup,
+        ]
+        .into_iter()
+        .find(|stream| *stream as u8 == byte)
+    }
+}
+
+/// A record the remote relay should hold.
+#[derive(Clone, PartialEq, Debug)]
 pub struct Outgoing {
+    pub stream: Stream,
     pub record: Vec<u8>,
     pub digest: Digest,
+}
+
+impl Outgoing {
+    /// A record known by the digest of its exact bytes.
+    pub fn new(stream: Stream, record: Vec<u8>) -> Self {
+        let digest = digest(&record);
+        Self { stream, record, digest }
+    }
+}
+
+/// The first eight bytes of the SHA-256.
+pub fn digest(bytes: &[u8]) -> Digest {
+    let mut digest = [0; 8];
+    digest.copy_from_slice(&Sha256::digest(bytes)[..8]);
+    digest
+}
+
+/// How the remote relay does. It travels with every answer to a check; memory in KiB.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Vitals {
+    pub uptime_s: u32,
+    pub heap_free: u16,
+    pub heap_min: u16,
+    pub psram_free: u16,
+}
+
+impl Vitals {
+    const LEN: usize = 10;
+
+    fn bytes(self) -> Vec<u8> {
+        let mut bytes = self.uptime_s.to_le_bytes().to_vec();
+        for value in [self.heap_free, self.heap_min, self.psram_free] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let &[a, b, c, d, e, f, g, h, i, j] = bytes else {
+            return None;
+        };
+        Some(Vitals {
+            uptime_s: u32::from_le_bytes([a, b, c, d]),
+            heap_free: u16::from_le_bytes([e, f]),
+            heap_min: u16::from_le_bytes([g, h]),
+            psram_free: u16::from_le_bytes([i, j]),
+        })
+    }
 }
 
 /// What the radio is to do next for an exchange.
@@ -376,11 +566,11 @@ pub enum Step {
 
 #[derive(PartialEq, Debug, Copy, Clone)]
 pub enum End {
-    /// The remote relay already held this content.
+    /// The remote relay already held every record.
     Same,
-    /// It has stored it.
+    /// It has stored what it lacked.
     Stored,
-    /// It got it and refused it.
+    /// It got a record and refused it.
     Refused,
     NoAnswer,
 }
@@ -391,6 +581,8 @@ enum State {
     Check,
     /// Sending the piece at this position of `missing`.
     Piece(usize),
+    /// Fetching the remote relay's reports.
+    Pull,
     Done(End),
 }
 
@@ -400,8 +592,16 @@ pub struct Bridge {
     piece: usize,
     session: Option<Session>,
     nonce: Nonce,
-    outgoing: Outgoing,
-    exchange: u8,
+    records: Vec<Outgoing>,
+    /// Records the remote relay lacks, the next one last.
+    queue: Vec<usize>,
+    /// The one being sent, packed.
+    packed: Vec<u8>,
+    /// What the remote relay has stored or refused in this session. It may see a record as outdated and then never
+    /// hold it, so none is sent twice.
+    settled: Vec<(Stream, Digest)>,
+    /// Counts checks and transfers.
+    number: u8,
     state: State,
     /// The packet for the state has been sent: listen for its answer.
     waiting: bool,
@@ -409,11 +609,27 @@ pub struct Bridge {
     sessions: u8,
     /// Pieces the remote relay does not have yet.
     missing: Vec<u8>,
+    end: End,
+    /// The remote relay has something to report.
+    news: bool,
+    reports: Option<Pieces>,
+    progress: bool,
+    /// The number of the latest reports fetched whole, 0 for none.
+    taken: u8,
+    /// Those reports, for the relay to use, and whether more are waiting.
+    pub bundle: Option<(Vec<u8>, bool)>,
+    /// The remote relay asked to be checked soon.
+    pub urgent: bool,
+    /// The nonce of its latest knock: the same packet again is a replay.
+    knocked: Option<Nonce>,
+    /// The version of the link the remote relay speaks, from its latest welcome.
+    pub version: Option<u8>,
     /// Packets sent again and sessions started since the start.
     pub repeats: u32,
     pub handshakes: u32,
-    /// How the remote relay last heard this one.
+    /// How the remote relay last heard this one, and how it does.
     pub heard: Option<Signal>,
+    pub vitals: Option<Vitals>,
 }
 
 impl Bridge {
@@ -423,19 +639,29 @@ impl Bridge {
             piece: config.piece.into(),
             session: None,
             nonce: [0; 8],
-            outgoing: Outgoing {
-                record: Vec::new(),
-                digest: [0; 8],
-            },
-            exchange: 0,
+            records: Vec::new(),
+            queue: Vec::new(),
+            packed: Vec::new(),
+            settled: Vec::new(),
+            number: 0,
             state: State::Done(End::NoAnswer),
             waiting: false,
             tries: 0,
             sessions: 0,
             missing: Vec::new(),
+            end: End::Same,
+            news: false,
+            reports: None,
+            progress: false,
+            taken: 0,
+            bundle: None,
+            urgent: false,
+            knocked: None,
+            version: None,
             repeats: 0,
             handshakes: 0,
             heard: None,
+            vitals: None,
         })
     }
 
@@ -443,18 +669,20 @@ impl Bridge {
         self.pair.remote
     }
 
-    /// Start an exchange: check the remote relay's content and send ours if it differs. `nonce` must be random.
-    pub fn begin(&mut self, outgoing: Outgoing, nonce: Nonce) {
-        self.outgoing = outgoing;
+    /// Start an exchange: check that the remote relay holds `records`, eight at most, send those it lacks and fetch its
+    /// reports. `nonce` must be random.
+    pub fn begin(&mut self, records: Vec<Outgoing>, nonce: Nonce) {
+        self.records = records;
         self.nonce = nonce;
-        self.exchange = self.exchange.wrapping_add(1);
         self.sessions = 0;
+        self.urgent = false;
+        self.bundle = None;
         // Leave a session well before its counter runs out.
         if self.session.as_ref().is_some_and(|s| s.sent > u16::MAX / 2) {
             self.session = None;
         }
         if self.session.is_some() {
-            self.enter(State::Check);
+            self.check();
         } else {
             self.start_session();
         }
@@ -464,6 +692,23 @@ impl Bridge {
         self.state = state;
         self.waiting = false;
         self.tries = 0;
+    }
+
+    fn done(&mut self, end: End) -> Step {
+        self.enter(State::Done(end));
+        Step::Done(end)
+    }
+
+    fn next_number(&mut self) {
+        // 0 stands for none.
+        self.number = self.number.checked_add(1).unwrap_or(1);
+    }
+
+    fn check(&mut self) {
+        self.next_number();
+        self.end = End::Same;
+        self.news = false;
+        self.enter(State::Check);
     }
 
     fn start_session(&mut self) {
@@ -478,8 +723,48 @@ impl Bridge {
         self.enter(State::Hello);
     }
 
-    fn piece_size(&self) -> usize {
-        self.piece.max(self.outgoing.record.len().div_ceil(MAX_PIECES))
+    /// Turn to the next record the remote relay lacks, then to its reports.
+    fn next_record(&mut self) {
+        while let Some(at) = self.queue.pop() {
+            let Some(record) = self.records.get(at) else { continue };
+            let packed = pack(record.stream as u8, &record.record);
+            if oversized(&packed) {
+                self.settled.push((record.stream, record.digest));
+                self.end = End::Refused;
+                continue;
+            }
+            let pieces = packed.chunks(piece_size(self.piece, &packed)).len();
+            self.missing = (0..pieces as u8).collect();
+            self.packed = packed;
+            // Stays in the queue until it is settled.
+            self.queue.push(at);
+            self.next_number();
+            return self.enter(State::Piece(0));
+        }
+        self.packed = Vec::new();
+        if self.news {
+            self.reports = None;
+            self.progress = false;
+            self.enter(State::Pull);
+        } else {
+            self.enter(State::Done(self.end));
+        }
+    }
+
+    /// The remote relay stored or refused the record at the end of the queue.
+    fn settle(&mut self, stored: bool) {
+        if let Some(record) = self.queue.pop().and_then(|at| self.records.get(at)) {
+            // The mirrored content can be changed locally on the remote relay, and then has to be sent again.
+            if !stored || record.stream != Stream::Mirror {
+                self.settled.push((record.stream, record.digest));
+            }
+        }
+        if !stored {
+            self.end = End::Refused;
+        } else if self.end == End::Same {
+            self.end = End::Stored;
+        }
+        self.next_record();
     }
 
     fn seal(&mut self, plain: &[u8]) -> Step {
@@ -487,8 +772,7 @@ impl Bridge {
             Some(packet) => Step::Send(packet),
             None => {
                 self.session = None;
-                self.enter(State::Done(End::NoAnswer));
-                Step::Done(End::NoAnswer)
+                self.done(End::NoAnswer)
             }
         }
     }
@@ -501,24 +785,25 @@ impl Bridge {
             State::Hello if self.waiting => Step::Listen(answer_ms(HANDSHAKE_LEN)),
             State::Hello => {
                 self.waiting = true;
-                Step::Send(self.pair.hello(&self.nonce))
+                Step::Send(self.pair.hello(&self.nonce, VERSION))
             }
-            State::Check if self.waiting => Step::Listen(answer_ms(HEADER + 6 + TAG)),
+            State::Check if self.waiting => Step::Listen(answer_ms(HEADER + 7 + Vitals::LEN + TAG)),
             State::Check => {
                 self.waiting = true;
-                let mut plain = [&[CHECK, self.exchange][..], &self.outgoing.digest].concat();
-                if let Some(mut clock) = clock {
+                let records = self.records.iter().take(8);
+                let records = records.flat_map(|r| [&[r.stream as u8][..], &r.digest].concat());
+                let records: Vec<u8> = records.collect();
+                let clock = clock.map_or([0; Clock::LEN], |mut clock| {
                     // The time when the packet will have arrived.
-                    clock.utc_ms += airtime_us(HEADER + plain.len() + Clock::LEN + TAG) / 1000;
-                    plain.extend(clock.bytes());
-                }
-                self.seal(&plain)
+                    clock.utc_ms += airtime_us(HEADER + 3 + Clock::LEN + records.len() + TAG) / 1000;
+                    clock.bytes()
+                });
+                self.seal(&[&[CHECK, self.number, self.taken][..], &clock, &records].concat())
             }
-            State::Piece(_) if self.waiting => Step::Listen(answer_ms(HEADER + 10 + TAG) + STORE_MS),
+            State::Piece(_) if self.waiting => Step::Listen(answer_ms(HEADER + 11 + TAG) + STORE_MS),
             State::Piece(at) => {
                 let Some(&index) = self.missing.get(at) else {
-                    self.enter(State::Done(End::NoAnswer));
-                    return Step::Done(End::NoAnswer);
+                    return self.done(End::NoAnswer);
                 };
                 let last = at + 1 == self.missing.len();
                 if last {
@@ -526,16 +811,16 @@ impl Bridge {
                 } else {
                     self.state = State::Piece(at + 1);
                 }
-                let count = self.outgoing.record.chunks(self.piece_size()).len() as u8;
-                let mut plain = vec![PIECE, self.exchange, index | if last { ANSWER } else { 0 }, count];
-                plain.extend(
-                    self.outgoing
-                        .record
-                        .chunks(self.piece_size())
-                        .nth(index.into())
-                        .unwrap_or_default(),
-                );
+                let plain = piece_packet(PIECE, self.number, (index, last), self.piece, &self.packed);
                 self.seal(&plain)
+            }
+            // Wait for one piece at a time.
+            State::Pull if self.waiting => Step::Listen(answer_ms(MAX_PACKET) + COLLECT_MS),
+            State::Pull => {
+                self.waiting = true;
+                self.progress = false;
+                let (transfer, have) = self.reports.as_ref().map_or((0, 0), |r| (r.transfer, r.have()));
+                self.seal(&[&[PULL, transfer][..], &have.to_le_bytes()].concat())
             }
         }
     }
@@ -546,6 +831,7 @@ impl Bridge {
         self.repeats += 1;
         self.waiting = false;
         match self.state {
+            State::Pull => self.pull_again(),
             _ if self.tries < TRIES => {
                 // Ask again with the last missing piece alone.
                 if let State::Piece(_) = self.state {
@@ -558,36 +844,76 @@ impl Bridge {
         }
     }
 
+    /// A round of reports ended with pieces missing.
+    fn pull_again(&mut self) {
+        self.waiting = false;
+        if self.progress {
+            self.tries = 0;
+        }
+        if self.tries >= TRIES {
+            // The records did arrive. The reports wait for the next check.
+            self.enter(State::Done(self.end));
+        }
+    }
+
+    /// Take a packet that arrived outside an exchange with this remote relay. Returns whether it asks to be checked
+    /// soon.
+    pub fn unasked(&mut self, packet: &[u8]) -> bool {
+        if let Some((nonce, version)) = self.pair.opening(KNOCK, packet) {
+            if self.knocked == Some(nonce) || !same(packet, &self.pair.knock(&nonce, version)) {
+                return false;
+            }
+            self.knocked = Some(nonce);
+            // It has just started and knows nothing of an earlier session.
+            self.session = None;
+            return true;
+        }
+        self.packet(packet);
+        std::mem::take(&mut self.urgent)
+    }
+
     /// Take a packet. Returns whether it was the answer waited for.
     pub fn packet(&mut self, packet: &[u8]) -> bool {
         if self.state == State::Hello {
-            let Some(nonce) = self.pair.nonce(WELCOME, packet) else {
+            let Some((nonce, version)) = self.pair.opening(WELCOME, packet) else {
                 return false;
             };
-            if !same(packet, &self.pair.welcome(&self.nonce, &nonce)) {
+            if !same(packet, &self.pair.welcome(&self.nonce, &nonce, version)) {
                 return false;
             }
+            self.version = Some(version);
             self.session = Some(self.pair.session(&self.nonce, &nonce, Role::Bridge));
-            self.enter(State::Check);
+            self.settled.clear();
+            self.taken = 0;
+            self.check();
             return true;
         }
         let Some(plain) = self.session.as_mut().and_then(|s| s.open(packet)) else {
             return false;
         };
         match (self.state, plain.as_slice()) {
-            (State::Check, &[STATUS, exchange, held, ref heard @ ..]) if exchange == self.exchange => {
-                self.heard = signal(heard).or(self.heard);
-                if held == 1 {
-                    self.enter(State::Done(End::Same));
-                } else {
-                    let pieces = self.outgoing.record.chunks(self.piece_size()).len();
-                    self.missing = (0..pieces as u8).collect();
-                    self.enter(State::Piece(0));
-                }
+            (_, [NEWS, ..]) => {
+                self.urgent = true;
+                false
+            }
+            (State::Check, &[STATUS, number, held, news, ref rest @ ..]) if number == self.number => {
+                let (vitals, heard) = rest.split_at(rest.len().min(Vitals::LEN));
+                self.vitals = Vitals::parse(vitals).or(self.vitals);
+                self.heard = heard.get(..3).and_then(signal).or(self.heard);
+                self.news = news != 0;
+                let lacking = self.records.iter().take(8).enumerate();
+                let lacking = lacking
+                    .filter(|(at, record)| {
+                        held & (1 << at) == 0 && !self.settled.contains(&(record.stream, record.digest))
+                    })
+                    .map(|(at, _)| at);
+                self.queue = lacking.rev().collect();
+                self.next_record();
                 true
             }
-            (State::Piece(_), &[ACK, exchange, a, b, c, d, result, ref heard @ ..]) if exchange == self.exchange => {
-                self.heard = signal(heard).or(self.heard);
+            (State::Piece(_), &[ACK, number, a, b, c, d, result, news, ref heard @ ..]) if number == self.number => {
+                self.heard = heard.get(..3).and_then(signal).or(self.heard);
+                self.news = news != 0;
                 let have = u32::from_le_bytes([a, b, c, d]);
                 match result {
                     0 => {
@@ -601,8 +927,26 @@ impl Bridge {
                             self.enter(State::Done(End::NoAnswer));
                         }
                     }
-                    1 => self.enter(State::Done(End::Stored)),
-                    _ => self.enter(State::Done(End::Refused)),
+                    result => self.settle(result == 1),
+                }
+                true
+            }
+            (State::Pull, &[REPORT, transfer, index, count, ref bytes @ ..]) => {
+                let (last, index) = (index & LAST != 0, usize::from(index & !LAST));
+                let Some(new) = Pieces::add(&mut self.reports, transfer, index, count.into(), bytes) else {
+                    return false;
+                };
+                self.progress |= new;
+                if let Some(packed) = self.reports.as_ref().and_then(Pieces::whole) {
+                    self.taken = transfer;
+                    self.reports = None;
+                    // What cannot be read now cannot be read later either.
+                    self.bundle = unpack(&packed).ok().map(|(more, bundle)| (bundle, more != 0));
+                    self.enter(State::Done(self.end));
+                } else if last {
+                    self.tries += 1;
+                    self.repeats += 1;
+                    self.pull_again();
                 }
                 true
             }
@@ -611,85 +955,91 @@ impl Bridge {
     }
 }
 
+/// The packet for the piece at `index` of `packed`, before sealing.
+fn piece_packet(kind: u8, transfer: u8, (index, last): (u8, bool), piece: usize, packed: &[u8]) -> Vec<u8> {
+    let mut pieces = packed.chunks(piece_size(piece, packed));
+    let mut plain = vec![kind, transfer, index | if last { LAST } else { 0 }, pieces.len() as u8];
+    plain.extend(pieces.nth(index.into()).unwrap_or_default());
+    plain
+}
+
+/// The bridge's question whether this relay holds what it should.
+#[derive(PartialEq, Debug, Clone)]
+pub struct Check {
+    /// The first one of a session: the bridge remembers no reports.
+    pub fresh: bool,
+    /// It has the reports offered last.
+    pub taken: bool,
+    /// The bridge's clock when the packet arrived.
+    pub clock: Option<Clock>,
+    pub records: Vec<(Option<Stream>, Digest)>,
+}
+
 /// What the remote relay's end makes of a packet.
 #[derive(PartialEq, Debug)]
 pub enum Heard {
     /// Not for this link, or nothing to do.
     Nothing,
-    Answer(Vec<u8>),
-    /// A complete content record: store it, then send the answer from [`Remote::stored`].
-    Content(Vec<u8>),
-}
-
-struct Assembly {
-    exchange: u8,
-    pieces: Vec<Option<Vec<u8>>>,
-    /// Whether the content was accepted, once it was complete.
-    result: Option<bool>,
-}
-
-impl Assembly {
-    fn answer(&self, heard: Signal) -> Vec<u8> {
-        let have = self
-            .pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, piece)| piece.is_some())
-            .fold(0u32, |have, (index, _)| have | 1 << index);
-        let result = match self.result {
-            None => 0,
-            Some(true) => 1,
-            Some(false) => 2,
-        };
-        let mut plain = vec![ACK, self.exchange];
-        plain.extend(have.to_le_bytes());
-        plain.push(result);
-        plain.extend(signal_bytes(heard));
-        plain
-    }
+    Answer(Vec<Vec<u8>>),
+    /// Send the answer from [`Remote::status`].
+    Check(Check),
+    /// A complete record, still packed: store it, then send the answer from [`Remote::stored`].
+    Record(Vec<u8>),
+    /// Send the packets from [`Remote::offer`].
+    Pull,
 }
 
 /// The remote relay's end of the link.
 pub struct Remote {
     pair: Pair,
+    piece: usize,
     session: Option<Session>,
     /// Answered but not used yet: a replayed hello must not end the session in use.
     offered: Option<Session>,
-    assembly: Option<Assembly>,
-    /// The bridge's clock when the latest packet arrived, if that carried it.
-    pub clock: Option<Clock>,
+    assembly: Option<Pieces>,
+    /// Whether the record was accepted, once it was complete, and the news flag that went with that.
+    result: Option<(bool, bool)>,
+    /// The number of the latest check, to answer.
+    check: u8,
+    /// Reports on their way to the bridge: their number and the packed bundle.
+    reports: Option<(u8, Vec<u8>)>,
+    number: u8,
 }
 
 impl Remote {
     pub fn new(me: DeviceId, config: &LinkConfig) -> Option<Self> {
         Some(Self {
             pair: config.pair(me)?,
+            piece: config.piece.into(),
             session: None,
             offered: None,
             assembly: None,
-            clock: None,
+            result: None,
+            check: 0,
+            reports: None,
+            number: 0,
         })
     }
 
-    fn answer(&mut self, plain: &[u8]) -> Heard {
-        self.session
-            .as_mut()
-            .and_then(|s| s.seal(plain))
-            .map_or(Heard::Nothing, Heard::Answer)
+    fn seal(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.session.as_mut()?.seal(plain)
     }
 
-    /// Take a packet that arrived with `heard`. `held` is the digest of this relay's content; `nonce` must be random.
-    pub fn packet(&mut self, packet: &[u8], heard: Signal, held: Digest, nonce: Nonce) -> Heard {
-        if let Some(bridge_nonce) = self.pair.nonce(HELLO, packet) {
-            if !same(packet, &self.pair.hello(&bridge_nonce)) {
+    /// Take a packet that arrived with `heard`. `nonce` must be random.
+    pub fn packet(&mut self, packet: &[u8], heard: Signal, nonce: Nonce) -> Heard {
+        if let Some((bridge_nonce, version)) = self.pair.opening(HELLO, packet) {
+            if !same(packet, &self.pair.hello(&bridge_nonce, version)) {
                 return Heard::Nothing;
             }
             self.offered = Some(self.pair.session(&bridge_nonce, &nonce, Role::Remote));
-            return Heard::Answer(self.pair.welcome(&bridge_nonce, &nonce));
+            return Heard::Answer(vec![self.pair.welcome(&bridge_nonce, &nonce, VERSION)]);
         }
+        let mut fresh = false;
         let plain = if let Some(plain) = self.offered.as_mut().and_then(|s| s.open(packet)) {
             self.session = self.offered.take();
             self.assembly = None;
+            self.reports = None;
+            fresh = true;
             plain
         } else if let Some(plain) = self.session.as_mut().and_then(|s| s.open(packet)) {
             plain
@@ -697,60 +1047,125 @@ impl Remote {
             return Heard::Nothing;
         };
         match plain.as_slice() {
-            [CHECK, exchange, rest @ ..] => {
-                let (digest, clock) = rest.split_at(rest.len().min(held.len()));
-                self.clock = Clock::parse(clock);
-                let mut status = vec![STATUS, *exchange, u8::from(same(digest, &held))];
-                status.extend(signal_bytes(heard));
-                self.answer(&status)
+            [CHECK, number, taken, rest @ ..] if rest.len() >= Clock::LEN => {
+                let (clock, records) = rest.split_at(Clock::LEN);
+                self.check = *number;
+                // Transfer numbers come round again.
+                (self.assembly, self.result) = (None, None);
+                let taken = self.reports.take_if(|(number, _)| number == taken).is_some();
+                Heard::Check(Check {
+                    fresh,
+                    taken,
+                    clock: Clock::parse(clock),
+                    records: records
+                        .as_chunks::<9>()
+                        .0
+                        .iter()
+                        .map(|&[stream, a, b, c, d, e, f, g, h]| (Stream::parse(stream), [a, b, c, d, e, f, g, h]))
+                        .take(8)
+                        .collect(),
+                })
             }
-            [PIECE, exchange, index, count, bytes @ ..] => self.piece(*exchange, *index, *count, bytes, heard),
+            [PIECE, transfer, index, count, bytes @ ..] => self.piece(*transfer, *index, *count, bytes, heard),
+            &[PULL, transfer, a, b, c, d, ..] => match &self.reports {
+                Some((number, _)) if *number == transfer => {
+                    Heard::Answer(self.report_packets(u32::from_le_bytes([a, b, c, d])))
+                }
+                _ => Heard::Pull,
+            },
             _ => Heard::Nothing,
         }
     }
 
-    fn piece(&mut self, exchange: u8, index: u8, count: u8, bytes: &[u8], heard: Signal) -> Heard {
-        let (wanted, index, count) = (index & ANSWER != 0, usize::from(index & !ANSWER), usize::from(count));
-        if count == 0 || count > MAX_PIECES || index >= count {
-            return Heard::Nothing;
-        }
-        let assembly = match &mut self.assembly {
-            Some(a) if a.exchange == exchange && a.pieces.len() == count => a,
-            other => other.insert(Assembly {
-                exchange,
-                pieces: vec![None; count],
-                result: None,
-            }),
-        };
-        if assembly.result.is_none() {
-            assembly.pieces[index] = Some(bytes.to_vec());
-            if assembly.pieces.iter().all(Option::is_some) {
-                return Heard::Content(assembly.pieces.iter().flatten().flatten().copied().collect());
-            }
-        }
-        if !wanted {
-            return Heard::Nothing;
-        }
-        let plain = assembly.answer(heard);
-        self.answer(&plain)
+    /// The answer to the latest check: which of its records this relay holds, bit by bit, and whether it has reports.
+    pub fn status(&mut self, held: u8, news: bool, vitals: Vitals, heard: Signal) -> Option<Vec<u8>> {
+        let mut plain = vec![STATUS, self.check, held, u8::from(news)];
+        plain.extend(vitals.bytes());
+        plain.extend(signal_bytes(heard));
+        self.seal(&plain)
     }
 
-    /// The content just handed over was stored or refused: the packet that says so.
-    pub fn stored(&mut self, accepted: bool, heard: Signal) -> Option<Vec<u8>> {
-        let assembly = self.assembly.as_mut()?;
-        assembly.result = Some(accepted);
-        let plain = assembly.answer(heard);
-        match self.answer(&plain) {
-            Heard::Answer(packet) => Some(packet),
-            _ => None,
+    fn piece(&mut self, transfer: u8, index: u8, count: u8, bytes: &[u8], heard: Signal) -> Heard {
+        let (last, index) = (index & LAST != 0, usize::from(index & !LAST));
+        let known = self.assembly.as_ref().is_some_and(|a| a.transfer == transfer);
+        if !known {
+            self.result = None;
         }
+        // A piece of a record already dealt with only asks for the result again.
+        if self.result.is_none() {
+            if Pieces::add(&mut self.assembly, transfer, index, count.into(), bytes).is_none() {
+                return Heard::Nothing;
+            }
+            if let Some(record) = self.assembly.as_ref().and_then(Pieces::whole) {
+                return Heard::Record(record);
+            }
+        }
+        if !last {
+            return Heard::Nothing;
+        }
+        self.ack(heard)
+            .map_or(Heard::Nothing, |packet| Heard::Answer(vec![packet]))
+    }
+
+    fn ack(&mut self, heard: Signal) -> Option<Vec<u8>> {
+        let assembly = self.assembly.as_ref()?;
+        let mut plain = vec![ACK, assembly.transfer];
+        plain.extend(assembly.have().to_le_bytes());
+        plain.extend(match self.result {
+            None => [0, 0],
+            Some((accepted, news)) => [if accepted { 1 } else { 2 }, u8::from(news)],
+        });
+        plain.extend(signal_bytes(heard));
+        self.seal(&plain)
+    }
+
+    /// The record just handed over was stored or refused, and this relay has reports or not: the packet that says so.
+    pub fn stored(&mut self, accepted: bool, news: bool, heard: Signal) -> Option<Vec<u8>> {
+        self.result = Some((accepted, news));
+        self.ack(heard)
+    }
+
+    /// The packets with reports for the bridge. `more` says that others are waiting.
+    pub fn offer(&mut self, bundle: &[u8], more: bool) -> Vec<Vec<u8>> {
+        let packed = pack(u8::from(more), bundle);
+        if oversized(&packed) {
+            return Vec::new();
+        }
+        self.number = self.number.checked_add(1).unwrap_or(1);
+        self.reports = Some((self.number, packed));
+        self.report_packets(0)
+    }
+
+    /// The pieces the bridge does not have.
+    fn report_packets(&mut self, have: u32) -> Vec<Vec<u8>> {
+        let Some((number, packed)) = &self.reports else {
+            return Vec::new();
+        };
+        let count = packed.chunks(piece_size(self.piece, packed)).len() as u8;
+        let missing: Vec<u8> = (0..count).filter(|index| have & (1 << index) == 0).collect();
+        let last = missing.last().copied();
+        let plain: Vec<_> = missing
+            .iter()
+            .map(|&index| piece_packet(REPORT, *number, (index, Some(index) == last), self.piece, packed))
+            .collect();
+        plain.iter().filter_map(|plain| self.seal(plain)).collect()
+    }
+
+    /// The packet that asks the bridge to check soon; none before the first session.
+    pub fn news(&mut self) -> Option<Vec<u8>> {
+        self.seal(&[NEWS])
+    }
+
+    /// The packet that asks the bridge to start a session; none once there is one. `nonce` must be random.
+    pub fn knock(&self, nonce: Nonce) -> Option<Vec<u8>> {
+        self.session.is_none().then(|| self.pair.knock(&nonce, VERSION))
     }
 }
 
 /// When a bridge turns to one of its remote relays. They share the radio, one exchange at a time.
 #[derive(Default, Debug)]
 pub struct Schedule {
-    /// The content revision the remote relay is known to hold.
+    /// The revision of this relay's records for it that the remote relay is known to have seen.
     synced: Option<u64>,
     /// When to check again, and when the latest exchange began: uptime in milliseconds.
     due: u64,
@@ -762,7 +1177,7 @@ impl Schedule {
     /// A relay that did not answer lets the others go first unless they were served this much later.
     const YIELD_MS: u64 = 30_000;
 
-    /// Whether an exchange is due with content at `revision`. The lowest rank goes first.
+    /// Whether an exchange is due with records at `revision`. The lowest rank goes first.
     pub fn rank(&self, revision: u64, now: u64) -> Option<u64> {
         let answers = self.failures == 0;
         let changed = answers && self.synced.is_some_and(|synced| synced != revision);
@@ -784,12 +1199,12 @@ impl Schedule {
         let interval = u64::from(interval_s) * 1000;
         self.due = now
             + match end {
-                End::Same | End::Stored => {
+                End::Same | End::Stored | End::Refused => {
                     self.synced = Some(revision);
                     self.failures = 0;
                     interval
                 }
-                End::Refused | End::NoAnswer => {
+                End::NoAnswer => {
                     self.failures += 1;
                     interval.min(10_000 << (self.failures - 1).min(10))
                 }
@@ -811,13 +1226,24 @@ impl<S: Store> Relay<S> {
         links.into_iter().filter_map(|link| link.checked().ok()).collect()
     }
 
-    /// Pair with another relay, or change the pairing with it. A relay is a bridge to up to [`MAX_REMOTES`] others or the
-    /// remote relay of a single one.
+    /// The mark of a remote relay's pairing with its bridge, while its radio is on.
+    pub fn bridge_mark(&self) -> Option<PairingMark> {
+        let links = if self.radio_enabled() {
+            self.radio_links()
+        } else {
+            Vec::new()
+        };
+        links.iter().find(|l| l.role == Role::Remote)?.mark(self.id)
+    }
+
+    /// Pair with another relay, or change the pairing with it. A relay is a bridge to up to [`MAX_REMOTES`] others or
+    /// the remote relay of a single one.
     pub fn add_radio_link(&mut self, link: LinkConfig) -> Result<()> {
         if link.peer == self.id.to_string() {
             return Err(Error::Settings);
         }
-        if link.role == Role::Remote && self.managed() {
+        // A relay enrolled by itself stays so. One managed through a bridge may be paired anew.
+        if link.role == Role::Remote && self.managed() && !self.via_bridge() {
             return Err(Error::Managed);
         }
         let mut links = self.radio_links();
@@ -833,36 +1259,23 @@ impl<S: Store> Relay<S> {
         self.store_radio_links(&links)
     }
 
-    /// End the pairing with `peer`.
-    pub fn remove_radio_link(&mut self, peer: DeviceId) -> Result<()> {
+    /// End the pairing with `peer`. A relay managed through that bridge is on its own again.
+    pub fn remove_radio_link(&mut self, peer: DeviceId, uptime: u64) -> Result<()> {
         let mut links = self.radio_links();
         let before = links.len();
         links.retain(|l| l.peer != peer.to_string());
         if links.len() == before {
             return Err(Error::NotFound);
         }
+        self.leave_bridge(uptime)?;
         self.store_radio_links(&links)
     }
 
     fn store_radio_links(&mut self, links: &[LinkConfig]) -> Result<()> {
         let bytes = (!links.is_empty()).then(|| serde_json::to_vec(links)).transpose()?;
-        self.store.set_radio_links(bytes.as_deref())
-    }
-
-    /// What the content says, without its revision and time, which each relay counts for itself.
-    pub fn radio_digest(&self) -> Digest {
-        let content = Content {
-            target: Target::Relay(DeviceId([0; 6])),
-            revision: 1,
-            issued_at: None,
-            operation: self.state.directive.clone(),
-        };
-        let hash = wire::encode(&Message::Content(content)).map(Sha256::digest);
-        hash.map_or([0; 8], |hash| {
-            let mut digest = [0; 8];
-            digest.copy_from_slice(&hash[..8]);
-            digest
-        })
+        self.store.set_radio_links(bytes.as_deref())?;
+        self.sync_remotes();
+        Ok(())
     }
 
     /// Local time's offset from UTC in minutes at `utc_ms`: by this relay's time zone, or the bridge's without one.
@@ -870,38 +1283,5 @@ impl<S: Store> Relay<S> {
         crate::timezone::Zone::parse(&self.state.settings.time_zone).map_or(self.bridge_offset_min, |zone| {
             zone.offset_min(i64::try_from(utc_ms / 1000).unwrap_or(0))
         })
-    }
-
-    /// Changes whenever [`Self::radio_content`] may have.
-    pub fn radio_revision(&self) -> u64 {
-        self.state.revision
-    }
-
-    /// This relay's content for the remote one; none before anything was set here.
-    pub fn radio_content(&self, remote: DeviceId) -> Option<Outgoing> {
-        if self.state.revision == 0 {
-            return None;
-        }
-        let content = Content {
-            target: Target::Relay(remote),
-            ..self.content(&self.state)
-        };
-        Some(Outgoing {
-            record: pack(&wire::encode(&Message::Content(content)).ok()?),
-            digest: self.radio_digest(),
-        })
-    }
-
-    /// Store content that came over the radio. A relay that Politburo manages takes it only from there.
-    pub fn accept_radio_content(&mut self, packed: &[u8], uptime: u64) -> Result<()> {
-        if self.managed() {
-            return Err(Error::Managed);
-        }
-        let record = unpack(packed)?;
-        let content = wire::decode_content(&record, Target::Relay(self.id))?;
-        let issued_at = content.issued_at;
-        self.submit(content.operation.into_owned(), None, uptime, issued_at)?;
-        self.event(uptime, "Content received over LoRa");
-        Ok(())
     }
 }

@@ -9,6 +9,7 @@ mod mqtt;
 mod ota;
 mod package;
 mod radio;
+mod radio_patch;
 mod storage;
 mod tls;
 mod upload;
@@ -25,6 +26,7 @@ use esp_idf_svc::{
     ota::{EspOta, SlotState},
 };
 use esp_idf_sys as sys;
+use hopaganda_render::Profile as Panel;
 use serde_json::json;
 use std::{
     sync::{
@@ -43,7 +45,7 @@ const RENDER_STACK: usize = 256 * 1024;
 
 /// Where a task's stack lives. A PSRAM stack must never be in use while the flash cache is disabled, so a job on one
 /// never writes flash: no NVS or OTA, directly or through the relay lock. Render jobs take no lock at all; the package
-/// fetch calls only the relay methods marked as RAM-only.
+/// fetch calls only the relay methods marked as RAM-only and leaves writing to a task of its own.
 #[derive(Clone, Copy, PartialEq)]
 enum StackIn {
     Internal,
@@ -116,9 +118,14 @@ fn spawn_task<F: FnOnce() + Send + 'static>(
 }
 
 /// Render and compress `input` in PSRAM; `who` labels the stack report on the console.
-fn render_job(input: RenderInput, revision: u64, who: &'static str) -> impl FnOnce() -> RenderResult + Send {
+fn render_job(
+    input: RenderInput,
+    revision: u64,
+    panel: Panel,
+    who: &'static str,
+) -> impl FnOnce() -> RenderResult + Send {
     move || {
-        let rendering = render(&input, revision);
+        let rendering = render(&input, revision, panel);
         let free = unsafe { sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) };
         println!("{who}: render stack {free} of {RENDER_STACK} bytes unused");
         rendering
@@ -128,9 +135,9 @@ fn render_job(input: RenderInput, revision: u64, who: &'static str) -> impl FnOn
 type RenderResult = std::result::Result<Rendering, String>;
 
 /// Render on a task with its stack in PSRAM and wait for it. For threads that may block.
-fn render_in_psram(input: RenderInput, revision: u64, who: &'static str) -> RenderResult {
+fn render_in_psram(input: RenderInput, revision: u64, panel: Panel, who: &'static str) -> RenderResult {
     let (done, result) = sync_channel(1);
-    let job = render_job(input, revision, who);
+    let job = render_job(input, revision, panel, who);
     spawn_task(c"render", RENDER_STACK, StackIn::Psram, move || {
         let _ = done.send(job());
     })?;
@@ -162,10 +169,23 @@ struct Status {
     radio_reset: AtomicBool,
     /// Uptime of the latest answer from an NTP server, in seconds; 0 before the first.
     ntp_at: AtomicU32,
+    /// This remote relay has been in touch with its bridge since the start.
+    bridge_heard: AtomicBool,
+    /// It has reached that bridge now or in an earlier run, so it needs no Wi-Fi.
+    bridge_known: AtomicBool,
+    /// The radio task took over other pairings: the main task looks up the bridge again.
+    pairing_changed: AtomicBool,
+    /// Connected to the Service Wi-Fi, and the uptime second when nothing was left to fetch there; 0 for never.
+    visiting: AtomicBool,
+    visit_done_at: AtomicU32,
+    /// The latest firmware download failed on the way.
+    download_failed: AtomicBool,
+    /// The firmware download under way, for the screen: 0 for none, else what it is and how far.
+    progress: AtomicU32,
     radio_commands: OnceLock<SyncSender<crate::radio::RadioTest>>,
     /// Changed LoRa pairings, for the radio task to take over.
     radio_links: Mutex<Option<Vec<crate::lora::LinkConfig>>>,
-    /// Content that came over LoRa, for the main task to store: the radio task's stack is in PSRAM, which is out of
+    /// A record that came over LoRa, for the main task to store: the radio task's stack is in PSRAM, which is out of
     /// reach during a flash write.
     radio_inbox: Mutex<radio::Inbox>,
     /// Lowest unused stack seen on the ESP-MQTT task and the broker thread, in bytes; 0 until measured.
@@ -189,7 +209,9 @@ struct Device {
     reboot: AtomicBool,
     /// A page preview is rendering; one at a time.
     previewing: AtomicBool,
-    /// A display firmware package is being fetched.
+    /// The flash partition for a display firmware package, on relays that have one.
+    package_room: Option<&'static package::Room>,
+    /// A display firmware package is being fetched, or read from flash at start.
     fetching_package: AtomicBool,
     /// Uptime second after which a failed package fetch may run again.
     package_retry_at: AtomicU32,
@@ -198,6 +220,13 @@ struct Device {
 /// How long a new image must run before it is confirmed. Past the start of the LoRa radio, so that a crash there still
 /// goes back to the previous image.
 const TRIAL_S: u64 = 15;
+/// How long a new image of a remote relay may take to reach the bridge the previous one reached. Nobody may be near to
+/// help one that cannot, so it goes back.
+const BRIDGE_TRIAL_S: u64 = 30 * 60;
+
+/// What [`Status::progress`] is about; the percentage is added.
+const RELAY_FIRMWARE: u32 = 1000;
+const DISPLAY_FIRMWARE: u32 = 2000;
 
 fn millis() -> u64 {
     unsafe { sys::esp_timer_get_time() as u64 / 1000 }
@@ -214,7 +243,8 @@ fn wait(ms: u64) {
 /// start when the broker stays away, and for any other download or Politburo request to finish.
 fn download_quiet(d: &Device, start: u64) -> bool {
     let s = &d.status;
-    (s.online.load(Relaxed) || seconds() >= start + 60)
+    // A remote relay has no broker session to wait for.
+    (s.online.load(Relaxed) || seconds() >= start + 60 || d.with(|r| r.via_bridge()))
         && !d.fetching_package.load(Relaxed)
         && s.ota.load(Relaxed) != 1
         && !upload::running()
@@ -421,6 +451,7 @@ pub fn run() -> anyhow::Result<()> {
         broker_changed: AtomicBool::new(false),
         reboot: AtomicBool::new(false),
         previewing: AtomicBool::new(false),
+        package_room: package::Room::open().map(|room| &*Box::leak(Box::new(room))),
         fetching_package: AtomicBool::new(false),
         package_retry_at: AtomicU32::new(0),
     });
@@ -433,8 +464,13 @@ pub fn run() -> anyhow::Result<()> {
     let on_trial = slot.state == SlotState::Unverified;
     device.with(|r| r.relay_image_booted(&slot.label, on_trial, seconds()));
     drop(ota);
+    package::load(device.clone());
     let user = PinDriver::input(peripherals.pins.gpio46, Pull::Floating)?;
     let mut board = board::Board::new(user, bus, s, started);
+    // The bridge this relay is paired with, by the mark of the pairing, and whether an earlier run reached it.
+    let mut bridge = device.with(|r| r.bridge_mark());
+    let reached = bridge.is_some() && maintenance.as_ref().and_then(storage::reached_bridge) == bridge;
+    s.bridge_known.store(reached, Relaxed);
     let wifi = wifi::start(peripherals.modem, device.clone());
     let broker = mqtt::start(device.clone());
     let server = http::start(device.clone());
@@ -467,11 +503,14 @@ pub fn run() -> anyhow::Result<()> {
     let mut previous = [false; 7];
     let mut package_check = 0;
     let mut backup_check = 0;
+    let mut settings_restart = None;
+    let mut waiting_for_bridge = false;
     loop {
         // Requests to Politburo and the relay image it assigns; the core decides whether one is due.
         if seconds() >= backup_check {
             backup_check = seconds() + 10;
             upload::check(&device);
+            device.with(|r| r.check_radio_backup(seconds()));
             if s.connected.load(Relaxed)
                 && utc().is_some()
                 && download_quiet(&device, start)
@@ -482,7 +521,7 @@ pub fn run() -> anyhow::Result<()> {
         }
         // A written image waits until no display is connected or fetching firmware.
         let links = s.ble_links.load(Relaxed);
-        if device.with(|r| r.take_relay_image_restart(links, seconds())) {
+        if !device.fetching_package.load(Relaxed) && device.with(|r| r.take_relay_image_restart(links, seconds())) {
             println!("OTA: restarting into the relay image from Politburo");
             if s.online.load(Relaxed) {
                 // The broker session reports, publishes offline and restarts.
@@ -491,7 +530,15 @@ pub fn run() -> anyhow::Result<()> {
                 device.reboot.store(true, Relaxed);
             }
         }
-        radio::store_content(&device);
+        radio::store_record(&device);
+        // Settings that came over LoRa and need a restart. Give the bridge time to send the rest and hear about them.
+        if device.with(|r| r.via_bridge() && std::mem::take(&mut r.intake.restart_wanted)) {
+            settings_restart = Some(seconds() + 20);
+        }
+        if settings_restart.is_some_and(|at| seconds() >= at) {
+            println!("Restarting for settings from Politburo");
+            device.reboot.store(true, Relaxed);
+        }
         // Fetch display firmware once the network is up, after a URL change or on request from the page.
         if seconds() >= package_check {
             package_check = seconds() + 1;
@@ -531,20 +578,59 @@ pub fn run() -> anyhow::Result<()> {
             server.join().map_err(|_| anyhow::anyhow!("HTTP service panicked"))??;
             anyhow::bail!("HTTP service stopped");
         }
-        if s.pending.load(Relaxed) && seconds() - start >= TRIAL_S {
-            let mut ota = EspOta::new()?;
-            if cfg!(rollback_probe)
-                || !ready
-                || !s.started.load(Relaxed)
-                || !s.http_listening.load(Relaxed)
-                || ota.mark_running_slot_valid().is_err()
-            {
-                eprintln!("Firmware image unhealthy: rolling back");
-                return Err(ota.mark_running_slot_invalid_and_reboot().into());
+        if s.pairing_changed.swap(false, Relaxed) {
+            let mark = device.with(|r| r.bridge_mark());
+            if mark != bridge {
+                bridge = mark;
+                s.bridge_known.store(false, Relaxed);
             }
-            s.pending.store(false, Relaxed);
-            println!("Firmware image confirmed");
-            device.with(|r| r.relay_image_confirmed(&device.slot, seconds()));
+        }
+        let bridge_heard = s.bridge_heard.load(Relaxed);
+        if let Some(mark) = bridge.filter(|_| bridge_heard && !s.bridge_known.load(Relaxed)) {
+            // Written once for each pairing.
+            s.bridge_known.store(true, Relaxed);
+            if maintenance
+                .as_mut()
+                .and_then(|n| storage::set_reached_bridge(n, mark).ok())
+                .is_none()
+            {
+                eprintln!("Cannot note that the bridge was reached");
+            }
+        }
+        let trial = seconds() - start;
+        if s.pending.load(Relaxed) && trial >= TRIAL_S {
+            let healthy = !cfg!(rollback_probe) && ready && s.started.load(Relaxed) && s.http_listening.load(Relaxed);
+            let missing = s.bridge_known.load(Relaxed) && !bridge_heard;
+            if healthy && missing && trial < BRIDGE_TRIAL_S {
+                if !waiting_for_bridge {
+                    waiting_for_bridge = true;
+                    println!(
+                        "Firmware image on trial: waiting up to {} min for the bridge",
+                        BRIDGE_TRIAL_S / 60
+                    );
+                }
+            } else {
+                let mut ota = EspOta::new()?;
+                if !healthy || missing || ota.mark_running_slot_valid().is_err() {
+                    eprintln!(
+                        "Firmware image {}: rolling back",
+                        if healthy && missing {
+                            "cannot reach the bridge"
+                        } else {
+                            "unhealthy"
+                        }
+                    );
+                    return Err(ota.mark_running_slot_invalid_and_reboot().into());
+                }
+                s.pending.store(false, Relaxed);
+                println!("Firmware image confirmed");
+                let done = device.with(|r| {
+                    r.relay_image_confirmed(&device.slot, seconds()) && r.via_bridge() && r.service_wifi().is_none()
+                });
+                if done {
+                    s.visit_done_at.store(seconds() as u32, Relaxed);
+                }
+            }
         }
         if device.reboot.load(Relaxed) && s.ota.load(Relaxed) != 1 {
             wait(1000);

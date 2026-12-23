@@ -35,12 +35,15 @@ For another factory backup, work outside all repositories, confirm chip and size
 
 The pins, the oscillator and the amplifier table come from the board definition in
 [Seeed's Zephyr workspace](https://github.com/DavidDu-Seeed/wio-lr2021-dev-kit-zephyr). The radio reports firmware 1.24.
+At each start it gets [Semtech's patch 03.16](../src/device/radio_patch.rs), which the chip confirms.
 Settings follow the EdgeFastLow profile of the Finnish Meshtastic community, which avoids the electricity meters around
 869.525 MHz: 869.43125 MHz, 62.5 kHz, SF8, coding rate 4/8, 16 preamble symbols, and our own sync word 0x48. A packet of
 32 bytes takes 0.41 s on air, one of 128 bytes 1.2 s and one of 255 bytes 2.2 s.
 
 The radio is held in reset from boot and runs only when the relay's own configuration turns it on, because most relays
 have no LoRa antenna and sending without one can damage it. It is then started 10 s after boot. A new image is confirmed after 15 s, so a crash there still rolls back.
+A remote relay that has reached its bridge before also has to reach it with the new image, within 30 minutes. If it
+cannot, it goes back to the previous image: nobody may be near to help it.
 Writing flash (OTA) stalls the radio task, and packets get lost. After an error the task has the board task reset the
 chip and sets it up again, which takes a second.
 
@@ -87,11 +90,35 @@ still; ESP-IDF 6.1.1 has dropped it by then. `spawn_task` in `src/device/mod.rs`
 which has no handle. Measured before and after: 60 renderings took 180 bytes each, and now none. Release 1.7.1
 has the leak too, 175 bytes each.
 
-### Content between two relays
+### Remote relays over LoRa
 
-`src/lora.rs` describes the packets; [REST](../docs/api.md) has the pairing. An experiment: one bridge, up to 8
-remote relays, the bridge's own content only. Measured on 2026-12-23 with the relays on two floors at 22 dBm, from the request to the
-bridge until the remote relay had stored the content, for English text:
+`src/lora.rs` describes the packets, `src/remotes.rs` what a bridge and a remote relay make of them and
+[REST](../docs/api.md) the pairing. One bridge serves up to 8 remote relays.
+
+Managed through the bridge, measured on 2026-12-23 with a test Politburo, relays at 22 dBm and −38 dBm received, checks
+every 10 s, and an E1002 on the remote relay:
+
+| What | Time |
+| --- | ---: |
+| Bridge enrolled until the remote relay was too, without anyone's help | 29 s |
+| Display approved until the remote relay had its settings and display list | 16 s |
+| Content assigned in Politburo until the relay page said delivered | 7.8 s |
+| Settings saved until delivered | 12 s |
+| 13 contents of 75 to 750 characters, one after the other | 3.1 to 8.7 s each |
+| Removed in Politburo until the remote relay knew | 10 s |
+| Paired again with a new key until enrolled again | 35 s |
+
+- No packet was repeated in those 13. Content set while the bridge restarted arrived 18 s after the bridge had gone.
+- A pairing window for a display opened, and could be cancelled, from Politburo. It took 17 s as the remote relay was
+  restarting. No display was paired in one.
+- With 30 % of the packets dropped on purpose at both ends and 0 dBm, a standalone bridge got 6 of 6 contents across, in
+  2.7 to 21 s, with 17 packets repeated.
+- After a restart of the broker and Politburo both relays were back within 10 s.
+- Free internal RAM was 43 kB on the bridge and 44 kB on the remote relay after the contents, at least 24 and 30 kB
+  during them. The image is 3,653,728 bytes, 94 kB more than 1.8.0.
+
+Before that, copying a standalone bridge's content only, with the relays on two floors at 22 dBm, from the request to
+the bridge until the remote relay had stored the content, for English text:
 
 | Characters | Bytes sent, compressed | Time |
 | ---: | ---: | ---: |
@@ -115,8 +142,20 @@ bridge until the remote relay had stored the content, for English text:
   200 characters reached the real one in about 7 s instead of 3 s: a failed attempt takes 6 s, and one was usually under
   way. All of 9 arrived. Relays that do not answer are tried less often, up to the usual interval, 5 minutes by default.
 
-Not solved: content of its own for each remote relay or for single displays, Politburo's part in it, settings over
-LoRa, and how to change the key of a relay that has no Wi-Fi. Not tested with more than one real remote relay.
+Firmware for a remote relay without Wi-Fi, 2026-12-23, with the Service Wi-Fi in range from the start:
+
+- Relay4 without a Wi-Fi profile opened no setup network and stayed in touch over LoRa. A firmware assigned in Politburo
+  showed as waiting for a visit after 27 s. With the right network set, it joined within 45 s, fetched its image in 51 s, 35 s
+  of that writing flash, restarted, was confirmed 74 s after it had joined, and reported the new build over LoRa.
+- A display package of 1.4 MB took 7 to 9 s. Relay4 left the network a minute later.
+- Its backup, 3302 bytes, went over LoRa in 17.7 s, 15 minutes after the last change, and Politburo stored it.
+- With Semtech's patch the noise level at relay3 was the same as before, -98 to -91 dBm with a mean of -95.6. With the
+  patch at both ends, 77 of 80 test packets at -10 dBm were answered: 37 of 40, then 40 of 40, received at about
+  -67 dBm with an SNR of 16 dB. Relay4 missed or damaged the other three, perhaps because of a Meshtastic node nearby
+  that uses the same settings. The relays stand too close to show a change in sensitivity.
+
+Not solved: how to change the key of a remote relay without Wi-Fi, and content for single displays.
+Not tested with more than one real remote relay, nor management over a weak link.
 
 The bridge sends its time with every check. After a power cut, with no reachable time server, the remote relay had its
 clock 18 s after the start, within a second of the right time. A display bound to the remote relay showed a message sent

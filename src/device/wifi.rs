@@ -15,6 +15,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+/// How often a remote relay without Wi-Fi looks for the Service Wi-Fi while firmware waits.
+const SERVICE_LOOK_S: u64 = 20;
 const AP_PASSWORD_LEN: usize = 8; // Minimum WPA2-Personal passphrase length.
 
 impl Device {
@@ -85,7 +87,9 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
     let mut index = 0;
     let mut alternate = false;
     loop {
-        if d.request_ap.swap(false, Relaxed) || profiles.is_empty() {
+        // A remote relay does without Wi-Fi. Without a bridge, one that has no network yet waits to be set up.
+        let setup = || profiles.is_empty() && !s.bridge_known.load(Relaxed);
+        if d.request_ap.swap(false, Relaxed) || setup() {
             if wifi.set_configuration(&ap).and_then(|_| wifi.start()).is_ok() {
                 d.last_activity.store(seconds() as u32, Relaxed);
                 s.recovery.store(true, Relaxed);
@@ -94,7 +98,7 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
                     d.print_setup();
                 }
                 // A configured relay leaves after 15 minutes without a page request, or when USER is held again.
-                while profiles.is_empty()
+                while setup()
                     || ((seconds() as u32).saturating_sub(d.last_activity.load(Relaxed)) < 900
                         && !d.request_ap.swap(false, Relaxed))
                 {
@@ -107,8 +111,26 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
             let _ = wifi.stop();
             continue;
         }
-        let profile = &profiles[index];
-        index = (index + 1) % profiles.len();
+        // The Service Wi-Fi comes last, while there is firmware to fetch.
+        let service = d.with(|r| r.service_wifi());
+        if profiles.is_empty() {
+            s.started.store(true, Relaxed);
+            if !service.as_ref().is_some_and(|p| in_reach(&mut wifi, &p.ssid)) {
+                for _ in 0..SERVICE_LOOK_S * 2 {
+                    if d.request_ap.load(Relaxed) {
+                        break;
+                    }
+                    wait(500);
+                }
+                continue;
+            }
+        }
+        index %= profiles.len() + usize::from(service.is_some());
+        let visit = index == profiles.len();
+        let Some(profile) = profiles.get(index).or(service.as_ref()) else {
+            continue;
+        };
+        index += 1;
         if let Ok(netif) = station(profile, &host, alternate)
             && wifi.swap_netif_sta(netif).is_ok()
         {
@@ -119,6 +141,7 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
                 let mut joined = false;
                 let mut clock = None;
                 let mut power = 0;
+                let mut idle_since = None;
                 while !d.request_ap.load(Relaxed) && (s.connected.load(Relaxed) || seconds() - start < 18) {
                     if wifi.driver().is_sta_connected().unwrap_or(false) {
                         if !joined {
@@ -148,10 +171,16 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
                             *ip = address;
                         }
                         s.connected.store(address.is_some(), Relaxed);
+                        if visit && address.is_some() && !d.visit(&mut idle_since) {
+                            break;
+                        }
                     } else if joined {
                         break;
                     }
                     wait(300);
+                }
+                if visit {
+                    s.visiting.store(false, Relaxed);
                 }
                 drop(clock);
                 let _ = wifi.disconnect();
@@ -164,6 +193,49 @@ fn profiles(mut wifi: EspWifi<'_>, ap: Configuration, d: &Arc<Device>) {
         }
         let _ = wifi.stop();
         wait(600);
+    }
+}
+
+/// Whether an access point with this name answers now.
+fn in_reach(wifi: &mut EspWifi<'_>, ssid: &str) -> bool {
+    let found = wifi
+        .set_configuration(&Configuration::Client(ClientConfiguration::default()))
+        .and_then(|_| wifi.start())
+        .and_then(|_| wifi.scan_n::<20>());
+    let _ = wifi.stop();
+    match found {
+        Ok((found, _)) => found.iter().any(|ap| ap.ssid.as_str() == ssid),
+        Err(error) => {
+            eprintln!("Wi-Fi: cannot look for the Service Wi-Fi: {error}");
+            false
+        }
+    }
+}
+
+impl Device {
+    /// Connected to the Service Wi-Fi: keep the screen up to date. Returns whether to stay, which is until a minute
+    /// after the last download.
+    fn visit(&self, idle_since: &mut Option<u64>) -> bool {
+        let s = &self.status;
+        let busy = self.fetching_package.load(Relaxed)
+            || s.ota.load(Relaxed) == 1
+            || self.with(|r| r.service_wifi().is_some() || r.relay_image_restarting());
+        if !s.visiting.swap(true, Relaxed) {
+            println!("Service Wi-Fi: connected");
+            s.download_failed.store(false, Relaxed);
+            self.package_retry_at.store(0, Relaxed);
+            self.with(|r| r.visit_started());
+        }
+        if busy {
+            *idle_since = None;
+            s.visit_done_at.store(0, Relaxed);
+            return true;
+        }
+        if idle_since.is_none() {
+            println!("Service Wi-Fi: done");
+            s.visit_done_at.store(seconds() as u32, Relaxed);
+        }
+        seconds() - *idle_since.get_or_insert(seconds()) < 60
     }
 }
 

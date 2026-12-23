@@ -276,7 +276,7 @@ async fn preview(d: &Arc<Device>, input: RenderInput) -> HttpResponse {
         );
     }
     let (done, result) = tokio::sync::oneshot::channel();
-    let job = render_job(input, 0, "Preview");
+    let job = render_job(input, 0, d.with(|r| r.preview_panel()), "Preview");
     let result = match spawn_task(c"render", RENDER_STACK, StackIn::Psram, move || {
         let _ = done.send(job());
     }) {

@@ -6,8 +6,9 @@
 //! comes next, so the whole sequence runs in host tests.
 use crate::{Error, Relay, Result, Store, settings::Token};
 use hopaganda_proto::managed::{
-    self, ApprovedDisplay, CAPABILITY, Credentials, Decision, EnrollmentReply, EnrollmentRequest, ErrorCode,
-    ErrorReply, Fingerprint, FirmwarePackage, Import, MqttAccess, PENDING_EXPIRY_S, Secret, WifiProfile, WifiSource,
+    self, ApprovedDisplay, CAPABILITY, Credentials, Decision, Downloads, EnrollmentReply, EnrollmentRequest, ErrorCode,
+    ErrorReply, Fingerprint, FirmwarePackage, Import, MqttAccess, PENDING_EXPIRY_S, PackageState, PackageStatus,
+    Secret, WifiProfile, WifiSource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ pub(crate) const RETRY_MAX_S: u64 = 300;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Managed {
     pub(crate) mode: Stored,
-    /// Politburo's device listener: `https://host:port`.
+    /// Politburo's device listener: `https://host:port`. A remote relay has its bridge's, for downloads.
     pub(crate) url: String,
     /// SHA-256 of the device listener's certificate (DER), pinned at enrollment. Removed when the relay is
     /// decommissioned.
@@ -63,6 +64,9 @@ pub(crate) struct Managed {
     /// The relay image last installed from Politburo and what became of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) relay_image: Option<crate::image::Installed>,
+    /// How a remote relay gets firmware, from the accepted settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) downloads: Option<Downloads>,
     /// Where the Wi-Fi profiles came from, as reported in `config/reported`.
     #[serde(default, skip_serializing_if = "is_central")]
     pub(crate) wifi: WifiSource,
@@ -70,6 +74,30 @@ pub(crate) struct Managed {
     /// broker within [`WIFI_TRIAL_S`] of starting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wifi_previous: Option<Vec<WifiProfile>>,
+}
+
+impl Managed {
+    /// A relay newly managed, before any central record. `pin` and `credentials` are absent behind a LoRa bridge.
+    pub(crate) fn new(url: String, pin: Option<Fingerprint>, credentials: Option<Credentials>) -> Self {
+        Managed {
+            mode: Stored::Managed,
+            url,
+            pin,
+            credentials,
+            content: None,
+            settings: None,
+            displays: None,
+            approved: Vec::new(),
+            heartbeat_s: None,
+            telemetry_s: None,
+            display_firmware: None,
+            relay_firmware: None,
+            relay_image: None,
+            downloads: None,
+            wifi: WifiSource::Central,
+            wifi_previous: None,
+        }
+    }
 }
 
 fn is_central(source: &WifiSource) -> bool {
@@ -131,6 +159,8 @@ pub struct Attempt {
     expires_ms: Option<u64>,
     failures: u32,
     /// Why the last request did not get through, while retrying.
+    /// Whether it has asked anything yet. An answer before that was for the attempt it replaced.
+    asked: bool,
     trouble: Option<String>,
 }
 
@@ -286,6 +316,10 @@ impl<S: Store> Relay<S> {
         if self.managed() && self.mode() != Mode::Revoked {
             return Err(Error::Managed);
         }
+        // A remote relay is enrolled through its bridge.
+        if self.radio_bridge().is_some() {
+            return Err(Error::Paired);
+        }
         let (host, port) = device_url(url)?;
         // Six digits without modulo bias.
         let code = loop {
@@ -307,6 +341,7 @@ impl<S: Store> Relay<S> {
             ended_s: 0,
             expires_ms: None,
             failures: 0,
+            asked: false,
             trouble: None,
         });
         self.event(uptime, "Enrollment started");
@@ -314,7 +349,7 @@ impl<S: Store> Relay<S> {
     }
 
     /// The local values offered for import, with the request.
-    fn import(&self) -> Import {
+    pub(crate) fn import(&self) -> Import {
         let s = &self.state.settings;
         Import {
             displays: self.display_imports(),
@@ -368,7 +403,8 @@ impl<S: Store> Relay<S> {
             Step::Confirming(_) => Task::Confirm,
             Step::Failed(_) => return None,
         };
-        let attempt = self.attempt.as_ref()?;
+        let attempt = self.attempt.as_mut()?;
+        attempt.asked = true;
         let wait_s = match (&task, attempt.failures) {
             (_, 0) if attempt.step == Step::Pending => POLL_S,
             (_, 0) => 0,
@@ -401,7 +437,7 @@ impl<S: Store> Relay<S> {
     /// Record what the last task came to. A retry delay from the listener's `Retry-After` is returned.
     pub fn enrollment_outcome(&mut self, outcome: Outcome, uptime: u64) -> Option<u64> {
         let attempt = self.attempt.as_mut()?;
-        if matches!(attempt.step, Step::Failed(_)) {
+        if matches!(attempt.step, Step::Failed(_)) || !attempt.asked {
             return None;
         }
         // The first certificate is the candidate pin; any other one ends the attempt.
@@ -511,23 +547,11 @@ impl<S: Store> Relay<S> {
             return;
         };
         let mut next = self.state.clone();
-        next.managed = Some(Managed {
-            mode: Stored::Managed,
-            url: attempt.url.clone(),
-            pin: Some(Fingerprint(pin)),
-            credentials: Some(credentials),
-            content: None,
-            settings: None,
-            displays: None,
-            approved: Vec::new(),
-            heartbeat_s: None,
-            telemetry_s: None,
-            display_firmware: None,
-            relay_firmware: None,
-            relay_image: None,
-            wifi: WifiSource::Central,
-            wifi_previous: None,
-        });
+        next.managed = Some(Managed::new(
+            attempt.url.clone(),
+            Some(Fingerprint(pin)),
+            Some(credentials),
+        ));
         match self.commit(next) {
             Ok(()) => {
                 self.attempt = None;
@@ -537,16 +561,25 @@ impl<S: Store> Relay<S> {
         }
     }
 
-    /// Leave managed mode locally: credentials and pin go, cached content, displays and bonds stay.
+    /// Leave managed mode locally: credentials and pin go, cached content, displays and bonds stay. A relay managed
+    /// through a LoRa bridge also ends that pairing, or the bridge would bring it back.
     pub(crate) fn decommission(&mut self, uptime: u64) -> Result<()> {
         if !self.managed() {
             return Err(Error::NotFound);
         }
+        match self.radio_bridge().filter(|_| self.via_bridge()) {
+            Some(bridge) => self.remove_radio_link(bridge.peer.parse().map_err(|_| Error::Settings)?, uptime),
+            None => self.end_management(uptime),
+        }
+    }
+
+    pub(crate) fn end_management(&mut self, uptime: u64) -> Result<()> {
         let mut next = self.state.clone();
         if let Some(managed) = next.managed.as_mut() {
             managed.mode = Stored::Decommissioned;
             managed.pin = None;
             managed.credentials = None;
+            managed.downloads = None;
         }
         self.commit(next)?;
         self.event(uptime, "Decommissioned");
@@ -575,6 +608,8 @@ impl<S: Store> Relay<S> {
             "enrollment":attempt,
             "backup":self.backup_json(),
             "standing":self.standing(),
+            // The relay that enrolls and serves this one over LoRa.
+            "bridge":self.radio_bridge().map(|link| link.peer),
         })
     }
 
@@ -642,6 +677,17 @@ impl<S: Store> Relay<S> {
         address: Option<std::net::Ipv4Addr>,
         memory: [u32; 3],
     ) -> Result<Vec<u8>> {
+        // A remote relay without Wi-Fi fetches nothing until somebody brings some.
+        let waiting = self.via_bridge() && address.is_none();
+        let package = |status: Option<PackageStatus>| {
+            status.map(|status| match status.state {
+                PackageState::Fetching if waiting => PackageStatus {
+                    state: PackageState::Waiting,
+                    ..status
+                },
+                _ => status,
+            })
+        };
         managed::encode(&managed::RelayStatus {
             v: managed::VERSION,
             relay: self.id,
@@ -655,16 +701,18 @@ impl<S: Store> Relay<S> {
             address,
             content_revision: self.state.managed.as_ref().and_then(|m| m.content),
             displays: self.display_count() as u32,
-            display_firmware: self.display_package_status(),
-            relay_firmware: self.relay_image_status(),
+            display_firmware: package(self.display_package_status()),
+            relay_firmware: package(self.relay_image_status()),
             heap_free: Some(memory[0]),
             heap_min: Some(memory[1]),
             psram_free: Some(memory[2]),
-            features: if self.remote_pairing {
+            // The bridge subscribes to a remote relay's commands.
+            features: if self.remote_pairing || self.via_bridge() {
                 vec![managed::FEATURE_REMOTE_PAIRING.into()]
             } else {
                 Vec::new()
             },
+            link: None,
         })
         .map_err(|_| Error::Malformed)
     }

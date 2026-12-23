@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Flash this checkout over USB. A relay keeps its settings, content, displays and LoRa pairings: one with the flash
+# layout from before 2.0.0 gets its storage moved to the new place. The storage as it was stays in backups/, with its
+# Wi-Fi passwords, tokens and keys. A board that never ran this firmware starts with empty storage.
 set -euo pipefail
 : "${ESPFLASH_PORT:?Select the verified 16 MiB board via /dev/serial/by-id/}"
 cd "$(dirname "$0")"
@@ -8,8 +11,21 @@ release="${CARGO_TARGET_DIR:-target}/xtensa-esp32s3-espidf/release"
 # per-package build layout places it in release/build on newer toolchains.
 bootloader="$release/build/bootloader.bin"
 [[ -f $bootloader ]] || bootloader="$release/bootloader.bin"
+(cd ../hopaganda-proto && cargo +stable build --quiet --release --locked -p hopg-cli)
+hopg=../hopaganda-proto/target/release/hopg-cli
+
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+usb=(--chip esp32s3 --port "$ESPFLASH_PORT" --baud "${ESPFLASH_BAUD:-460800}")
+# The relay stays in its bootloader between the steps, so it changes nothing meanwhile.
+espflash read-flash "${usb[@]}" --after no-reset 0x8000 0xc00 "$work/table"
+# Offset and size of the relay partition: on the board, and in the new layout.
+read -r place size < <("$hopg" partition "$work/table" relay 2>/dev/null) || true
+espflash partition-table --to-binary --output "$work/new-table" partitions.csv >/dev/null
+read -r new_place new_size < <("$hopg" partition "$work/new-table" relay)
+
 # RELAY_ERASE_NVS=1 also clears the default NVS: BLE bonds and the reset marker, never relay settings or content.
-# Needed once after the partition layout moved otadata and phy out of the enlarged nvs region.
 # On a relay restored as a replacement, the nvs erase also drops the adopted identity: it then starts as its own
 # hardware, refuses the relay record as another device's and needs the backup restored again.
 erase=otadata
@@ -18,6 +34,27 @@ if [[ ${RELAY_ERASE_NVS:-0} == 1 ]]; then
     echo "RELAY_ERASE_NVS=1: erasing the default NVS on $ESPFLASH_PORT:" \
         "BLE bonds, reset marker and any replacement identity" >&2
 fi
-exec espflash flash --chip esp32s3 --port "$ESPFLASH_PORT" --baud 460800 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
-    --bootloader "$bootloader" --partition-table partitions.csv --target-app-partition ota_0 \
-    --erase-parts "$erase" "$release/hopaganda-relay" "$@"
+moved=
+if [[ -z ${place:-} ]]; then
+    echo "No relay storage on this board: starting with empty storage"
+    erase=otadata,nvs,relay
+elif [[ $place != "$new_place" || $size != "$new_size" ]]; then
+    mkdir -p backups
+    saved="backups/relay-storage-$(date +%Y%m%d-%H%M%S).bin"
+    echo "Moving the relay's storage from $place to $new_place. The original stays in $saved"
+    espflash read-flash "${usb[@]}" --after no-reset "$place" "$size" "$saved"
+    "$hopg" move-storage "$saved" "$work/storage" "$new_size"
+    # Before the partition table: until that is written, a second run finds the old storage untouched and starts over.
+    espflash write-bin "${usb[@]}" --after no-reset "$new_place" "$work/storage"
+    moved=1
+fi
+flash=(espflash flash "${usb[@]}" --flash-size 16mb --flash-mode dio --flash-freq 80mhz
+    --bootloader "$bootloader" --partition-table partitions.csv --target-app-partition ota_0 --erase-parts "$erase")
+if [[ -n $moved ]]; then
+    "${flash[@]}" --after no-reset "$release/hopaganda-relay"
+    # The old storage, with its secrets, lies where display firmware goes now.
+    espflash erase-region "${usb[@]}" "$place" "$size"
+    [[ $# == 0 ]] || echo "The relay is flashed. Not passed on after moving its storage: $*" >&2
+else
+    "${flash[@]}" "$@" "$release/hopaganda-relay"
+fi

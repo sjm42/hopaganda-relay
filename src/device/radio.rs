@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! The LR2021 LoRa radio. One task owns it: it listens all the time and transmits only for a paired relay, for a test the
-//! administrator started here, or to answer one after being told to. The task never touches flash: its stack is in PSRAM.
+//! The LR2021 LoRa radio. One task owns it: it listens all the time and transmits only for a paired relay, for a test
+//! the administrator started here, or to answer one after being told to. The task never touches flash: its stack is in
+//! PSRAM.
 use super::*;
-use crate::{lora::*, radio::*};
+use crate::{Exchange, lora::*, radio::*};
 use embedded_hal::{
     digital::{ErrorType, InputPin, OutputPin},
     spi::SpiBus,
@@ -36,14 +37,20 @@ const IDLE_MS: u64 = 200;
 const PACKET_LEVELS: usize = 12;
 /// Uptime at which the radio is started, after the rush of Wi-Fi, BLE and storage at boot.
 const START_MS: u64 = 10_000;
-/// Where the receiver is calibrated, a multiple of 4 and within 50 MHz of the frequency in use. At that frequency itself
-/// it often failed where mobile phone masts at 791 to 821 MHz came in strongly; at 888 MHz and above it did not.
+/// Where the receiver is calibrated, a multiple of 4 and within 50 MHz of the frequency in use. At that frequency
+/// itself it often failed where mobile phone masts at 791 to 821 MHz came in strongly; at 888 MHz and above it did
+/// not.
 const CALIBRATION_MHZ: u16 = 900;
+/// How often a remote relay looks for urgent news, how long it stays quiet after hearing from its bridge, and how long
+/// it waits for an answer at first and at most.
+const NEWS_LOOK_MS: u64 = 2000;
+const NEWS_QUIET_MS: u64 = 6000;
+const NEWS_WAIT_MS: std::ops::RangeInclusive<u64> = 10_000..=600_000;
 /// The answering relay gives the other one time to switch from sending to listening.
 const ANSWER_DELAY_MS: u64 = 40;
 
-/// Amplifier settings for -10 to 22 dBm, as Seeed measured them for this board at 902 MHz: half-decibel power, duty cycle
-/// and slices. From the board definition in Seeed's Zephyr workspace.
+/// Amplifier settings for -10 to 22 dBm, as Seeed measured them for this board at 902 MHz: half-decibel power, duty
+/// cycle and slices. From the board definition in Seeed's Zephyr workspace.
 const POWER: [(i8, u8, u8); 33] = [
     (-18, 3, 6),
     (-13, 2, 5),
@@ -118,8 +125,8 @@ impl OutputPin for Line {
     }
 }
 
-/// The busy line. The driver allows some answers 1 ms and gives up when that has passed, even if this task was merely held
-/// up by Wi-Fi or a flash write meanwhile. So a busy chip gets its time here, before the driver hears of it.
+/// The busy line. The driver allows some answers 1 ms and gives up when that has passed, even if this task was merely
+/// held up by Wi-Fi or a flash write meanwhile. So a busy chip gets its time here, before the driver hears of it.
 struct Busy(PinDriver<'static, Input>);
 
 impl Busy {
@@ -205,8 +212,9 @@ struct Link {
     end: Side,
     /// Bridge: when to turn to this remote relay.
     schedule: Schedule,
-    /// Remote: the digest of the content held, at this revision.
-    held: Option<(u64, Digest)>,
+    /// Remote: when to look for urgent news again, and how long to wait if the bridge does not react to it.
+    news_at: u64,
+    news_wait: u64,
     report: LinkReport,
 }
 
@@ -225,37 +233,39 @@ struct LinkReport {
     last: Option<u64>,
     exchanges: u32,
     failed: u32,
-    /// Contents stored by the remote relay.
+    /// Records stored by the remote relay, and its reports the bridge fetched.
     stored: u32,
+    reports: u32,
     repeats: u32,
     handshakes: u32,
     dropped: u32,
-    /// The latest content sent: bytes and milliseconds until the remote relay had stored it.
-    bytes: usize,
+    /// How long the latest exchange with something to store took, in milliseconds.
     took: u64,
     heard: Option<Signal>,
     peer_heard: Option<Signal>,
+    /// Bridge: the version of the link the remote relay speaks.
+    version: Option<u8>,
 }
 
-/// Content on its way from the radio task to the main task, and whether that accepted it.
+/// A record on its way from the radio task to the main task, and whether that accepted it.
 #[derive(Default)]
 pub(super) enum Inbox {
     #[default]
     Empty,
-    Content(Vec<u8>),
+    Record(Vec<u8>),
     Stored(bool),
 }
 
-/// Main task: store content the radio received.
-pub(super) fn store_content(d: &Device) {
+/// Main task: store a record the radio received.
+pub(super) fn store_record(d: &Device) {
     let inbox = || d.status.radio_inbox.lock().unwrap_or_else(|e| e.into_inner());
     let record = match &mut *inbox() {
-        Inbox::Content(record) => std::mem::take(record),
+        Inbox::Record(record) => std::mem::take(record),
         _ => return,
     };
-    let result = d.with(|r| r.accept_radio_content(&record, seconds()));
+    let result = d.with(|r| r.accept_radio_record(&record, seconds(), utc()));
     if let Err(e) = &result {
-        eprintln!("Radio: content refused: {e:?}");
+        eprintln!("Radio: record refused: {e:?}");
     }
     *inbox() = Inbox::Stored(result.is_ok());
 }
@@ -337,13 +347,14 @@ impl LinkReport {
             exchanges: 0,
             failed: 0,
             stored: 0,
+            reports: 0,
             repeats: 0,
             handshakes: 0,
             dropped: 0,
-            bytes: 0,
             took: 0,
             heard: None,
             peer_heard: None,
+            version: None,
         }
     }
 
@@ -352,9 +363,9 @@ impl LinkReport {
         json!({
             "role":self.role,"peer":self.peer,"state":self.state,
             "last_s_ago":self.last.map(|at| millis().saturating_sub(at) / 1000),
-            "exchanges":self.exchanges,"failed":self.failed,"stored":self.stored,"repeats":self.repeats,
-            "handshakes":self.handshakes,"dropped":self.dropped,"last_bytes":self.bytes,"last_ms":self.took,
-            "heard_dbm_db":signal(self.heard),"peer_heard_dbm_db":signal(self.peer_heard)
+            "exchanges":self.exchanges,"failed":self.failed,"stored":self.stored,"reports":self.reports,"repeats":self.repeats,
+            "handshakes":self.handshakes,"dropped":self.dropped,"last_ms":self.took,
+            "heard_dbm_db":signal(self.heard),"peer_heard_dbm_db":signal(self.peer_heard),"version":self.version
         })
     }
 
@@ -458,7 +469,11 @@ fn open(pins: Pins) -> anyhow::Result<Radio> {
 }
 
 /// The settings after a reset. `step` names the command at work, for the log.
-async fn set_up(chip: &mut Chip, step: &mut &'static str) -> RadioResult<(bool, bool, bool, bool, bool)> {
+async fn set_up(
+    chip: &mut Chip,
+    patched: bool,
+    step: &mut &'static str,
+) -> RadioResult<(bool, bool, bool, bool, bool)> {
     *step = "standby";
     chip.set_chip_mode(ChipMode::StandbyRc).await?;
     *step = "regulator";
@@ -485,8 +500,11 @@ async fn set_up(chip: &mut Chip, step: &mut &'static str) -> RadioResult<(bool, 
     let modulation = LoraModulationParams::new(Sf::Sf8, LoraBw::Bw62, LoraCr::Cr4Ham12Si, Ldro::Off);
     *step = "modulation";
     chip.set_lora_modulation(&modulation).await?;
-    *step = "regulator tuning";
-    chip.patch_simo(None).await?;
+    // Semtech's patch does this itself.
+    if !patched {
+        *step = "regulator tuning";
+        chip.patch_simo(None).await?;
+    }
     *step = "sync word";
     chip.set_lora_syncword(SYNC_WORD).await?;
     // Keep the oscillator running after a packet: listening starts sooner, and the supply can be measured.
@@ -509,7 +527,28 @@ async fn set_up(chip: &mut Chip, step: &mut &'static str) -> RadioResult<(bool, 
     ))
 }
 
-/// Bring the chip up for LoRa. Returns its firmware version.
+/// Load Semtech's patch, which the chip forgets at every reset, and see that the chip took it. Returns its version.
+async fn load_patch(chip: &mut Chip) -> anyhow::Result<String> {
+    use super::radio_patch::*;
+    /// Words in one command.
+    const BLOCK: usize = 32;
+    for (index, block) in WORDS.chunks(BLOCK).enumerate() {
+        let [_, high, middle, low] = (ADDRESS + (index * BLOCK * 4) as u32).to_be_bytes();
+        let mut command = vec![0x01, 0x04, high, middle, low];
+        command.extend(block.iter().flat_map(|word| word.to_be_bytes()));
+        chip.cmd_wr(&command).await.map_err(radio_error("write"))?;
+    }
+    chip.cmd_wr(&ENABLE).await.map_err(radio_error("enable"))?;
+    let loaded = chip.rd_reg(LOADED_ADDRESS).await.map_err(radio_error("check"))?;
+    let version = chip.rd_reg(VERSION_ADDRESS).await.map_err(radio_error("version"))?;
+    anyhow::ensure!(
+        [loaded, version & 0x00ff_ff00] == [WORDS[0], WORDS[1] & 0x00ff_ff00],
+        "the chip answers {loaded:08x} {version:08x}"
+    );
+    Ok(format!("{:02x}.{:02x}", version >> 16 & 0xff, version >> 8 & 0xff))
+}
+
+/// Bring the chip up for LoRa. Returns its firmware version, with that of the patch.
 async fn configure(chip: &mut Chip) -> anyhow::Result<String> {
     // Each answer carries the status of the command before it, so the first one after a reset may report an error. The
     // driver then leaves the chip selected; waking it up deselects it.
@@ -522,9 +561,19 @@ async fn configure(chip: &mut Chip) -> anyhow::Result<String> {
     }
     let version = chip.get_version().await.map_err(radio_error("No answer"))?;
     let version = format!("{}.{}", version.major(), version.minor());
+    let patch = load_patch(chip).await;
+    let version = match &patch {
+        Ok(patch) => format!("{version} patch {patch}"),
+        // It works without, as before there was one.
+        Err(e) => {
+            eprintln!("Radio: Semtech's patch did not load: {e:#}");
+            chip.wake_up().await.map_err(radio_error("Busy"))?;
+            version
+        }
+    };
     println!("Radio: LR2021 firmware {version}");
     let mut step = "";
-    let errors = set_up(chip, &mut step)
+    let errors = set_up(chip, patch.is_ok(), &mut step)
         .await
         .map_err(|e| anyhow::anyhow!("Setup, {step} or the step before: {e:?}"))?;
     if errors != (false, false, false, false, false) {
@@ -578,8 +627,8 @@ impl Radio {
         Ok(Some(Packet { bytes, signal }))
     }
 
-    /// The radio's supply voltage in millivolts, if it could be measured now. Never while sending: that locks the chip up
-    /// until its next reset.
+    /// The radio's supply voltage in millivolts, if it could be measured now. Never while sending: that locks the chip
+    /// up until its next reset.
     async fn supply(&mut self) -> RadioResult<Option<f32>> {
         match self.chip.get_vbat(AdcRes::Res11bit).await {
             Ok(level) => Ok(Some(level.into())),
@@ -637,7 +686,8 @@ impl Radio {
     }
 
     /// Take over changed pairings. The sessions of those that stay as they are go on.
-    fn pair(&mut self, me: DeviceId, configs: Vec<LinkConfig>) {
+    /// Take over the pairings. Returns whether one with a bridge ended.
+    fn pair(&mut self, me: DeviceId, configs: Vec<LinkConfig>) -> bool {
         let mut before = std::mem::take(&mut self.links);
         for config in configs {
             if let Some(at) = before.iter().position(|link| link.config == config) {
@@ -655,93 +705,143 @@ impl Radio {
                 config,
                 end,
                 schedule: Schedule::default(),
-                held: None,
+                news_at: 0,
+                news_wait: *NEWS_WAIT_MS.start(),
             });
         }
-        for link in before {
+        for link in &before {
             println!("Radio: no longer paired with relay {}", link.config.peer);
         }
+        before.iter().any(|link| link.config.role == Role::Remote)
     }
 
-    /// Remote: take a packet from the bridge and answer it. Returns whether it was one.
+    /// Take a packet that arrived unasked. Returns whether it belongs to a link.
     async fn link_packet(&mut self, d: &Device, packet: &Packet) -> RadioResult<bool> {
+        self.hear_news(packet, None);
         // A remote relay has this one pairing.
         let Some(link) = self.links.first_mut() else {
             return Ok(false);
         };
         let Side::Remote(remote) = &mut link.end else {
-            return Ok(false);
+            return Ok(is_link_packet(&packet.bytes));
         };
         if link.report.lose(&link.config) {
             return Ok(true);
         }
         let power_dbm = link.config.power_dbm;
-        let revision = d.with(|r| r.radio_revision());
-        let held = match link.held {
-            Some((at, digest)) if at == revision => digest,
-            _ => {
-                let digest = d.with(|r| r.radio_digest());
-                link.held = Some((revision, digest));
-                digest
-            }
-        };
-        let heard = remote.packet(&packet.bytes, packet.signal, held, nonce());
-        if let Some(clock) = remote.clock.take() {
-            set_clock(d, clock);
-        }
-        let answer = match heard {
+        let address = station_address(d);
+        let heard = remote.packet(&packet.bytes, packet.signal, nonce());
+        let answers = match heard {
             // Pieces that need no answer end here as well, and so do packets for other remote relays.
-            Heard::Nothing => return Ok(packet.bytes.first() == Some(&PACKET_KIND)),
-            Heard::Answer(answer) => answer,
-            Heard::Content(record) => {
+            Heard::Nothing => return Ok(is_link_packet(&packet.bytes)),
+            Heard::Answer(answers) => answers,
+            Heard::Check(check) => {
+                if let Some(clock) = check.clock {
+                    set_clock(d, clock);
+                }
+                let (held, news) = d.with(|r| {
+                    let news = r.reports_checked((check.fresh, check.taken), address, utc_ms());
+                    (r.records_held(&check.records), news)
+                });
+                link.report.reports += u32::from(check.taken);
+                remote.status(held, news, vitals(), packet.signal).into_iter().collect()
+            }
+            Heard::Record(record) => {
                 let bytes = record.len();
                 let accepted = store(d, record);
                 println!(
-                    "Radio: content of {bytes} bytes {}",
+                    "Radio: record of {bytes} bytes {}",
                     if accepted { "stored" } else { "refused" }
                 );
                 link.report.stored += u32::from(accepted);
-                let Some(answer) = remote.stored(accepted, packet.signal) else {
-                    return Ok(true);
-                };
-                answer
+                let news = d.with(|r| r.reports_waiting(address, utc_ms()));
+                remote.stored(accepted, news, packet.signal).into_iter().collect()
+            }
+            Heard::Pull => {
+                let (bundle, more) = d.with(|r| r.reports_bundle(address, utc_ms()));
+                remote.offer(&bundle, more)
             }
         };
         link.report.exchanges += 1;
+        d.status.bridge_heard.store(true, Relaxed);
         link.report.last = Some(millis());
         link.report.state = "connected";
         link.report.heard = Some(packet.signal);
+        link.news_at = millis() + NEWS_QUIET_MS;
+        link.news_wait = *NEWS_WAIT_MS.start();
         wait(ANSWER_DELAY_MS);
-        self.send(&answer, power_dbm).await?;
+        for answer in answers {
+            self.send(&answer, power_dbm).await?;
+        }
         Ok(true)
     }
 
-    /// Bridge: bring one remote relay up to date, if the content changed or a check is due. Returns whether there was
+    /// Bridge: whether `packet` is news from a remote relay other than the one at `asked`, which is then checked soon.
+    fn hear_news(&mut self, packet: &Packet, asked: Option<usize>) {
+        for (at, link) in self.links.iter_mut().enumerate() {
+            if let Side::Bridge(bridge) = &mut link.end
+                && asked != Some(at)
+                && bridge.unasked(&packet.bytes)
+            {
+                link.report.heard = Some(packet.signal);
+                link.schedule.at(0);
+            }
+        }
+    }
+
+    /// Remote: knock after a start, and tell the bridge about urgent news, so that it asks before its next regular
+    /// check.
+    async fn tell_news(&mut self, d: &Device) -> RadioResult<()> {
+        let Some(link) = self.links.first_mut() else {
+            return Ok(());
+        };
+        let Side::Remote(remote) = &mut link.end else {
+            return Ok(());
+        };
+        let now = millis();
+        if now < link.news_at {
+            return Ok(());
+        }
+        link.news_at = now + NEWS_LOOK_MS;
+        let address = station_address(d);
+        let packet = match remote.knock(nonce()) {
+            Some(knock) => Some(knock),
+            None if d.with(|r| r.reports_urgent(address, utc_ms())) => remote.news(),
+            None => None,
+        };
+        let Some(packet) = packet else {
+            return Ok(());
+        };
+        link.news_at = now + link.news_wait;
+        link.news_wait = (link.news_wait * 2).min(*NEWS_WAIT_MS.end());
+        let power_dbm = link.config.power_dbm;
+        self.send(&packet, power_dbm).await
+    }
+
+    /// Bridge: bring one remote relay up to date, if its records changed or a check is due. Returns whether there was
     /// anything to do.
     async fn exchange(&mut self, d: &Device) -> RadioResult<bool> {
-        if !self.links.iter().any(|link| matches!(link.end, Side::Bridge(_))) {
-            return Ok(false);
-        }
-        let revision = d.with(|r| r.radio_revision());
         let now = millis();
-        let ranks = self.links.iter().enumerate();
-        let next = ranks.filter_map(|(at, link)| Some((link.schedule.rank(revision, now)?, at)));
-        let Some((_, at)) = next.min() else {
+        let mut next = None;
+        for (at, link) in self.links.iter().enumerate() {
+            let Side::Bridge(bridge) = &link.end else {
+                return Ok(false);
+            };
+            let revision = d.with(|r| r.remote_revision(bridge.remote()));
+            let rank = link.schedule.rank(revision, now).map(|rank| (rank, at, revision));
+            next = [next, rank].into_iter().flatten().min();
+        }
+        let Some((_, at, revision)) = next else {
             return Ok(false);
         };
         let link = &mut self.links[at];
         let Side::Bridge(bridge) = &mut link.end else {
             return Ok(false);
         };
-        let Some(outgoing) = d.with(|r| r.radio_content(bridge.remote())) else {
-            link.report.state = "nothing to send";
-            // Look again soon; that costs no airtime.
-            link.schedule.at(now + 1000);
-            return Ok(false);
-        };
-        let bytes = outgoing.record.len();
+        let remote = bridge.remote();
+        let records = d.with(|r| r.remote_records(remote, seconds()));
         link.schedule.begin(now);
-        bridge.begin(outgoing, nonce());
+        bridge.begin(records, nonce());
         let end = self.converse(d, at).await?;
         let took = millis() - now;
         let link = &mut self.links[at];
@@ -749,24 +849,50 @@ impl Radio {
         let (report, peer) = (&mut link.report, &link.config.peer);
         report.exchanges += 1;
         match end {
-            End::Same | End::Stored => {
+            End::Same | End::Stored | End::Refused => {
                 report.last = Some(millis());
-                report.state = "in sync";
-                if end == End::Stored {
-                    report.stored += 1;
-                    (report.bytes, report.took) = (bytes, took);
-                    println!("Radio: relay {peer} stored {bytes} bytes after {took} ms");
+                report.state = if end == End::Refused { "refused" } else { "in sync" };
+                if end != End::Same {
+                    report.stored += u32::from(end == End::Stored);
+                    report.took = took;
+                    println!(
+                        "Radio: relay {peer} {} records after {took} ms",
+                        if end == End::Stored { "stored" } else { "refused" }
+                    );
                 }
             }
-            End::Refused | End::NoAnswer => {
+            End::NoAnswer => {
                 report.failed += 1;
-                report.state = if end == End::Refused { "refused" } else { "no answer" };
-                eprintln!("Radio: relay {peer}: {} after {took} ms", report.state);
+                report.state = "no answer";
+                eprintln!("Radio: relay {peer}: no answer after {took} ms");
             }
         }
-        if let Side::Bridge(bridge) = &link.end {
-            (report.repeats, report.handshakes, report.peer_heard) = (bridge.repeats, bridge.handshakes, bridge.heard);
+        let Side::Bridge(bridge) = &mut link.end else {
+            return Ok(true);
+        };
+        (report.repeats, report.handshakes, report.peer_heard) = (bridge.repeats, bridge.handshakes, bridge.heard);
+        report.version = bridge.version;
+        let (bundle, more) = bridge.bundle.take().unzip();
+        if let Some(bundle) = &bundle {
+            report.reports += 1;
+            println!("Radio: relay {peer} reported {} bytes, {took} ms in all", bundle.len());
         }
+        if more == Some(true) || std::mem::take(&mut bridge.urgent) {
+            link.schedule.at(0);
+        }
+        let heard = report.heard.map(|signal| hopaganda_proto::managed::LinkStatus {
+            bridge: d.id.parse().unwrap_or(DeviceId([0; 6])),
+            rssi_dbm: signal.rssi_dbm,
+            snr_quarters: signal.snr_quarters,
+            interval_s: link.config.interval_s,
+        });
+        let exchange = Exchange {
+            end,
+            vitals: bridge.vitals,
+            heard,
+            bundle,
+        };
+        d.with(|r| r.remote_heard(remote, exchange, utc_ms()));
         Ok(true)
     }
 
@@ -799,6 +925,7 @@ impl Radio {
                                     link.report.heard = Some(packet.signal);
                                     break;
                                 }
+                                self.hear_news(&packet, Some(at));
                             }
                             None if millis() >= end => {
                                 bridge.timeout();
@@ -845,16 +972,36 @@ fn set_clock(d: &Device, clock: Clock) {
     }
 }
 
+/// The relay's IPv4 address on its own Wi-Fi, if it has any.
+fn station_address(d: &Device) -> Option<std::net::Ipv4Addr> {
+    match *d.status.address.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(std::net::IpAddr::V4(address)) => Some(address),
+        _ => None,
+    }
+}
+
+fn vitals() -> Vitals {
+    let kib = |bytes: usize| u16::try_from(bytes / 1024).unwrap_or(u16::MAX);
+    unsafe {
+        Vitals {
+            uptime_s: seconds() as u32,
+            heap_free: kib(sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL)),
+            heap_min: kib(sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL)),
+            psram_free: kib(sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM)),
+        }
+    }
+}
+
 fn nonce() -> Nonce {
     let mut nonce = Nonce::default();
     unsafe { sys::esp_fill_random(nonce.as_mut_ptr().cast(), nonce.len()) };
     nonce
 }
 
-/// Have the main task store content and wait for it. Returns whether it was accepted.
+/// Have the main task store a record and wait for it. Returns whether it was accepted.
 fn store(d: &Device, record: Vec<u8>) -> bool {
     let inbox = || d.status.radio_inbox.lock().unwrap_or_else(|e| e.into_inner());
-    *inbox() = Inbox::Content(record);
+    *inbox() = Inbox::Record(record);
     let end = millis() + 5000;
     while millis() < end {
         wait(5);
@@ -933,7 +1080,10 @@ async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me
         }
         let links = d.status.radio_links.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(links) = links {
-            radio.pair(me, links);
+            if radio.pair(me, links) {
+                d.status.bridge_heard.store(false, Relaxed);
+            }
+            d.status.pairing_changed.store(true, Relaxed);
             reported = 0;
         }
         if let Some(packet) = radio.receive(IDLE_MS).await? {
@@ -977,6 +1127,7 @@ async fn serve(d: &Device, radio: &mut Radio, commands: &Receiver<RadioTest>, me
         if radio.exchange(d).await? {
             reported = 0;
         }
+        radio.tell_news(d).await?;
         if millis() >= reported + 5000 || reported == 0 {
             reported = millis();
             let state = if radio.respond.is_some() {
