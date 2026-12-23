@@ -128,7 +128,7 @@ cargo +stable clippy --locked --target "$host" --all-targets -- -D warnings
    For a stolen relay, revoke the original managed device and commission a new identity with fresh credentials.
    Pair the displays again. Use identity takeover for failed hardware that is still in custody.
 
-   BOOT held for three seconds asks for LoRa pairing; shorter presses do nothing. Held during power-up or reset it
+   BOOT held for three seconds asks for LoRa pairing; a shorter press asks the relays paired over LoRa to answer now. Held during power-up or reset it
    starts the chip's download mode instead.
    On a disposable unit, hold USER ten seconds, release, then press and release again within eight seconds to
    confirm reset. Waiting cancels. Rejoin the setup AP, set a temporary admin token and restore the original

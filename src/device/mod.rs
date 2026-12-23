@@ -165,6 +165,8 @@ struct Status {
     tls_probe: Mutex<serde_json::Value>,
     /// The LoRa radio's state and latest link test, and the way to start one.
     radio: Mutex<radio::Report>,
+    /// BOOT was pressed: ask the radio task to hear from the paired relays now.
+    radio_ask: AtomicBool,
     /// Ask the board task to reset the radio.
     radio_reset: AtomicBool,
     /// Ask the board task to hold the radio in reset.

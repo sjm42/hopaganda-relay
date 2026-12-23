@@ -13,6 +13,10 @@
 //! urgent news may say so at any time, which makes the bridge check at once. One that just started has no session to
 //! say anything in. It knocks, so that the bridge starts one without waiting for its next check.
 //!
+//! Each end tells the other how it is heard: the remote relay in its answers, the bridge at the end of a check. The
+//! bridge last heard the remote relay some time ago, unless that asked for the check, so it adds the age. Remote relays
+//! up to 2.2.0 ignore what follows the records.
+//!
 //! A bridge is always updated before its remote relays, so a bridge has to understand every version of the link since
 //! [`VERSION`] 2, and a remote relay only its own. The hello therefore keeps its form for good, and the welcome says
 //! which version the remote relay speaks.
@@ -23,7 +27,7 @@
 //! data     a3 session(2) counter(2) encrypted tag(8)
 //! knock    a4 bridge(6) remote(6) nonce(8) version tag(8)
 //!
-//! check    01 exchange taken clock(8) (stream digest(8))*
+//! check    01 exchange taken clock(8) (stream digest(8))* (signal(3) minutes)
 //! status   81 exchange held news vitals(10) signal(3)
 //! piece    02 transfer index count bytes
 //! ack      82 transfer have(4) result news signal(3)
@@ -448,6 +452,29 @@ fn signal(bytes: &[u8]) -> Option<Signal> {
     })
 }
 
+/// A signal and how many minutes ago it was measured, 255 at most.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Aged {
+    pub signal: Signal,
+    pub minutes: u8,
+}
+
+impl Aged {
+    const LEN: usize = 4;
+
+    fn bytes(self) -> [u8; Self::LEN] {
+        let [low, high, snr] = signal_bytes(self.signal);
+        [low, high, snr, self.minutes]
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let (heard, &[minutes, ..]) = bytes.split_at_checked(3)? else {
+            return None;
+        };
+        signal(heard).map(|signal| Self { signal, minutes })
+    }
+}
+
 /// The bridge's clock, sent with every check: a remote relay without Wi-Fi has no other, and its displays need one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Clock {
@@ -641,6 +668,8 @@ pub struct Bridge {
     pub handshakes: u32,
     /// How the remote relay last heard this one, and how it does.
     pub heard: Option<Signal>,
+    /// How this relay last heard the remote one, to tell it with the next check.
+    pub hears: Option<Aged>,
     pub vitals: Option<Vitals>,
 }
 
@@ -673,6 +702,7 @@ impl Bridge {
             repeats: 0,
             handshakes: 0,
             heard: None,
+            hears: None,
             vitals: None,
         })
     }
@@ -805,12 +835,15 @@ impl Bridge {
                 let records = self.records.iter().take(8);
                 let records = records.flat_map(|r| [&[r.stream as u8][..], &r.digest].concat());
                 let records: Vec<u8> = records.collect();
+                let hears = self.hears.map(Aged::bytes);
+                let hears = hears.as_ref().map_or(&[][..], |bytes| bytes);
                 let clock = clock.map_or([0; Clock::LEN], |mut clock| {
                     // The time when the packet will have arrived.
-                    clock.utc_ms += airtime_us(HEADER + 3 + Clock::LEN + records.len() + TAG) / 1000;
+                    let len = HEADER + 3 + Clock::LEN + records.len() + hears.len() + TAG;
+                    clock.utc_ms += airtime_us(len) / 1000;
                     clock.bytes()
                 });
-                self.seal(&[&[CHECK, self.number, self.taken][..], &clock, &records].concat())
+                self.seal(&[&[CHECK, self.number, self.taken][..], &clock, &records, hears].concat())
             }
             State::Piece(_) if self.waiting => Step::Listen(answer_ms(HEADER + 11 + TAG) + STORE_MS),
             State::Piece(at) => {
@@ -985,6 +1018,8 @@ pub struct Check {
     /// The bridge's clock when the packet arrived.
     pub clock: Option<Clock>,
     pub records: Vec<(Option<Stream>, Digest)>,
+    /// How the bridge last heard this relay, if it says.
+    pub hears: Option<Aged>,
 }
 
 /// What the remote relay's end makes of a packet.
@@ -1061,6 +1096,7 @@ impl Remote {
         match plain.as_slice() {
             [CHECK, number, taken, rest @ ..] if rest.len() >= Clock::LEN => {
                 let (clock, records) = rest.split_at(Clock::LEN);
+                let (records, hears) = records.as_chunks::<9>();
                 self.check = *number;
                 // Transfer numbers come round again.
                 (self.assembly, self.result) = (None, None);
@@ -1069,9 +1105,8 @@ impl Remote {
                     fresh,
                     taken,
                     clock: Clock::parse(clock),
+                    hears: Aged::parse(hears),
                     records: records
-                        .as_chunks::<9>()
-                        .0
                         .iter()
                         .map(|&[stream, a, b, c, d, e, f, g, h]| (Stream::parse(stream), [a, b, c, d, e, f, g, h]))
                         .take(8)
@@ -1171,6 +1206,70 @@ impl Remote {
     /// The packet that asks the bridge to start a session; none once there is one. `nonce` must be random.
     pub fn knock(&self, nonce: Nonce) -> Option<Vec<u8>> {
         self.session.is_none().then(|| self.pair.knock(&nonce, VERSION))
+    }
+
+    /// The packet that asks the bridge to check now, for somebody who waits for it. The bridge may have lost the
+    /// session, so the `last` try starts a new one. That makes this relay report everything again.
+    pub fn call(&mut self, last: bool, nonce: Nonce) -> Vec<u8> {
+        let news = if last { None } else { self.news() };
+        news.unwrap_or_else(|| self.pair.knock(&nonce, VERSION))
+    }
+}
+
+/// Somebody at the remote relay wants to hear from the bridge now: ask it a few times.
+#[derive(Default, Debug)]
+pub struct Asking {
+    /// Packets sent, and when to go on: uptime in milliseconds.
+    tries: u8,
+    at: Option<u64>,
+}
+
+/// What to do about it.
+#[derive(PartialEq, Debug)]
+pub enum AskStep {
+    Nothing,
+    /// Send the packet from [`Remote::call`]; whether it is the last one.
+    Send(bool),
+    /// The bridge did not answer.
+    GiveUp,
+}
+
+impl Asking {
+    const TRIES: u8 = 3;
+    /// Long enough for the bridge to start a session and check.
+    const WAIT_MS: u64 = 4000;
+
+    pub fn active(&self) -> bool {
+        self.at.is_some()
+    }
+
+    pub fn start(&mut self, now: u64) {
+        if !self.active() {
+            *self = Self {
+                tries: 0,
+                at: Some(now),
+            };
+        }
+    }
+
+    /// The bridge sent something. It is done once that was a check, else give it time to go on.
+    pub fn heard(&mut self, checked: bool, now: u64) {
+        if self.active() {
+            self.at = (!checked).then_some(now + Self::WAIT_MS);
+        }
+    }
+
+    pub fn poll(&mut self, now: u64) -> AskStep {
+        if self.at.is_none_or(|at| now < at) {
+            return AskStep::Nothing;
+        }
+        if self.tries == Self::TRIES {
+            self.at = None;
+            return AskStep::GiveUp;
+        }
+        self.tries += 1;
+        self.at = Some(now + Self::WAIT_MS);
+        AskStep::Send(self.tries == Self::TRIES)
     }
 }
 

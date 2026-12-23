@@ -321,7 +321,8 @@ impl Screen {
     }
 
     /// BOOT pairs this relay with a bridge over LoRa: hold it for three seconds, then press it once more to say that an
-    /// antenna is attached. Held during the pairing it ends that. Shorter presses do nothing at all.
+    /// antenna is attached. Held during the pairing it ends that. A shorter press asks the paired relays to answer now
+    /// and does nothing without any: it never starts the radio.
     fn boot(&mut self, down: bool, now: u64, d: &Device) {
         let changed = self.boot.changed(down, now);
         if changed && self.boot.pressed {
@@ -334,6 +335,11 @@ impl Screen {
                     self.refuse(e, now);
                 }
             }
+        }
+        if changed && !self.boot.pressed && !self.boot_done && d.can_ask_radio(now) {
+            self.awake = now;
+            d.status.radio_ask.store(true, Relaxed);
+            println!("BOOT: asking the paired relays over LoRa");
         }
         if !self.boot.pressed || self.boot_done || now - self.boot.began < BOOT_HOLD_MS {
             return;
@@ -432,18 +438,19 @@ impl Screen {
             };
             let plural = if count == 1 { "" } else { "s" };
             let ble = if s.ble.load(Relaxed) { "" } else { ", no BLE" };
+            let link = s.radio.lock().unwrap_or_else(|e| e.into_inner()).screen();
             if let Some(bridge) = bridge {
-                let link = if s.bridge_heard.load(Relaxed) {
-                    "LoRa to"
-                } else {
-                    "Looking for"
-                };
-                let bridge = bridge.peer.get(6..).unwrap_or_default().to_owned();
-                let waits = waits.map_or(mode.into(), |wifi| format!("\n\nFirmware waits for\n{}", wifi.ssid));
-                format!("Hopaganda {VERSION}\n{suffix}\n{link} {bridge}\n{count} display{plural}{ble}{waits}")
+                let link = link.unwrap_or_else(|| format!("Looking for {}", bridge.peer.get(6..).unwrap_or_default()));
+                // Eight lines are all there is.
+                let waits = waits.map_or(mode.into(), |wifi| format!("\nFirmware waits for\n{}", wifi.ssid));
+                format!("Hopaganda {VERSION}\n{suffix}\n{link}\n{count} display{plural}{ble}{waits}")
             } else {
+                let mode = match link {
+                    Some(link) => format!("\n{link}{}", mode.replacen('\n', "", 1)),
+                    None => mode.into(),
+                };
                 format!(
-                    "Hopaganda {VERSION}\n{suffix}\n{}\n{} dBm\nMQTT {}\n{count} display{plural}{ble}{mode}",
+                    "Hopaganda {VERSION}\n{suffix}\n{}\nWi-Fi {} dBm\nMQTT {}\n{count} display{plural}{ble}{mode}",
                     d.ip(),
                     s.rssi.load(Relaxed),
                     if s.online.load(Relaxed) { "online" } else { "offline" },
@@ -461,6 +468,11 @@ impl Screen {
 }
 
 impl Device {
+    /// Whether there are paired relays to ask over LoRa and the radio may.
+    fn can_ask_radio(&self, now: u64) -> bool {
+        self.with(|r| r.radio_enabled() && !r.radio_links().is_empty() && !r.radio_pairing_open(now))
+    }
+
     /// What a remote relay shows whoever came with the Service Wi-Fi.
     fn visit_screen(&self) -> Option<String> {
         /// How long "done" stays: as long as the relay stays connected after the last download. After a restart into

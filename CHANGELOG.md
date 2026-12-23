@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.3.0 (2026-12-23)
+
+- **LoRa signal in both directions.** The OLED of a remote relay shows how it hears its bridge and how the bridge hears
+  it, in dBm and SNR, each with its age. It used to say **LoRa to** the bridge even long after the link was lost. A
+  bridge shows the signal of its remote relay, or how many of several answer. The page and Politburo have both too.
+- **A short press of BOOT measures it now**, on either relay. A remote relay asks its bridge up to three times in 12
+  seconds, then shows **No answer** with the last values. Politburo hears of the contact at once. It does nothing on a
+  relay that is not paired over LoRa and never starts the radio.
+- A bridge tells its remote relays how it hears them, in 4 bytes at the end of each check. Remote relays of 2.2.0 ignore
+  them. Politburo of 2.2.0 refuses the new values: update Politburo first.
+
 ## 2.2.0 (2026-12-23)
 
 - The display lists on the page and in Politburo say since when a display runs on battery and when its battery was last

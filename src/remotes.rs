@@ -334,6 +334,8 @@ pub struct Exchange {
     pub end: End,
     pub vitals: Option<Vitals>,
     pub heard: Option<LinkStatus>,
+    /// The remote relay asked for it, so Politburo hears of it at once.
+    pub asked: bool,
     pub bundle: Option<Vec<u8>>,
 }
 
@@ -550,6 +552,7 @@ impl<S: Store> Relay<S> {
             remote.vitals = exchange.vitals.or(remote.vitals);
             remote.heard = exchange.heard.or(remote.heard);
             remote.observed_ms = utc_ms;
+            remote.fresh |= exchange.asked;
         }
         if let Some(bundle) = exchange.bundle {
             remote.take_reports(&bundle);

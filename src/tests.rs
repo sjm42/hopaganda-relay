@@ -3292,8 +3292,8 @@ mod lora_link {
     use super::*;
     use crate::{
         lora::{
-            self, Bridge, Clock, Digest, End, Heard, LinkConfig, MAX_PIECE, MAX_REMOTES, Outgoing, Remote, Schedule,
-            Step, Stream, Vitals, unpack,
+            self, Aged, AskStep, Asking, Bridge, Clock, Digest, End, Heard, LinkConfig, MAX_PIECE, MAX_REMOTES,
+            Outgoing, Remote, Schedule, Step, Stream, Vitals, unpack,
         },
         radio::{MAX_PACKET, Signal},
     };
@@ -3331,6 +3331,8 @@ mod lora_link {
         /// The bridge's clock, and how it arrived.
         clock: Option<Clock>,
         heard_clock: Option<Clock>,
+        /// How the bridge last heard the remote relay, as that learned it.
+        home: Option<Aged>,
     }
 
     impl World {
@@ -3350,6 +3352,7 @@ mod lora_link {
                 nonce: 0,
                 clock: None,
                 heard_clock: None,
+                home: None,
             }
         }
 
@@ -3376,6 +3379,7 @@ mod lora_link {
                         self.reports.remove(0);
                     }
                     self.heard_clock = check.clock;
+                    self.home = check.hears;
                     let held = check.records.iter().enumerate();
                     let held = held.filter(|(_, (s, d))| s.is_some_and(|s| self.held.contains(&(s, *d))));
                     let held = held.fold(0, |bits, (at, _)| bits | 1 << at);
@@ -3777,6 +3781,105 @@ mod lora_link {
     }
 
     #[test]
+    fn each_end_learns_how_the_other_hears_it() {
+        let mut w = World::new(0);
+        let eight: Vec<_> = (1..=8).map(record).collect();
+        let records = [Stream::Mirror, Stream::Config, Stream::Content, Stream::Displays];
+        let records: Vec<_> = records.into_iter().zip(eight.iter().map(Vec::as_slice)).collect();
+        // Nothing to tell yet, as from a bridge of 2.2.0.
+        assert_eq!(w.exchange(&records), End::Stored);
+        assert_eq!((w.home, w.bridge.heard), (None, Some(HEARD)));
+        let hears = Aged {
+            signal: Signal {
+                rssi_dbm: -121,
+                snr_quarters: -30,
+            },
+            minutes: 5,
+        };
+        w.bridge.hears = Some(hears);
+        // The records are found as before.
+        assert_eq!(w.exchange(&records), End::Same);
+        assert_eq!(w.home, Some(hears));
+    }
+
+    #[test]
+    fn a_pressed_button_asks_three_times() {
+        let mut asking = Asking::default();
+        assert_eq!(asking.poll(1000), AskStep::Nothing);
+        asking.start(1000);
+        assert_eq!(asking.poll(1000), AskStep::Send(false));
+        // Pressing again meanwhile changes nothing.
+        asking.start(2000);
+        assert_eq!(asking.poll(2000), AskStep::Nothing);
+        assert_eq!(asking.poll(5000), AskStep::Send(false));
+        assert_eq!(asking.poll(9000), AskStep::Send(true));
+        // The bridge starts a session: give it time to check.
+        asking.heard(false, 12_000);
+        assert_eq!(asking.poll(13_000), AskStep::Nothing);
+        asking.heard(true, 14_000);
+        assert!(!asking.active());
+        assert_eq!(asking.poll(99_000), AskStep::Nothing);
+
+        asking.start(100_000);
+        for (at, last) in [(100_000, false), (104_000, false), (108_000, true)] {
+            assert_eq!(asking.poll(at), AskStep::Send(last));
+        }
+        assert_eq!(asking.poll(112_000), AskStep::GiveUp);
+        assert!(!asking.active());
+    }
+
+    #[test]
+    fn the_last_call_works_without_a_common_session() {
+        let mut w = World::new(0);
+        assert_eq!(w.sync(&record(9)), End::Stored);
+        assert!(w.bridge.unasked(&w.remote.call(false, [5; 8])));
+        // The bridge restarted: it cannot read the news of the old session, but understands a knock.
+        w.bridge = Bridge::new(BRIDGE, &link("bridge", REMOTE, "a7")).unwrap();
+        assert!(!w.bridge.unasked(&w.remote.call(false, [6; 8])));
+        assert!(w.bridge.unasked(&w.remote.call(true, [7; 8])));
+        assert_eq!(w.sync(&record(9)), End::Same);
+        assert!(w.bridge.unasked(&w.remote.call(false, [8; 8])));
+    }
+
+    #[test]
+    fn the_oled_shows_both_directions_of_the_link() {
+        use crate::radio::{LinkState::*, bridge_link_line, remote_link_lines};
+        let signal = |rssi_dbm, snr_quarters| Signal { rssi_dbm, snr_quarters };
+        let (here, home) = (signal(-97, 17), signal(-101, -39));
+        let show = |state, here, home| remote_link_lines(state, "334455", here, home);
+        assert_eq!(show(Waiting, None, None), "Looking for 334455");
+        assert_eq!(show(Asking, None, None), "Asking 334455");
+        assert_eq!(show(Silent, None, None), "No answer: 334455");
+        assert_eq!(
+            show(Answers, Some((here, 3)), Some((home, 303))),
+            "LoRa 334455  dBm  SNR\nHere now     -97    4\nHome 5 min  -101  -10"
+        );
+        // A bridge of 2.2.0 does not say how it hears this relay.
+        assert_eq!(
+            show(Asking, Some((here, 7300)), None),
+            "Asking...    dBm  SNR\nHere 2 h     -97    4"
+        );
+        let longest = (signal(-127, -80), 59 * 60 + 59);
+        for state in [Waiting, Asking, Answers, Silent] {
+            for text in [
+                show(state, None, None),
+                show(state, Some(longest), Some((home, u64::MAX))),
+            ] {
+                assert!(text.lines().all(|line| line.len() <= 21), "{text}");
+                assert!(text.lines().count() <= 3);
+            }
+        }
+        assert_eq!(bridge_link_line(&[]), None);
+        let one = |state, heard| bridge_link_line(&[(state, heard)]).unwrap();
+        assert_eq!(one(Waiting, None), "LoRa waiting");
+        assert_eq!(one(Answers, Some(here)), "LoRa -97 dBm 4 dB");
+        assert_eq!(one(Silent, Some(here)), "LoRa no answer");
+        assert_eq!(one(Asking, Some(here)), "LoRa asking...");
+        let several = [(Answers, Some(here)), (Silent, Some(home)), (Answers, Some(home))];
+        assert_eq!(bridge_link_line(&several).unwrap(), "LoRa 2 of 3");
+    }
+
+    #[test]
     fn a_relay_that_started_knocks_and_gets_a_session_at_once() {
         let mut w = World::new(0);
         let knock = w.remote.knock([5; 8]).unwrap();
@@ -4087,6 +4190,8 @@ mod remote_relays {
         ends: (Bridge, Remote),
         nonce: u8,
         now: u64,
+        /// The remote relay asked for the exchanges.
+        asked: bool,
     }
 
     fn pair(site: &mut (Relay<Memory>, Relay<Memory>), key: &str) -> (Bridge, Remote) {
@@ -4163,6 +4268,7 @@ mod remote_relays {
                 ends,
                 nonce: 0,
                 now: 100,
+                asked: false,
             };
             site.bridge.remotes_session(true);
             site
@@ -4193,12 +4299,15 @@ mod remote_relays {
                             bridge: ID,
                             rssi_dbm: -97,
                             snr_quarters: 10,
+                            remote_rssi_dbm: self.ends.0.heard.map(|s| s.rssi_dbm),
+                            remote_snr_quarters: self.ends.0.heard.map(|s| s.snr_quarters),
                             interval_s: 300,
                         };
                         let exchange = Exchange {
                             end,
                             vitals: self.ends.0.vitals,
                             heard: Some(heard),
+                            asked: self.asked,
                             bundle,
                         };
                         self.bridge.remote_heard(REMOTE, exchange, self.now, Some(utc_ms));
@@ -4600,6 +4709,23 @@ mod remote_relays {
     }
 
     #[test]
+    fn politburo_hears_at_once_of_a_contact_somebody_asked_for() {
+        let mut site = Site::enrolled();
+        site.talk();
+        site.published();
+        // Nothing new: the status waits for the heartbeat.
+        site.talk();
+        assert!(!site.topics().contains(&"status".into()));
+        site.asked = true;
+        site.talk();
+        let status: RelayStatus = report(&site.published(), "status");
+        assert_eq!(status.observed_ms, Some((UTC + site.now) * 1000));
+        let link = status.link.unwrap();
+        assert_eq!((link.rssi_dbm, link.snr_quarters), (-97, 10));
+        assert_eq!((link.remote_rssi_dbm, link.remote_snr_quarters), (Some(-95), Some(12)));
+    }
+
+    #[test]
     fn a_rejected_display_is_removed_from_the_remote_relay() {
         let mut site = Site::enrolled();
         super::display_link::enroll_remote_display(&mut site.remote, DISPLAY);
@@ -4898,6 +5024,7 @@ mod remote_relays {
             end: End::NoAnswer,
             vitals: None,
             heard: None,
+            asked: false,
             bundle: None,
         };
         for _ in 0..2 {

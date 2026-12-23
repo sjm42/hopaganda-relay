@@ -88,6 +88,78 @@ pub struct Signal {
     pub snr_quarters: i8,
 }
 
+impl Signal {
+    pub fn snr_db(self) -> f32 {
+        f32::from(self.snr_quarters) / 4.0
+    }
+}
+
+/// How the link to another relay is doing, for the OLED.
+#[derive(PartialEq, Debug, Copy, Clone)]
+pub enum LinkState {
+    /// Nothing heard since the start.
+    Waiting,
+    Asking,
+    Answers,
+    Silent,
+}
+
+/// `now`, `5 min`, `3 h` or `9 d`.
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..60 => "now".into(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86_400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", (seconds / 86_400).min(99)),
+    }
+}
+
+/// What a remote relay's OLED shows about its bridge, three lines of 21 characters at most: how it hears the bridge and
+/// how the bridge hears it, each with its age in seconds.
+pub fn remote_link_lines(
+    state: LinkState,
+    bridge: &str,
+    here: Option<(Signal, u64)>,
+    home: Option<(Signal, u64)>,
+) -> String {
+    let Some(here) = here else {
+        return match state {
+            LinkState::Asking => format!("Asking {bridge}"),
+            LinkState::Silent => format!("No answer: {bridge}"),
+            _ => format!("Looking for {bridge}"),
+        };
+    };
+    let title = match state {
+        LinkState::Asking => "Asking...".into(),
+        LinkState::Silent => "No answer".into(),
+        _ => format!("LoRa {bridge}"),
+    };
+    let mut lines = format!("{title:<11}  dBm  SNR");
+    for (name, value) in [("Here", Some(here)), ("Home", home)] {
+        if let Some((signal, seconds)) = value {
+            let name = format!("{name} {}", age(seconds));
+            lines += &format!("\n{name:<11}{:>5}{:>5.0}", signal.rssi_dbm, signal.snr_db());
+        }
+    }
+    lines
+}
+
+/// What a bridge's OLED shows about its remote relays, one line.
+pub fn bridge_link_line(links: &[(LinkState, Option<Signal>)]) -> Option<String> {
+    let asking = links.iter().any(|(state, _)| *state == LinkState::Asking);
+    let answers = links.iter().filter(|(state, _)| *state == LinkState::Answers).count();
+    Some(match links {
+        [] => return None,
+        _ if asking => "LoRa asking...".into(),
+        [(LinkState::Answers, Some(signal))] => {
+            format!("LoRa {} dBm {:.0} dB", signal.rssi_dbm, signal.snr_db())
+        }
+        [(LinkState::Silent, _)] => "LoRa no answer".into(),
+        [_] => "LoRa waiting".into(),
+        _ => format!("LoRa {answers} of {}", links.len()),
+    })
+}
+
 /// One link test packet, padded with a known pattern to the size under test. Unauthenticated: it carries nothing but
 /// the measurement.
 #[derive(PartialEq, Debug, Copy, Clone)]

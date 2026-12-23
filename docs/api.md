@@ -68,7 +68,9 @@ credentials on an untrusted network.
   usual. While it is standalone it sends its own default content. Each check also carries the bridge's time and UTC
   offset: a remote relay goes by that time unless an NTP server answered it in the last three hours, and by that
   offset if it has no time zone of its own. A remote relay stores that content as its default, over anything set there
-  locally. Status shows each link under `radio.links`. A relay that Politburo manages can be a bridge, but not a
+  locally. Status shows each link under `radio.links`: `heard_dbm_db` is the signal and SNR of the other relay here,
+  `peer_heard_dbm_db` those of this relay there, each with its age in seconds (`heard_s_ago`, `peer_heard_s_ago`).
+  **A short press of BOOT** on either relay measures both anew, and the OLED shows them. A relay that Politburo manages can be a bridge, but not a
   remote relay.
 - **Once Politburo manages the bridge, it manages its remote relays too**, each with its own content and settings
   ([how](https://github.com/sjm42/hopaganda-proto/blob/master/docs/enrollment.md#remote-relays-over-lora)). They are

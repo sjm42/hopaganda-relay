@@ -186,7 +186,13 @@ let radioOn = null;
 /** How the link with another relay does, in words. */
 function linkText(link, state) {
   if (!state) return "the radio is starting";
-  const signal = state.heard_dbm_db ? `, ${state.heard_dbm_db[0]} dBm` : "";
+  const level = (value) => `${value[0]} dBm, SNR ${Math.round(value[1])} dB`;
+  // The other end's reception can be older: it comes with the contact after it was measured.
+  const late = (state.peer_heard_s_ago ?? 0) >= (state.last_s_ago ?? 0) + 60;
+  const signal = (state.heard_dbm_db ? ` at ${level(state.heard_dbm_db)}` : "")
+    + (state.peer_heard_dbm_db
+      ? `, hears this relay at ${level(state.peer_heard_dbm_db)}${late ? ` (${ago(state.peer_heard_s_ago)})` : ""}` : "");
+  if (state.asking) return "asking it now";
   if (state.last_s_ago == null) return state.failed ? "does not answer" : "not heard since this relay started";
   const heard = `heard ${ago(state.last_s_ago)}${signal}`;
   if (state.state === "no answer") return `does not answer now, ${heard}`;

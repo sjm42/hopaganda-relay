@@ -36,6 +36,8 @@ hands them to e-paper displays over BLE. It works on its own or managed by
 **LoRa, off by default**
 - **A bridge serves up to 8 remote relays** that have no network, with content, settings, display approvals and backups.
 - **Paired with BOOT and a six-digit code.** The link is encrypted, and each pairing has its own key.
+- **Signal in both directions** on the OLED, the page and in Politburo. A short press of BOOT measures it anew, for a
+  range test with nothing but the relay.
 - **Remote firmware over a Service Wi-Fi,** such as a phone's hotspot, during a visit.
 - Turn LoRa on only with a LoRa antenna attached. Sending without one can damage the radio.
 
@@ -63,6 +65,7 @@ Tests with many displays remain open. Use a trusted network. Administration and 
 | 2.0.0 | New flash layout, once over USB; display firmware kept in flash. Remote relays over LoRa are enrolled through their bridge, send backups over it and fetch firmware over a Service Wi-Fi |
 | 2.1.0 | LoRa pairing with BOOT and a six-digit code, one approval for a bridge and everything behind it, local override of the Wi-Fi, relays and displays on Overview |
 | 2.2.0 | Since when a display runs on battery and when that battery was last full, also over LoRa |
+| 2.3.0 | LoRa signal in both directions on the OLED, the page and in Politburo, measured anew by a short press of BOOT |
 
 ## First demonstration
 
