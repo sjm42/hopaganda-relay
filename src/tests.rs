@@ -909,6 +909,32 @@ mod display_link {
     }
 
     #[test]
+    fn pending_displays_cannot_fetch_managed_settings() {
+        let mut r = admin();
+        enroll(&mut r, PEER);
+        let change = json!({"display":{"profiles":[{"ssid":"Site","password":"site-secret"}]}});
+        assert_eq!(config(&mut r, change).status, 200);
+        let url = super::enrollment::URL.as_bytes();
+        assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+        super::enrollment::enroll(&mut r);
+
+        assert!(offer(&mut r, None, 0, 60).is_none());
+        assert_eq!(
+            request(&mut r, LinkRequest::Settings),
+            LinkResponse::Rejected(Reject::Unsupported)
+        );
+
+        let root = r.managed_broker().unwrap().root.clone();
+        let topic = format!("{root}/relay/{ID}/displays");
+        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 61, None)
+            .unwrap();
+        assert!(offer(&mut r, None, 0, 62).is_some());
+        let profiles = record(&mut r).profiles.unwrap();
+        assert_eq!(profiles[0].ssid, "Site");
+        assert_eq!(profiles[0].password, "site-secret");
+    }
+
+    #[test]
     fn managed_relays_lock_settings_only_on_displays_that_announce_it() {
         let flag = |r: &mut Relay<Memory>, features: u32, uptime: u64| {
             let request = settings_hello(None, 0);
@@ -2431,6 +2457,22 @@ fn ota_requests() {
         Action::Ota(OtaRequest {
             url: "https://192.0.2.1:8443/relay.bin".into(),
             pin: Some([0xab; 32]),
+        })
+    );
+    let http = call(
+        &mut r,
+        "POST",
+        "ota",
+        br#"{"url":"http://192.0.2.1/relay.bin"}"#,
+        ADMIN,
+        false,
+    );
+    assert_eq!(http.status, 202);
+    assert_eq!(
+        http.action,
+        Action::Ota(OtaRequest {
+            url: "http://192.0.2.1/relay.bin".into(),
+            pin: None,
         })
     );
     for good in [
@@ -4922,7 +4964,7 @@ mod remote_relays {
     }
 
     #[test]
-    fn a_remote_relay_removed_in_politburo_keeps_its_content_until_paired_again() {
+    fn a_remote_relay_removed_in_politburo_stays_locked_after_pairing_again() {
         let mut site = Site::enrolled();
         site.bridge.remotes_session(true);
         let removed = site.standing("removed");
@@ -4935,7 +4977,7 @@ mod remote_relays {
         );
         assert_eq!(site.talk(), End::Same);
 
-        // A new pairing is reported at once and can be enrolled.
+        // A new pairing is reported at once. Politburo still returns the revoked identity as removed.
         let mark = |job: &RemotesJob| central::decode::<RemoteList>(&job.body).unwrap().remotes[0].pairing;
         site.bridge.remotes_session(true);
         let old = mark(&site.request().unwrap());
@@ -4944,16 +4986,13 @@ mod remote_relays {
         (site.bridge, site.remote, site.ends) = (relays.0, relays.1, ends);
         assert_eq!(site.talk(), End::Same);
         assert_eq!(site.remote.mode(), Mode::Revoked);
-        let unknown = site.standing("unknown");
-        let (job, _) = site.answered("", 200, &unknown);
+        let (job, _) = site.answered("", 200, &removed);
         assert_ne!(mark(&job), old);
-        let enrolled = site.standing("enrolled");
-        site.answered("/enroll", 200, &enrolled);
-        site.input("config", &config(1_797_724_990_000, "again"));
-        assert_eq!(site.talk(), End::Stored);
+        assert!(site.topics().is_empty() && site.request().is_none());
+        site.talk();
         assert_eq!(
-            (site.remote.mode(), site.remote.state.settings.hostname.as_str()),
-            (Mode::Managed, "again")
+            (site.remote.mode(), shown(&site.remote).as_str()),
+            (Mode::Revoked, "Ahoy")
         );
     }
 

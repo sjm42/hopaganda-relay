@@ -1021,12 +1021,16 @@ impl<S: Store> Relay<S> {
                     data: &bytes[start..end],
                 })
             }
-            LinkRequest::Settings => match self.settings_for(&association) {
-                Some((record, _)) if Features(association.features).has(Features::SETTINGS) => {
+            LinkRequest::Settings => {
+                if approved
+                    && Features(association.features).has(Features::SETTINGS)
+                    && let Some((record, _)) = self.settings_for(&association)
+                {
                     reply(LinkResponse::Settings(&record))
+                } else {
+                    reply(LinkResponse::Rejected(Reject::Unsupported))
                 }
-                _ => reply(LinkResponse::Rejected(Reject::Unsupported)),
-            },
+            }
             LinkRequest::Hello(_) => reply(LinkResponse::Rejected(Reject::Malformed)),
         }
     }
