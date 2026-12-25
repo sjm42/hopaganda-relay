@@ -4,7 +4,7 @@ use esp_idf_svc::{
     handle::RawHandle,
     nvs::{EspCustomNvs, EspCustomNvsPartition, EspDefaultNvs, EspDefaultNvsPartition},
 };
-use hopaganda_proto::managed::PairingMark;
+use hopaganda_proto::managed::{Fingerprint, PairingMark};
 use sha2::{Digest, Sha256};
 
 pub(super) struct Nvs(Option<EspCustomNvs>);
@@ -52,6 +52,28 @@ impl Store for Nvs {
         let mut salt = [0; 16];
         unsafe { sys::esp_fill_random(salt.as_mut_ptr().cast(), salt.len()) };
         salt
+    }
+
+    fn display_bond(&self, address: Address) -> Option<Fingerprint> {
+        let mut bytes = address.bytes;
+        bytes.reverse();
+        let key = sys::ble_store_key_sec {
+            peer_addr: sys::ble_addr_t {
+                type_: if address.random {
+                    sys::BLE_ADDR_RANDOM
+                } else {
+                    sys::BLE_ADDR_PUBLIC
+                } as u8,
+                val: bytes,
+            },
+            idx: 0,
+        };
+        let mut bond = sys::ble_store_value_sec::default();
+        let found = unsafe { sys::ble_store_read_our_sec(&key, &mut bond) } == 0;
+        if !found || bond.ltk_present() == 0 || bond.authenticated() == 0 || bond.sc() == 0 {
+            return None;
+        }
+        self.digest(&bond.ltk).ok().map(Fingerprint)
     }
 
     fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>> {

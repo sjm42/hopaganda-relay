@@ -94,6 +94,8 @@ pub trait Store {
     fn digest(&self, bytes: &[u8]) -> Result<[u8; 32]>;
     /// Sixteen random bytes, for a token hash salt.
     fn salt(&mut self) -> [u8; 16];
+    /// Fingerprint of the authenticated link key in the local BLE bond store, separate from the public pairing mark.
+    fn display_bond(&self, address: Address) -> Option<wire::managed::Fingerprint>;
     /// The BLE stack's bond store, entry by entry: NVS key and blob. Empty where there is no stack.
     fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>>;
     /// Replace the bond store with these entries at the next start, before the BLE stack runs.

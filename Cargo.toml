@@ -1,6 +1,6 @@
 [package]
 name = "hopaganda-relay"
-version = "2.3.0"
+version = "2.4.0"
 authors = ["Sami J. Mäkinen <sjm@iki.fi>"]
 edition = "2024"
 resolver = "3"

@@ -525,13 +525,24 @@ pub enum Stream {
     Politburo = 8,
     /// What became of the remote relay's backup: 1 if Politburo has it or 0 if it refused it, then the SHA-256.
     Backup = 9,
+    /// Rejected BLE associations, each display ID followed by its pairing mark.
+    RejectedBond = 10,
 }
 
 impl Stream {
     pub fn parse(byte: u8) -> Option<Self> {
         use Stream::*;
         [
-            Mirror, Config, Displays, Content, Rejected, Command, Removed, Politburo, Backup,
+            Mirror,
+            Config,
+            Displays,
+            Content,
+            Rejected,
+            Command,
+            Removed,
+            Politburo,
+            Backup,
+            RejectedBond,
         ]
         .into_iter()
         .find(|stream| *stream as u8 == byte)

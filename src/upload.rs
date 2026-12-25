@@ -218,7 +218,7 @@ impl<S: Store> Relay<S> {
             return match reply.state {
                 Decision::Pending => "awaiting approval in Politburo".into(),
                 Decision::Approved => "approved in Politburo; waiting for the display list".into(),
-                Decision::Rejected => match self.reject_pairing(&id, uptime) {
+                Decision::Rejected => match self.reject_pairing(&id, job.request.bond, uptime) {
                     Ok(()) => "rejected in Politburo; removing it at its next check-in".into(),
                     Err(_) => {
                         // Not stored: asking again gets the same answer and another attempt.

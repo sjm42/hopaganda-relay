@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.0 (2026-12-25)
+
+- Managed displays receive content and Wi-Fi settings only after Politburo approves their current BLE bond.
+  Update Politburo first, then bridges, then remote relays. The relay uses the existing BLE exchange with display
+  firmware 2.2.0.
+- A bridge retries a remote enrollment that hits Politburo's cap while continuing to serve its other remote relays.
+
 ## 2.3.0 (2026-12-23)
 
 - **LoRa signal in both directions.** The OLED of a remote relay shows how it hears its bridge and how the bridge hears

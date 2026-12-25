@@ -17,6 +17,7 @@ struct Memory {
     writes: usize,
     fail: bool,
     salts: u8,
+    display_bond_generation: u8,
     bonds: Vec<(String, Vec<u8>)>,
     staged_bonds: Option<Vec<(String, Vec<u8>)>>,
     identity: Option<DeviceId>,
@@ -50,6 +51,13 @@ impl Store for Memory {
     fn salt(&mut self) -> [u8; 16] {
         self.salts += 1;
         [self.salts; 16]
+    }
+
+    fn display_bond(&self, address: Address) -> Option<hopaganda_proto::managed::Fingerprint> {
+        let [a, b, c, d, e, f] = address.bytes;
+        self.digest(&[a, b, c, d, e, f, u8::from(address.random), self.display_bond_generation])
+            .ok()
+            .map(hopaganda_proto::managed::Fingerprint)
     }
     fn bonds(&self) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(self.bonds.clone())
@@ -826,7 +834,7 @@ mod display_link {
         r.managed_input(
             &root,
             &topic("displays"),
-            &approved(ID, 1_797_724_860_000, "lobby"),
+            &approved(&r, ID, 1_797_724_860_000, "lobby"),
             61,
             None,
         )
@@ -926,12 +934,91 @@ mod display_link {
 
         let root = r.managed_broker().unwrap().root.clone();
         let topic = format!("{root}/relay/{ID}/displays");
-        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 61, None)
+        r.managed_input(&root, &topic, &approved(&r, ID, 1_797_724_850_000, "lobby"), 61, None)
             .unwrap();
         assert!(offer(&mut r, None, 0, 62).is_some());
         let profiles = record(&mut r).profiles.unwrap();
         assert_eq!(profiles[0].ssid, "Site");
         assert_eq!(profiles[0].password, "site-secret");
+    }
+
+    #[test]
+    fn a_replacement_ble_bond_needs_its_own_central_approval() {
+        use hopaganda_proto::managed::{self, RelayDisplays};
+        for peer in [PEER, OTHER] {
+            let mut r = admin();
+            enroll(&mut r, PEER);
+            let change = json!({"display":{"profiles":[{"ssid":"Site","password":"site-secret"}]}});
+            assert_eq!(config(&mut r, change).status, 200);
+            let url = super::enrollment::URL.as_bytes();
+            assert_eq!(call(&mut r, "POST", "managed/enroll", url, ADMIN, false).status, 200);
+            super::enrollment::enroll(&mut r);
+            let root = r.managed_broker().unwrap().root.clone();
+            let topic = format!("{root}/relay/{ID}/displays");
+            let old = approved(&r, ID, 1_797_724_850_000, "lobby");
+            r.managed_input(&root, &topic, &old, 60, None).unwrap();
+            assert!(offer(&mut r, None, 0, 61).is_some());
+            assert!(record(&mut r).profiles.is_some());
+            render_now(&mut r);
+            assert!(matches!(request(&mut r, LinkRequest::Sync), LinkResponse::Offer(_)));
+
+            if peer == PEER {
+                // Deny the new key even when the relay restarted before seeing its pairing callback.
+                r.store.display_bond_generation += 1;
+                let state = r.store.bytes.clone();
+                let displays = r.store.displays.clone();
+                r = Relay::open(ID, r.store, Some(&state)).unwrap();
+                r.load_displays(Some(&displays));
+                assert_eq!(
+                    request(&mut r, LinkRequest::Settings),
+                    LinkResponse::Rejected(Reject::Unknown)
+                );
+                render_now(&mut r);
+            }
+            assert_eq!(
+                call(&mut r, "POST", "displays/enroll", br#"{"code":"012345"}"#, ADMIN, false).status,
+                202
+            );
+            r.ble_paired(peer, true, 44);
+            let hello = settings_hello(None, 0);
+            assert!(matches!(
+                exchange(&mut r, peer, &hello, 64).0,
+                LinkResponse::Welcome {
+                    status: Status::Enrolled,
+                    settings: None,
+                    ..
+                }
+            ));
+
+            let request = |r: &mut Relay<Memory>, request| {
+                let bytes = link::encode_request(&request).unwrap();
+                exchange(r, peer, &bytes, 65).0
+            };
+            assert_eq!(request(&mut r, LinkRequest::Sync), LinkResponse::Current);
+            assert_eq!(
+                request(&mut r, LinkRequest::Settings),
+                LinkResponse::Rejected(Reject::Unsupported)
+            );
+            let pending = r.pairing_due(65).unwrap().request;
+            assert_eq!((pending.display, pending.request), (DISPLAY, None));
+            let mut stale: RelayDisplays = managed::decode(&old).unwrap();
+            assert_ne!(stale.displays[0].bond, pending.bond);
+            stale.revision += 1;
+            r.managed_input(&root, &topic, &managed::encode(&stale).unwrap(), 66, None)
+                .unwrap();
+            assert_eq!(
+                request(&mut r, LinkRequest::Settings),
+                LinkResponse::Rejected(Reject::Unsupported)
+            );
+
+            let current = approved(&r, ID, stale.revision + 1, "lobby");
+            r.managed_input(&root, &topic, &current, 67, None).unwrap();
+            assert!(matches!(
+                request(&mut r, LinkRequest::Settings),
+                LinkResponse::Settings(_)
+            ));
+            assert!(matches!(request(&mut r, LinkRequest::Sync), LinkResponse::Offer(_)));
+        }
     }
 
     #[test]
@@ -963,7 +1050,7 @@ mod display_link {
         super::enrollment::enroll(&mut r);
         let root = r.managed_broker().unwrap().root.clone();
         let topic = format!("{root}/relay/{ID}/displays");
-        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 60, None)
+        r.managed_input(&root, &topic, &approved(&r, ID, 1_797_724_850_000, "lobby"), 60, None)
             .unwrap();
         assert_eq!(flag(&mut r, Features::MANAGED, 61), Some(true));
         assert_eq!(flag(&mut r, 0, 62), Some(false));
@@ -987,10 +1074,15 @@ mod display_link {
         .unwrap()
     }
 
-    fn approved(relay: DeviceId, revision: u64, name: &str) -> Vec<u8> {
-        format!(
-            r#"{{"v":1,"relay":"{relay}","revision":{revision},"issued_ms":{revision},"displays":[{{"display":"{DISPLAY}","name":"{name}"}}]}}"#
-        )
+    fn approved(r: &Relay<Memory>, relay: DeviceId, revision: u64, name: &str) -> Vec<u8> {
+        let bond = r
+            .display_imports()
+            .iter()
+            .find(|display| display.display == DISPLAY)
+            .and_then(|d| d.bond);
+        json!({"v":1,"relay":relay,"revision":revision,"issued_ms":revision,
+            "displays":[{"display":DISPLAY,"name":name,"bond":bond}]})
+        .to_string()
         .into_bytes()
     }
 
@@ -1041,7 +1133,7 @@ mod display_link {
         // Approval comes with the display list; an approved display is not submitted.
         let root = r.managed_broker().unwrap().root.clone();
         let topic = format!("{root}/relay/{ID}/displays");
-        r.managed_input(&root, &topic, &approved(ID, 1_797_724_850_000, "lobby"), 68, None)
+        r.managed_input(&root, &topic, &approved(&r, ID, 1_797_724_850_000, "lobby"), 68, None)
             .unwrap();
         r.resubmit_pairings();
         assert!(r.pairing_due(69).is_none());
@@ -1266,7 +1358,7 @@ mod display_link {
         r.managed_input(
             &root,
             &topic("displays"),
-            &approved(ID, 1_797_724_860_000, "lobby"),
+            &approved(&r, ID, 1_797_724_860_000, "lobby"),
             62,
             Some(1_797_724_862),
         )
@@ -1286,7 +1378,7 @@ mod display_link {
         let conflict = r.managed_input(
             &root,
             &topic("displays"),
-            &approved(ID, 1_797_724_860_000, "hall"),
+            &approved(&r, ID, 1_797_724_860_000, "hall"),
             63,
             None,
         );
@@ -1301,7 +1393,7 @@ mod display_link {
             r.managed_input(
                 &root,
                 &topic("displays"),
-                &approved(other, 1_797_724_870_000, "x"),
+                &approved(&r, other, 1_797_724_870_000, "x"),
                 64,
                 None
             )
@@ -1311,7 +1403,7 @@ mod display_link {
             reported(&mut r).displays.refused,
             refused(Refusal::WrongTarget, 1_797_724_870_000)
         );
-        let invalid = approved(ID, 1_797_724_880_000, "not a hostname!");
+        let invalid = approved(&r, ID, 1_797_724_880_000, "not a hostname!");
         assert!(r.managed_input(&root, &topic("displays"), &invalid, 65, None).is_err());
         assert_eq!(
             reported(&mut r).displays.refused,
@@ -1320,7 +1412,7 @@ mod display_link {
         r.managed_input(
             &root,
             &topic("displays"),
-            &approved(ID, 1_797_724_890_000, "hall"),
+            &approved(&r, ID, 1_797_724_890_000, "hall"),
             66,
             None,
         )
@@ -1855,7 +1947,7 @@ mod display_link {
         r.managed_input(
             &root,
             &topic("displays"),
-            &approved(ID, 1_797_724_850_000, "lobby"),
+            &approved(&r, ID, 1_797_724_850_000, "lobby"),
             60,
             None,
         )
@@ -4266,10 +4358,17 @@ mod remote_relays {
         .into_bytes()
     }
 
-    fn displays(revision: u64, names: &[(DeviceId, &str)]) -> Vec<u8> {
+    fn displays(r: &Relay<Memory>, revision: u64, names: &[(DeviceId, &str)]) -> Vec<u8> {
+        let imports = r.display_imports();
         let list: Vec<_> = names
             .iter()
-            .map(|(id, name)| json!({"display":id,"name":name}))
+            .map(|(id, name)| {
+                let bond = imports
+                    .iter()
+                    .find(|display| display.display == *id)
+                    .and_then(|d| d.bond);
+                json!({"display":id,"name":name,"bond":bond})
+            })
             .collect();
         json!({"v":1,"relay":REMOTE,"revision":revision,"issued_ms":revision,"displays":list})
             .to_string()
@@ -4450,7 +4549,7 @@ mod remote_relays {
             let enrolled = site.standing("enrolled");
             site.answered("/enroll", 200, &enrolled);
             site.input("config", &config(1_797_724_800_000, "harbour"));
-            site.input("displays", &displays(1_797_724_800_000, &[]));
+            site.input("displays", &displays(&site.remote, 1_797_724_800_000, &[]));
             site.input("set", &content(1_797_724_800_000, "Ahoy"));
             assert_eq!(site.talk(), End::Stored);
             site
@@ -4497,7 +4596,10 @@ mod remote_relays {
         assert_eq!((&sign["id"], &sign["approved"]), (&json!(SIGN), &json!(false)));
 
         // Approved and checked in, it has a name and says how it does.
-        site.input("displays", &displays(1_797_724_800_001, &[(SIGN, "quay")]));
+        site.input(
+            "displays",
+            &displays(&site.remote, 1_797_724_800_001, &[(SIGN, "quay")]),
+        );
         site.talk();
         super::display_link::check_in(&mut site.remote, SIGN, 500);
         site.talk();
@@ -4630,7 +4732,7 @@ mod remote_relays {
         assert_eq!(topics, wanted);
         let revision = site.bridge.remote_revision(REMOTE);
         site.input("config", &config(1_797_724_800_000, "harbour"));
-        site.input("displays", &displays(1_797_724_800_001, &[]));
+        site.input("displays", &displays(&site.remote, 1_797_724_800_001, &[]));
         site.input("set", &content(1_797_724_800_002, "Ahoy"));
         assert_ne!(site.bridge.remote_revision(REMOTE), revision);
         assert_eq!(site.talk(), End::Stored);
@@ -4738,7 +4840,10 @@ mod remote_relays {
         assert_eq!((pairing.relay, pairing.pairing.display), (REMOTE, DISPLAY));
         assert!(site.request().is_none());
 
-        site.input("displays", &displays(1_797_724_900_000, &[(DISPLAY, "quay")]));
+        site.input(
+            "displays",
+            &displays(&site.remote, 1_797_724_900_000, &[(DISPLAY, "quay")]),
+        );
         assert_eq!(site.talk(), End::Stored);
         assert!(site.remote.display_approved(&DISPLAY.to_string()));
         // The next exchange brings its status, which could not be told before.
@@ -4783,7 +4888,7 @@ mod remote_relays {
             site.bridge
                 .remote_records(REMOTE, site.now)
                 .iter()
-                .all(|r| r.stream != Stream::Rejected)
+                .all(|r| !matches!(r.stream, Stream::Rejected | Stream::RejectedBond))
         );
     }
 

@@ -66,6 +66,7 @@ Tests with many displays remain open. Use a trusted network. Administration and 
 | 2.1.0 | LoRa pairing with BOOT and a six-digit code, one approval for a bridge and everything behind it, local override of the Wi-Fi, relays and displays on Overview |
 | 2.2.0 | Since when a display runs on battery and when that battery was last full, also over LoRa |
 | 2.3.0 | LoRa signal in both directions on the OLED, the page and in Politburo, measured anew by a short press of BOOT |
+| 2.4.0 | Managed display approval follows the current BLE bond. A replacement bond requires fresh Politburo approval |
 
 ## First demonstration
 

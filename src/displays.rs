@@ -8,7 +8,7 @@ use hopaganda_proto::{
         self, Features, FirmwareOffer, FrameOffer, FrameState, Hello, MAX_CHUNK_BYTES, PowerTimes, Reject,
         Request as LinkRequest, Response as LinkResponse, SettingsOffer, SettingsState,
     },
-    managed as central,
+    managed::{self as central, Fingerprint},
     settings::{self as display_settings, Field as SettingsField},
 };
 use hopaganda_render::{Branding, Document, Field, Format, Profile, RenderError, Warning};
@@ -48,6 +48,11 @@ impl std::fmt::Display for Address {
 struct Association {
     id: String,
     address: Address,
+    /// The local link key fingerprint and the independent mark reported to Politburo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bond_fingerprint: Option<Fingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bond: Option<central::PairingMark>,
     model: String,
     firmware: String,
     width: u16,
@@ -471,15 +476,38 @@ impl<S: Store> Relay<S> {
         self.displays.list.len()
     }
 
+    /// Bind legacy records to the keys already on this relay, before BLE accepts connections.
+    pub fn bind_legacy_display_bonds(&mut self) -> Result<()> {
+        let mut list = self.displays.list.clone();
+        for display in &mut list {
+            if display.bond_fingerprint.is_none() && display.bond.is_none() {
+                display.bond_fingerprint = self.store.display_bond(display.address);
+                if display.bond_fingerprint.is_none() {
+                    // This association cannot inherit legacy approval if a new key appears after a reboot.
+                    display.bond = Some(central::PairingMark(self.random_bytes()));
+                }
+            }
+        }
+        if list != self.displays.list
+            && let Err(error) = self.commit_displays(list)
+        {
+            // No pairing window may open until the legacy bindings have been recorded.
+            self.displays.locked = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// The bound displays, offered to Politburo for import at enrollment. Displays being removed are left out.
     pub(crate) fn display_imports(&self) -> Vec<hopaganda_proto::managed::DisplayImport> {
         self.displays
             .list
             .iter()
-            .filter(|a| !a.removing)
+            .filter(|a| !a.removing && a.bond_fingerprint.is_some())
             .filter_map(|a| {
                 Some(hopaganda_proto::managed::DisplayImport {
                     display: a.id.parse().ok()?,
+                    bond: a.bond,
                     name: a.name.clone(),
                     model: a.model.clone(),
                     firmware: a.firmware.clone(),
@@ -719,11 +747,31 @@ impl<S: Store> Relay<S> {
         if !secure {
             return (reply(LinkResponse::Rejected(Reject::Unknown)), LinkOutcome::Continue);
         }
+        let paired_now = self.enrolling(uptime).is_some()
+            && self
+                .displays
+                .enrollment
+                .as_ref()
+                .is_some_and(|e| e.paired == Some(address));
+        let recorded_bond = self.known(address).and_then(|i| self.displays.list[i].bond_fingerprint);
+        let current_bond = self.store.display_bond(address);
+        if !paired_now && (recorded_bond.is_none() || recorded_bond != current_bond) {
+            return (reply(LinkResponse::Rejected(Reject::Unknown)), LinkOutcome::Continue);
+        }
         match link::decode_request(request) {
             Ok(LinkRequest::Hello(hello)) => {
-                let (response, outcome) = self.hello(address, rssi_dbm, hello, uptime, utc_ms);
+                let new_bond = if paired_now {
+                    let Some(bond) = current_bond else {
+                        return (reply(LinkResponse::Rejected(Reject::Busy)), LinkOutcome::Continue);
+                    };
+                    Some(bond)
+                } else {
+                    None
+                };
+                let (response, outcome) = self.hello(address, rssi_dbm, hello, uptime, utc_ms, new_bond);
                 (reply(response), outcome)
             }
+            Ok(_) if paired_now => (reply(LinkResponse::Rejected(Reject::Malformed)), LinkOutcome::Continue),
             Ok(other) => {
                 let response = self.transfer(address, other, uptime);
                 let outcome = if std::mem::take(&mut self.displays.firmware_waited) {
@@ -1322,6 +1370,7 @@ impl<S: Store> Relay<S> {
         hello: Hello<'_>,
         uptime: u64,
         utc_ms: Option<u64>,
+        new_bond: Option<Fingerprint>,
     ) -> (LinkResponse<'static>, LinkOutcome) {
         let relay = self.id;
         // Displays without network time take the relay's clock from the greeting answer, and those that show local
@@ -1338,13 +1387,7 @@ impl<S: Store> Relay<S> {
         };
         let utc = utc_ms.map(|ms| ms / 1000);
         let id = hello.display.to_string();
-        let paired_now = self.enrolling(uptime).is_some()
-            && self
-                .displays
-                .enrollment
-                .as_ref()
-                .is_some_and(|e| e.paired == Some(address));
-        if paired_now {
+        if let Some(bond_fingerprint) = new_bond {
             // A display that was reset and enrolled again replaces its old association and bond.
             let mut list = self.displays.list.clone();
             let replaced: Vec<Address> = list
@@ -1355,12 +1398,16 @@ impl<S: Store> Relay<S> {
             list.retain(|d| d.id != id && d.address != address);
             let mut association = self.associate(&hello, address, None);
             association.enrolled_at = utc;
+            association.bond_fingerprint = Some(bond_fingerprint);
+            association.bond = Some(central::PairingMark(self.random_bytes()));
             let offer = self.settings_offer(&association);
             list.push(association);
             if self.commit_displays(list).is_err() {
                 return (LinkResponse::Rejected(Reject::Busy), LinkOutcome::Continue);
             }
             self.displays.forget.extend(replaced);
+            self.displays.seen.remove(&id);
+            self.displays.requests.remove(&id);
             if let Some(enrollment) = self.displays.enrollment.take()
                 && let Some(request) = enrollment.request
             {
@@ -1466,6 +1513,8 @@ impl<S: Store> Relay<S> {
         Association {
             id: hello.display.to_string(),
             address,
+            bond_fingerprint: previous.and_then(|p| p.bond_fingerprint),
+            bond: previous.and_then(|p| p.bond),
             model: hello.model.into(),
             firmware: hello.firmware.into(),
             width: hello.width,
@@ -1481,15 +1530,17 @@ impl<S: Store> Relay<S> {
     }
 
     /// The display's entry in the accepted central list while the relay is managed.
-    fn approved_display(&self, id: &str) -> Option<&hopaganda_proto::managed::ApprovedDisplay> {
+    fn approved_display(&self, display: &Association) -> Option<&hopaganda_proto::managed::ApprovedDisplay> {
         let m = self.state.managed.as_ref().filter(|_| self.managed())?;
-        m.approved.iter().find(|a| a.display.to_string() == id)
+        m.approved
+            .iter()
+            .find(|a| a.display.to_string() == display.id && a.bond == display.bond)
     }
 
     /// The name of the display bound at `address`: its central name while managed, else the local one.
     pub fn display_name(&self, address: Address) -> Option<String> {
         let display = &self.displays.list[self.known(address)?];
-        let name = self.approved_display(&display.id).map_or(&display.name, |a| &a.name);
+        let name = self.approved_display(display).map_or(&display.name, |a| &a.name);
         (!name.is_empty()).then(|| name.clone())
     }
 
@@ -1501,10 +1552,11 @@ impl<S: Store> Relay<S> {
         self.displays
             .list
             .iter()
-            .filter(|d| !d.removing && self.approved_display(&d.id).is_none())
+            .filter(|d| !d.removing && d.bond_fingerprint.is_some() && self.approved_display(d).is_none())
             .filter_map(|d| {
                 Some(hopaganda_proto::managed::PairingRequest {
                     display: d.id.parse().ok()?,
+                    bond: d.bond,
                     model: d.model.clone(),
                     firmware: d.firmware.clone(),
                     build: None,
@@ -1516,8 +1568,13 @@ impl<S: Store> Relay<S> {
     }
 
     /// Politburo rejected a pairing: remove it at the display's next check-in, as the BLE Remove does.
-    pub(crate) fn reject_pairing(&mut self, id: &str, uptime: u64) -> Result<()> {
-        let Some(index) = self.displays.list.iter().position(|d| d.id == id && !d.removing) else {
+    pub(crate) fn reject_pairing(&mut self, id: &str, bond: Option<central::PairingMark>, uptime: u64) -> Result<()> {
+        let Some(index) = self
+            .displays
+            .list
+            .iter()
+            .position(|d| d.id == id && d.bond == bond && !d.removing)
+        else {
             return Ok(());
         };
         let mut list = self.displays.list.clone();
@@ -1531,7 +1588,12 @@ impl<S: Store> Relay<S> {
     /// Whether a display gets content and settings: every bound display while standalone, only centrally approved
     /// ones while managed.
     pub(crate) fn display_approved(&self, id: &str) -> bool {
-        !self.managed() || self.approved_display(id).is_some()
+        !self.managed()
+            || self
+                .displays
+                .list
+                .iter()
+                .any(|d| d.id == id && self.approved_display(d).is_some())
     }
 
     /// Give bound displays their central names, so the page shows them. Best effort: settings records take the
@@ -1539,7 +1601,7 @@ impl<S: Store> Relay<S> {
     pub(crate) fn name_displays(&mut self) {
         let mut list = self.displays.list.clone();
         for display in &mut list {
-            if let Some(name) = self.approved_display(&display.id).map(|a| a.name.clone()) {
+            if let Some(name) = self.approved_display(display).map(|a| a.name.clone()) {
                 display.name = name;
             }
         }
@@ -1553,7 +1615,7 @@ impl<S: Store> Relay<S> {
     fn settings_for(&self, display: &Association) -> Option<(Vec<u8>, [u8; 32])> {
         let mut record = self.state.settings.display.clone();
         let name = self
-            .approved_display(&display.id)
+            .approved_display(display)
             .map_or(display.name.as_str(), |a| a.name.as_str());
         record.hostname = (!name.is_empty()).then(|| name.into());
         let bytes = record.encode().ok()?;
@@ -1565,7 +1627,7 @@ impl<S: Store> Relay<S> {
     /// While managed, displays that announce the managed feature are told to drop and lock their local values.
     fn settings_offer(&self, display: &Association) -> Option<SettingsOffer> {
         let features = Features(display.features);
-        if !features.has(Features::SETTINGS) || !self.display_approved(&display.id) {
+        if !features.has(Features::SETTINGS) || (self.managed() && self.approved_display(display).is_none()) {
             return None;
         }
         let (_, fingerprint) = self.settings_for(display)?;

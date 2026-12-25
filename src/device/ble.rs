@@ -396,6 +396,7 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
         let ok = result.is_ok() && secure(desc);
         if fresh {
             with_links(|l| {
+                l.responses.remove(&desc.conn_handle());
                 if let Some(visit) = l.visits.get_mut(&desc.conn_handle()) {
                     visit.events.push(if ok { "paired" } else { "pairing failed" }.into());
                 }
@@ -479,6 +480,9 @@ pub(super) fn start(device: Arc<Device>) -> anyhow::Result<thread::JoinHandle<()
         advertising.scan_response(true).set_data(&mut data)?;
         Ok(advertising.start()?)
     };
+    if device.with(|r| r.bind_legacy_display_bonds()).is_err() {
+        warnln!("BLE: could not bind existing display associations to their stored bonds");
+    }
     advertise(false)?;
     device.status.ble.store(true, Relaxed);
 

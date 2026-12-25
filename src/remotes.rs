@@ -83,6 +83,8 @@ struct RemoteRelay {
     details: Option<RemoteDetails>,
     /// Politburo refused to enroll it with these details.
     refused: bool,
+    /// When to retry an enrollment Politburo rate-limited.
+    enroll_at: u64,
     /// Its displays without approval, and Politburo's answers about them.
     pairings: Vec<PairingRequest>,
     answered: Vec<(PairingRequest, Decision)>,
@@ -116,6 +118,7 @@ impl RemoteRelay {
             live: Vec::new(),
             details: None,
             refused: false,
+            enroll_at: 0,
             pairings: Vec::new(),
             answered: Vec::new(),
             parts: None,
@@ -168,14 +171,27 @@ impl RemoteRelay {
     /// Rejected displays that are still paired, for the remote relay to remove.
     fn refresh_rejected(&mut self) {
         let pairings = &self.pairings;
-        self.answered
-            .retain(|(request, _)| pairings.iter().any(|p| p.display == request.display));
-        let rejected = self.answered.iter().filter(|(_, d)| *d == Decision::Rejected);
-        let ids: Vec<u8> = rejected.flat_map(|(request, _)| request.display.0).collect();
-        if ids.is_empty() {
-            self.drop_record(Stream::Rejected);
-        } else {
-            self.set(Stream::Rejected, ids);
+        self.answered.retain(|(request, _)| {
+            pairings
+                .iter()
+                .any(|p| p.display == request.display && p.bond == request.bond)
+        });
+        let mut ids = Vec::new();
+        let mut bonds = Vec::new();
+        for (request, _) in self.answered.iter().filter(|(_, d)| *d == Decision::Rejected) {
+            if let Some(bond) = request.bond {
+                bonds.extend_from_slice(&request.display.0);
+                bonds.extend_from_slice(&bond.0);
+            } else {
+                ids.extend_from_slice(&request.display.0);
+            }
+        }
+        for (stream, bytes) in [(Stream::Rejected, ids), (Stream::RejectedBond, bonds)] {
+            if bytes.is_empty() {
+                self.drop_record(stream);
+            } else {
+                self.set(stream, bytes);
+            }
         }
     }
 
@@ -424,7 +440,7 @@ impl<S: Store> Relay<S> {
                     let seen = report.and_then(|(status, _)| central::decode::<DisplayStatus>(status).ok());
                     let listed = approved
                         .as_ref()
-                        .map(|list| list.displays.iter().find(|a| a.display == id));
+                        .map(|list| list.displays.iter().find(|a| a.display == id && a.bond == display.bond));
                     let name = listed.flatten().map_or(&display.name, |a| &a.name);
                     let current = |held: Option<u64>| held.is_some() && held == serves;
                     json!({
@@ -705,7 +721,7 @@ impl<S: Store> Relay<S> {
             let list = RemoteList { remotes: links.clone() };
             ("".into(), central::encode(&list).ok()?, Ask::List(links))
         } else if let Some((link, details)) = remotes.relays.iter().find_map(|r| {
-            let wanted = r.state == Some(RemoteState::Unknown) && !r.refused;
+            let wanted = r.state == Some(RemoteState::Unknown) && !r.refused && uptime >= r.enroll_at;
             Some((r.link, r.details.clone().filter(|_| wanted)?))
         }) {
             let body = central::encode(&RemoteEnrollment { link, details }).ok()?;
@@ -789,6 +805,13 @@ impl<S: Store> Relay<S> {
                 }
                 self.event(uptime, format!("Politburo refused relay {relay}: {reason}"));
                 return format!("relay {relay}: {reason}");
+            }
+            (Ask::Enroll(relay), Some(ErrorCode::RateLimited)) => {
+                let wait = retry_after_s.unwrap_or(60);
+                if let Some(remote) = self.remote(*relay) {
+                    remote.enroll_at = uptime.saturating_add(wait);
+                }
+                return format!("relay {relay}: {reason}; trying again in {wait} s");
             }
             (Ask::Pairing(relay, request), Some(ErrorCode::Invalid)) => {
                 if let Some(remote) = self.remote(*relay) {
@@ -950,7 +973,7 @@ impl<S: Store> Relay<S> {
             Stream::Politburo => self.via_bridge() && self.politburo_record().is_some_and(|r| r.digest == *digest),
             Stream::Backup => self.backup_outcome_held(digest),
             // Dealt with once in a session, not held.
-            Stream::Rejected | Stream::Command => false,
+            Stream::Rejected | Stream::RejectedBond | Stream::Command => false,
         };
         let bits = records.iter().take(8).enumerate();
         bits.filter(|(_, (stream, digest))| stream.is_some_and(|stream| held(stream, digest)))
@@ -1006,7 +1029,14 @@ impl<S: Store> Relay<S> {
             }
             Stream::Rejected => {
                 for id in record.as_chunks().0 {
-                    self.reject_pairing(&DeviceId(*id).to_string(), uptime)?;
+                    self.reject_pairing(&DeviceId(*id).to_string(), None, uptime)?;
+                }
+            }
+            Stream::RejectedBond => {
+                for entry in record.as_chunks::<14>().0 {
+                    let (&id, mark) = entry.split_first_chunk::<6>().ok_or(Error::Malformed)?;
+                    let mark = mark.try_into().map_err(|_| Error::Malformed)?;
+                    self.reject_pairing(&DeviceId(id).to_string(), Some(central::PairingMark(mark)), uptime)?;
                 }
             }
             Stream::Command => self.central_command(&record, uptime, utc)?,
