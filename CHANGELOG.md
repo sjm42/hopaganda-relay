@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.1 (2026-12-27)
+
+- Dependency updates.
+
 ## 2.4.0 (2026-12-25)
 
 - Managed displays receive content and Wi-Fi settings only after Politburo approves their current BLE bond.
